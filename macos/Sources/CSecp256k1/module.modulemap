@@ -1,0 +1,4 @@
+module CSecp256k1 [system] {
+    header "include/shim.h"
+    export *
+}

@@ -1,0 +1,107 @@
+import Foundation
+
+public enum WireError: Error, LocalizedError {
+    case invalid(String)
+    public var errorDescription: String? {
+        switch self { case .invalid(let m): return "wire error: \(m)" }
+    }
+}
+
+public enum GiftWrap {
+    public static let rumorKind = 30078
+    public static let sealKind = 13
+    public static let wrapKind = 1059
+    public static let wireVersion = "mc1"
+    public static let zeroAux = [UInt8](repeating: 0, count: 32)
+
+    public static func rumorJSON(op: Operation, identityPubHex: String, rumorId: String) -> String {
+        let tags = [[ "d", "note:" + op.id ], ["v", wireVersion]]
+        return "{\"kind\":\(rumorKind),\"pubkey\":\(JsonUtil.escape(identityPubHex)),\"created_at\":\(op.ts / 1000),\"tags\":\(JsonUtil.tags(tags)),\"content\":\(JsonUtil.escape(op.toJSONString())),\"id\":\(JsonUtil.escape(rumorId))}"
+    }
+
+    public static func makeRumor(op: Operation, identityPubHex: String) -> (event: NostrEvent, json: String) {
+        var r = NostrEvent(kind: rumorKind, pubkey: identityPubHex, createdAt: op.ts / 1000, tags: [["d", "note:" + op.id], ["v", wireVersion]], content: op.toJSONString())
+        let id = r.computeId()
+        r.id = id
+        return (r, rumorJSON(op: op, identityPubHex: identityPubHex, rumorId: id))
+    }
+
+    /// NIP-59 seal: pubkey equals the sender/rumor identity pubkey, signed by the identity key,
+    /// and encrypted to the identity key (self-addressed sync).
+    public static func makeSeal(rumorJson: String, identityPriv: [UInt8], identityPubHex: String, createdAt: Int64, nonce: [UInt8]) throws -> NostrEvent {
+        guard let identityPub = Hex.decode(identityPubHex), identityPub.count == 32 else { throw WireError.invalid("bad identity pubkey") }
+        let ck = try NIP44.conversationKey(privA: identityPriv, pubB: identityPub)
+        let content = try NIP44.encrypt(plaintext: rumorJson, conversationKey: ck, nonce: nonce)
+        var seal = NostrEvent(kind: sealKind, pubkey: identityPubHex, createdAt: createdAt, tags: [], content: content)
+        let id = seal.computeId()
+        guard let idBytes = Hex.decode(id), let sig = Secp256k1.schnorrSign(message: idBytes, priv: identityPriv, aux: zeroAux) else { throw WireError.invalid("sign failed") }
+        seal.id = id
+        seal.sig = Hex.encode(sig)
+        return seal
+    }
+
+    public static func makeWrap(sealJson: String, identityPubHex: String, wrapPriv: [UInt8], createdAt: Int64, nonce: [UInt8]) throws -> NostrEvent {
+        guard let wrapPub = Secp256k1.publicKeyXOnly(priv: wrapPriv), let identityPub = Hex.decode(identityPubHex), identityPub.count == 32 else { throw WireError.invalid("bad keys") }
+        let ck = try NIP44.conversationKey(privA: wrapPriv, pubB: identityPub)
+        let content = try NIP44.encrypt(plaintext: sealJson, conversationKey: ck, nonce: nonce)
+        var wrap = NostrEvent(kind: wrapKind, pubkey: Hex.encode(wrapPub), createdAt: createdAt, tags: [["p", identityPubHex]], content: content)
+        let id = wrap.computeId()
+        guard let idBytes = Hex.decode(id), let sig = Secp256k1.schnorrSign(message: idBytes, priv: wrapPriv, aux: zeroAux) else { throw WireError.invalid("sign failed") }
+        wrap.id = id
+        wrap.sig = Hex.encode(sig)
+        return wrap
+    }
+
+    public static func randomCreatedAt(nowMs: Int64) -> Int64 {
+        let nowSec = nowMs / 1000
+        let back = Int64.random(in: 60...172800)
+        return max(0, nowSec - back)
+    }
+
+    /// Deterministic construction (used for tests against wrap_reference): caller supplies wrap key, timestamps, nonces.
+    public static func buildDeterministicWrap(op: Operation, identityPriv: [UInt8], identityPubHex: String, wrapPriv: [UInt8], sealCreatedAt: Int64, wrapCreatedAt: Int64, sealNonce: [UInt8], wrapNonce: [UInt8]) throws -> (rumor: NostrEvent, seal: NostrEvent, wrap: NostrEvent) {
+        let (rumor, rumorJson) = makeRumor(op: op, identityPubHex: identityPubHex)
+        let seal = try makeSeal(rumorJson: rumorJson, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: sealCreatedAt, nonce: sealNonce)
+        let wrap = try makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: wrapCreatedAt, nonce: wrapNonce)
+        return (rumor, seal, wrap)
+    }
+
+    /// Production wrap with a fresh ephemeral wrap key, fresh nonces and randomized timestamps.
+    public static func createWrap(op: Operation, identityPriv: [UInt8], identityPubHex: String, nowMs: Int64) throws -> NostrEvent {
+        var wrapPriv = Hex.randomBytes(32)
+        while !Secp256k1.isValidPrivateKey(wrapPriv) { wrapPriv = Hex.randomBytes(32) }
+        let (_, rumorJson) = makeRumor(op: op, identityPubHex: identityPubHex)
+        let seal = try makeSeal(rumorJson: rumorJson, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: randomCreatedAt(nowMs: nowMs), nonce: Hex.randomBytes(32))
+        let wrap = try makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: randomCreatedAt(nowMs: nowMs), nonce: Hex.randomBytes(32))
+        return wrap
+    }
+
+    /// Decrypts and validates a wrap addressed to the identity key. Returns the inner operation and rumor id.
+    /// NIP-59 authentication: wrap (ephemeral key) -> seal (signed by identity key, pubkey == identity) -> rumor (pubkey == identity).
+    public static func open(wrap: NostrEvent, identityPriv: [UInt8]) throws -> (op: Operation, rumorId: String) {
+        guard wrap.kind == wrapKind else { throw WireError.invalid("wrap kind") }
+        guard wrap.verify() else { throw WireError.invalid("wrap id/signature") }
+        guard wrap.tags.count == 1, wrap.tags[0].count == 2, wrap.tags[0][0] == "p" else { throw WireError.invalid("wrap tags") }
+        guard let identityPub = Secp256k1.publicKeyXOnly(priv: identityPriv) else { throw WireError.invalid("identity key") }
+        let identityPubHex = Hex.encode(identityPub)
+        guard wrap.tags[0][1] == identityPubHex else { throw WireError.invalid("wrap recipient != identity") }
+        guard let wrapPub = Hex.decode(wrap.pubkey), wrapPub.count == 32 else { throw WireError.invalid("wrap pubkey") }
+        let wrapCk = try NIP44.conversationKey(privA: identityPriv, pubB: wrapPub)
+        let sealJson = try NIP44.decrypt(payload: wrap.content, conversationKey: wrapCk)
+        guard let seal = NostrEvent.parse(json: sealJson) else { throw WireError.invalid("seal json") }
+        guard seal.kind == sealKind else { throw WireError.invalid("seal kind") }
+        guard seal.tags.isEmpty else { throw WireError.invalid("seal tags") }
+        guard seal.verify() else { throw WireError.invalid("seal id/signature") }
+        guard seal.pubkey == identityPubHex else { throw WireError.invalid("seal pubkey != identity") }
+        let sealCk = try NIP44.conversationKey(privA: identityPriv, pubB: identityPub)
+        let rumorJson = try NIP44.decrypt(payload: seal.content, conversationKey: sealCk)
+        guard let rumor = NostrEvent.parse(json: rumorJson) else { throw WireError.invalid("rumor json") }
+        guard rumor.kind == rumorKind else { throw WireError.invalid("rumor kind") }
+        guard let expectedId = rumor.id, rumor.computeId() == expectedId else { throw WireError.invalid("rumor id") }
+        let op = try Operation.parse(json: rumor.content)
+        guard rumor.tags.contains(["d", "note:" + op.id]) else { throw WireError.invalid("rumor d tag") }
+        guard rumor.tags.contains(["v", wireVersion]) else { throw WireError.invalid("rumor v tag") }
+        guard rumor.pubkey == identityPubHex else { throw WireError.invalid("rumor pubkey != identity") }
+        return (op, expectedId)
+    }
+}

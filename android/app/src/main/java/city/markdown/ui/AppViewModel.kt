@@ -1,0 +1,366 @@
+package city.markdown.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
+import city.markdown.core.AndroidSQLiteStore
+import city.markdown.core.Note
+import city.markdown.core.RelayStatus
+import city.markdown.core.SyncEngine
+import city.markdown.core.SyncSettings
+import city.markdown.core.SyncSummary
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
+    val engine: SyncEngine
+    var notes by mutableStateOf<List<Note>>(emptyList())
+        private set
+    var selectedId by mutableStateOf<String?>(null)
+    var draftTitle by mutableStateOf("")
+    var draftBody by mutableStateOf("")
+    var draftTags by mutableStateOf("")
+    var searchText by mutableStateOf("")
+    var statusMessage by mutableStateOf("Ready")
+    var syncing by mutableStateOf(false)
+        private set
+    var lastSummary by mutableStateOf<SyncSummary?>(null)
+        private set
+    var pendingCount by mutableStateOf(0)
+        private set
+    var screen by mutableStateOf("list") // "list" | "editor" | "settings"
+    var previewMode by mutableStateOf(false)
+    var relaysText by mutableStateOf("")
+    var identityNsec by mutableStateOf("")
+    var showNsec by mutableStateOf(false)
+    var showUnsavedDialog by mutableStateOf(false)
+        private set
+    var importedRelays by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    private sealed class PendingAction {
+        object Back : PendingAction()
+        data class Open(val id: String) : PendingAction()
+        object None : PendingAction()
+    }
+    private var pending: PendingAction = PendingAction.None
+    /** Values of the note as last loaded/saved; dirty tracking compares the editor against this
+     *  baseline so a remote update won while the draft is clean can be reloaded. */
+    private var loadedTitle = ""
+    private var loadedBody = ""
+    private var loadedTags = ""
+
+    init {
+        val priv = SyncEngine.loadOrCreateIdentity(store)
+        engine = SyncEngine(store, priv)
+        relaysText = engine.relayURLs.joinToString("\n")
+        identityNsec = engine.nsec
+        lastSummary = engine.loadLastSync()
+        lastSummary?.let { statusMessage = summaryMessage(it) }
+        refresh()
+    }
+
+    override fun onCleared() {
+        store.close()
+    }
+
+    /** True when the editor fields differ from the baseline last loaded/saved for this note. */
+    val isDirty: Boolean
+        get() {
+            if (selectedId == null) return false
+            return draftTitle != loadedTitle || draftBody != loadedBody || draftTags != loadedTags
+        }
+
+    fun refresh() {
+        notes = try {
+            engine.searchNotes(searchText)
+        } catch (e: Exception) {
+            statusMessage = "Load error: ${e.message}"
+            emptyList()
+        }
+        pendingCount = try { store.outboxPendingCount() } catch (e: Exception) { pendingCount }
+        reconcileSelection()
+    }
+
+    /**
+     * Keeps the editor consistent with the store after refresh/sync: returns to the list if the
+     * open note was deleted by another device, and reloads clean drafts when a newer remote
+     * version won while the user had no unsaved edits.
+     */
+    private fun reconcileSelection() {
+        val id = selectedId ?: return
+        val n = store.getNote(id)
+        if (n == null || n.deleted) {
+            selectedId = null
+            loadDraft(null)
+            previewMode = false
+            showUnsavedDialog = false
+            pending = PendingAction.None
+            screen = "list"
+            statusMessage = "The open note was deleted on another device."
+            return
+        }
+        if (!isDirty) {
+            if (draftTitle != n.title || draftBody != n.body || draftTags != n.tags.joinToString(", ")) {
+                loadDraft(id)
+            }
+        }
+    }
+
+    fun searchChanged(q: String) {
+        searchText = q
+        refresh()
+    }
+
+    fun loadDraft(id: String?) {
+        val n = id?.let { store.getNote(it) }
+        if (n == null || n.deleted) {
+            draftTitle = ""; draftBody = ""; draftTags = ""
+            loadedTitle = ""; loadedBody = ""; loadedTags = ""
+        } else {
+            draftTitle = n.title; draftBody = n.body; draftTags = n.tags.joinToString(", ")
+            loadedTitle = draftTitle; loadedBody = draftBody; loadedTags = draftTags
+        }
+    }
+
+    fun parsedTags(): List<String> = draftTags.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+
+    fun newNote() {
+        try {
+            val n = engine.createNote("Untitled", "", emptyList())
+            searchText = ""
+            refresh()
+            selectedId = n.id
+            loadDraft(n.id)
+            previewMode = false
+            screen = "editor"
+            statusMessage = "Created note (queued for sync)"
+        } catch (e: Exception) {
+            statusMessage = "Create failed: ${e.message}"
+        }
+    }
+
+    fun openNote(id: String) {
+        selectedId = id
+        loadDraft(id)
+        previewMode = false
+        screen = "editor"
+    }
+
+    /** Opens a note from the list; asks before discarding unsaved edits of the open note. */
+    fun requestOpenNote(id: String) {
+        if (screen == "editor" && id == selectedId) return
+        if (isDirty) {
+            pending = PendingAction.Open(id)
+            showUnsavedDialog = true
+        } else {
+            openNote(id)
+        }
+    }
+
+    /** Top-bar Back: asks before discarding unsaved edits. */
+    fun requestBackToList() {
+        if (isDirty) {
+            pending = PendingAction.Back
+            showUnsavedDialog = true
+        } else {
+            goToList()
+        }
+    }
+
+    private fun goToList() {
+        screen = "list"
+        selectedId = null
+        previewMode = false
+        refresh()
+    }
+
+    /** Handles the Android system Back button while not on the list screen. */
+    fun handleSystemBack() {
+        when (screen) {
+            "settings" -> { screen = "list"; refresh() }
+            "editor" -> requestBackToList()
+            else -> { /* list screen: default behavior */ }
+        }
+    }
+
+    fun saveAndPerformPending() {
+        showUnsavedDialog = false
+        val ok = saveDraft()
+        if (ok && !isDirty) performPending() else pending = PendingAction.None
+    }
+
+    fun discardAndPerformPending() {
+        showUnsavedDialog = false
+        performPending()
+    }
+
+    fun cancelPending() {
+        showUnsavedDialog = false
+        pending = PendingAction.None
+    }
+
+    private fun performPending() {
+        val action = pending
+        pending = PendingAction.None
+        when (action) {
+            is PendingAction.Open -> openNote(action.id)
+            PendingAction.Back -> goToList()
+            PendingAction.None -> {}
+        }
+    }
+
+    fun saveDraft(): Boolean {
+        val id = selectedId ?: return false
+        val existing = store.getNote(id)
+        if (existing == null || existing.deleted) {
+            statusMessage = "This note was deleted on another device."
+            refresh()
+            return false
+        }
+        val tags = parsedTags()
+        if (existing.title == draftTitle && existing.body == draftBody && existing.tags == tags) {
+            loadedTitle = draftTitle; loadedBody = draftBody; loadedTags = draftTags
+            statusMessage = "No changes to save"
+            return true
+        }
+        return try {
+            engine.updateNote(id, draftTitle, draftBody, tags)
+            loadDraft(id)
+            refresh()
+            statusMessage = "Saved ✓ (queued for sync)"
+            true
+        } catch (e: Exception) {
+            statusMessage = "Save failed: ${e.message}"
+            false
+        }
+    }
+
+    fun deleteSelected() {
+        val id = selectedId ?: return
+        try {
+            engine.deleteNote(id)
+            selectedId = null
+            loadDraft(null)
+            refresh()
+            previewMode = false
+            screen = "list"
+            statusMessage = "Deleted (tombstone queued for sync)"
+        } catch (e: Exception) {
+            statusMessage = "Delete failed: ${e.message}"
+        }
+    }
+
+    /** Persisted time of the last completed sync, or "Never" before the first sync. */
+    val lastSyncedText: String get() = lastSummary?.let { formatDate(it.finishedAt) } ?: "Never"
+
+    val pendingText: String get() = if (pendingCount == 1) "1 note pending" else "$pendingCount notes pending"
+
+    /** True when the last sync had a failed relay (or no reachable relay); drives the Retry action. */
+    val hasSyncFailures: Boolean
+        get() = lastSummary?.let { s -> s.allRelaysFailed || s.relays.any { it.hasFailures } } ?: false
+
+    /** One-line summary of a sync result (kept in the status line). */
+    fun summaryBase(s: SyncSummary): String {
+        val okRelays = s.relays.count { it.reachable }
+        return if (s.published == 0 && okRelays == 0 && s.fetchedEvents == 0) {
+            "Sync failed: no relay reachable. Local notes unaffected."
+        } else {
+            "Synced: published ${s.published}, fetched ${s.fetchedEvents}, applied ${s.appliedOps}, relays $okRelays/${s.relays.size}, pending ${s.pendingRemaining}"
+        }
+    }
+
+    fun summaryMessage(s: SyncSummary): String {
+        var msg = summaryBase(s)
+        if (s.resurrectedTitles.isNotEmpty()) {
+            val shown = s.resurrectedTitles.take(3).joinToString(", ")
+            val more = if (s.resurrectedTitles.size > 3) " (+${s.resurrectedTitles.size - 3} more)" else ""
+            msg += " · restored by newer edit: $shown$more"
+        }
+        return msg
+    }
+
+    fun syncNow(scope: CoroutineScope) {
+        if (syncing) return
+        syncing = true
+        statusMessage = "Syncing with ${engine.relayURLs.size} relay(s)…"
+        val openedId = if (screen == "editor") selectedId else null
+        scope.launch {
+            try {
+                val summary = withContext(Dispatchers.IO) { engine.sync() }
+                lastSummary = summary
+                refresh()
+                var msg = summaryBase(summary)
+                if (openedId != null && store.getNote(openedId)?.deleted == true) {
+                    msg += " · open note was deleted on another device"
+                }
+                if (summary.resurrectedTitles.isNotEmpty()) {
+                    val shown = summary.resurrectedTitles.take(3).joinToString(", ")
+                    val more = if (summary.resurrectedTitles.size > 3) " (+${summary.resurrectedTitles.size - 3} more)" else ""
+                    msg += " · restored by newer edit: $shown$more"
+                }
+                statusMessage = msg
+            } catch (e: Exception) {
+                statusMessage = "Sync error: ${e.message}"
+            } finally {
+                syncing = false
+            }
+        }
+    }
+
+    fun saveRelays() {
+        try {
+            val urls = relaysText.split("\n", ",").map { it.trim() }.filter { it.isNotEmpty() }
+            engine.setRelays(urls)
+            relaysText = engine.relayURLs.joinToString("\n")
+            statusMessage = "Relays saved (${engine.relayURLs.size})"
+        } catch (e: Exception) {
+            statusMessage = "Relay update failed: ${e.message}"
+        }
+    }
+
+    fun resetRelays() {
+        relaysText = SyncSettings.defaultRelays.joinToString("\n")
+        saveRelays()
+    }
+
+    /**
+     * Warning shown before importing an identity over existing local notes or pending outbox entries
+     * (SYNC_SPEC §7). Returns null when the database is fresh and the import can proceed directly.
+     */
+    fun importWarningMessage(): String? {
+        val notes = try { store.listNotes().size } catch (e: Exception) { 0 }
+        val pending = try { store.outboxPendingCount() } catch (e: Exception) { 0 }
+        if (notes == 0 && pending == 0) return null
+        val nWord = if (notes == 1) "note" else "notes"
+        val pWord = if (pending == 1) "change" else "changes"
+        return "This device has $notes local $nWord and $pending pending $pWord. " +
+            "Your local notes stay on this device. Queued changes remain addressed to the previous identity and will not be published under the new identity. " +
+            "Notes created before the import are not re-published to the new identity until edited and saved."
+    }
+
+    fun importIdentity(text: String): Boolean {
+        return try {
+            engine.importIdentity(text)
+            identityNsec = engine.nsec
+            statusMessage = "Identity imported: ${engine.identityPubHex.take(12)}…"
+            refresh()
+            true
+        } catch (e: Exception) {
+            statusMessage = "Import failed: ${e.message}"
+            false
+        }
+    }
+
+    fun relaySummary(): String {
+        val s = lastSummary ?: return ""
+        return s.relays.joinToString("\n") { r: RelayStatus ->
+            val pub = if (r.publishAttempts > 0) "pub ${r.publishSuccesses}/${r.publishAttempts}" else "pub -"
+            val fetch = if (r.fetchOk) "fetch ok (${r.fetchedEvents})" else "fetch fail: ${r.fetchError ?: "-"}"
+            "${r.relay}  [$pub, $fetch]"
+        }
+    }
+}

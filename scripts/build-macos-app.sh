@@ -1,0 +1,36 @@
+#!/bin/bash
+# Builds MarkdownCity release binary and packages a launchable, ad-hoc signed .app bundle.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+SCRATCH="/Volumes/SSD/DerivedData/markdown-city-macos"
+mkdir -p "$SCRATCH"
+swift build -c release --package-path macos --scratch-path "$SCRATCH" --product MarkdownCity
+BIN="$SCRATCH/release/MarkdownCity"
+APP="$ROOT/dist/macos/MarkdownCity.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/MarkdownCity"
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>MarkdownCity</string>
+  <key>CFBundleDisplayName</key><string>Markdown City</string>
+  <key>CFBundleIdentifier</key><string>city.markdown.MarkdownCity</string>
+  <key>CFBundleExecutable</key><string>MarkdownCity</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - --timestamp=none "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
+echo "Built: $APP"
+ls -la "$APP/Contents/MacOS"

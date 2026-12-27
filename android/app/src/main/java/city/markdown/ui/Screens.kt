@@ -1,0 +1,520 @@
+package city.markdown.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import city.markdown.core.Note
+import city.markdown.core.RelayStatus
+import city.markdown.core.SyncEngine
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+fun formatDate(ms: Long): String {
+    val f = SimpleDateFormat("MMM d, HH:mm", Locale.US)
+    return f.format(Date(ms))
+}
+
+@Composable
+fun AppRoot(vm: AppViewModel) {
+    val scope = rememberCoroutineScope()
+    // System Back navigates within the app instead of finishing the activity and losing state.
+    BackHandler(enabled = vm.screen != "list") { vm.handleSystemBack() }
+    when (vm.screen) {
+        "editor" -> EditorScreen(vm, scope)
+        "settings" -> SettingsScreen(vm)
+        else -> ListScreen(vm, scope)
+    }
+    if (vm.showUnsavedDialog) {
+        AlertDialog(
+            onDismissRequest = { vm.cancelPending() },
+            title = { Text("Unsaved changes") },
+            text = { Text("Your edits to the open note will be lost if you discard them.") },
+            confirmButton = {
+                TextButton(onClick = { vm.saveAndPerformPending() }, modifier = Modifier.testTag("unsaved-save")) { Text("Save") }
+            },
+            dismissButton = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { vm.discardAndPerformPending() }, modifier = Modifier.testTag("unsaved-discard")) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+                    TextButton(onClick = { vm.cancelPending() }, modifier = Modifier.testTag("unsaved-cancel")) { Text("Cancel") }
+                }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
+    var showSyncDetails by remember { mutableStateOf(false) }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Markdown City", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
+                    actionIconContentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                actions = {
+                    TextButton(onClick = { vm.syncNow(scope) }, enabled = !vm.syncing) {
+                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    }
+                    TextButton(onClick = { vm.screen = "settings" }) {
+                        Text("Settings", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            Button(onClick = { vm.newNote() }, modifier = Modifier.testTag("new-note")) {
+                Text("+ New note")
+            }
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
+                Column(Modifier.fillMaxWidth().padding(8.dp)) {
+                    OutlinedTextField(
+                        value = vm.searchText,
+                        onValueChange = { vm.searchChanged(it) },
+                        modifier = Modifier.fillMaxWidth().testTag("search-field"),
+                        placeholder = { Text("Search notes") },
+                        singleLine = true,
+                        label = { Text("Search") },
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(vm.statusMessage, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("status-label"))
+                    Spacer(Modifier.height(2.dp))
+                    Text("Last synced: ${vm.lastSyncedText}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("last-synced-label"))
+                    Text(vm.pendingText, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("pending-count-label"))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { showSyncDetails = true }, modifier = Modifier.testTag("sync-details-button")) {
+                            Text("Sync details", fontSize = 12.sp, maxLines = 1)
+                        }
+                        if (vm.hasSyncFailures) {
+                            TextButton(onClick = { vm.syncNow(scope) }, enabled = !vm.syncing, modifier = Modifier.testTag("status-retry-button")) {
+                                Text("Retry", fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+            if (vm.notes.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one." else "No notes match your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(vm.notes, key = { it.id }) { note -> NoteCard(note, onClick = { vm.requestOpenNote(note.id) }) }
+                }
+            }
+        }
+    }
+    if (showSyncDetails) {
+        SyncDetailsDialog(vm, scope) { showSyncDetails = false }
+    }
+}
+
+@Composable
+fun RelayStatusRow(r: RelayStatus, index: Int) {
+    val icon = when {
+        !r.reachable -> "✕"
+        r.hasFailures -> "⚠"
+        else -> "✓"
+    }
+    val stateLabel = when {
+        !r.reachable -> "Unreachable"
+        r.hasFailures -> "Partial failure"
+        else -> "OK"
+    }
+    val color = when {
+        !r.reachable -> MaterialTheme.colorScheme.error
+        r.hasFailures -> Color(0xFFB26A00)
+        else -> Color(0xFF2E7D32)
+    }
+    val publishLine = if (r.publishAttempts == 0) "Publish: nothing pending"
+        else "Publish: ${r.publishSuccesses}/${r.publishAttempts} acknowledged"
+    val fetchLine = when {
+        r.fetchOk -> "Fetch: ok (${r.fetchedEvents} event${if (r.fetchedEvents == 1) "" else "s"})"
+        r.fetchError != null -> "Fetch: failed — ${r.fetchError}"
+        else -> "Fetch: not attempted"
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("relay-status-$index"),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(icon, color = color, fontWeight = FontWeight.Bold, modifier = Modifier.width(20.dp))
+        Column(Modifier.weight(1f)) {
+            Text(r.relay, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            Text("$stateLabel · $publishLine", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            for (err in r.publishErrors) {
+                Text("Publish error: $err", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+            }
+            Text(fetchLine, fontSize = 11.sp, color = if (r.fetchOk) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+        }
+    }
+}
+
+@Composable
+fun SyncDetailsDialog(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("sync-details-dialog"),
+        title = { Text("Sync details") },
+        text = {
+            Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                Text("Last synced: ${vm.lastSyncedText}", fontSize = 12.sp, modifier = Modifier.testTag("sync-details-last-synced"))
+                Text(vm.pendingText, fontSize = 12.sp, modifier = Modifier.testTag("sync-details-pending"))
+                Spacer(Modifier.height(6.dp))
+                val summary = vm.lastSummary
+                if (summary == null) {
+                    Text("No sync has run yet. Local notes stay on this device until you sync.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    Text(vm.summaryBase(summary), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                    summary.relays.forEachIndexed { idx, r ->
+                        RelayStatusRow(r, idx)
+                        if (idx != summary.relays.lastIndex) HorizontalDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { vm.syncNow(scope) },
+                enabled = !vm.syncing,
+                modifier = Modifier.testTag("sync-details-retry"),
+            ) { Text(if (vm.syncing) "Syncing…" else "Retry") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("sync-details-close")) { Text("Close") }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun NoteCard(note: Note, onClick: () -> Unit) {
+    Card(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Column(Modifier.padding(12.dp)) {
+            Text(note.title.ifEmpty { "(Untitled)" }, fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("note-title-${note.id}"))
+            if (note.body.isNotEmpty()) {
+                Spacer(Modifier.height(3.dp))
+                Text(note.body.replace("\n", " "), maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(formatDate(note.updatedAt), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                if (note.tags.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    // Tags wrap inside the remaining width and are capped so long/many tags cannot
+                    // overflow or inflate the card.
+                    FlowRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        for (t in note.tags.take(3)) {
+                            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(4.dp)) {
+                                Text(
+                                    "#$t",
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 110.dp).padding(horizontal = 5.dp, vertical = 1.dp),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                        if (note.tags.size > 3) {
+                            Text("+${note.tags.size - 3}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 1.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
+    var confirmDelete by remember { mutableStateOf(false) }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (vm.previewMode) "Preview" else "Edit note", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
+                    actionIconContentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                navigationIcon = {
+                    TextButton(onClick = { vm.requestBackToList() }) { Text("Back", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1) }
+                },
+                actions = {
+                    TextButton(onClick = { vm.previewMode = !vm.previewMode }) {
+                        Text(if (vm.previewMode) "Edit" else "Preview", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    }
+                    TextButton(onClick = { vm.saveDraft() }) {
+                        Text("Save", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    }
+                    TextButton(
+                        onClick = { vm.syncNow(scope) },
+                        enabled = !vm.syncing,
+                        modifier = Modifier.testTag("editor-sync"),
+                    ) {
+                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    }
+                    TextButton(onClick = { confirmDelete = true }) {
+                        Text("Delete", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).padding(12.dp)) {
+            OutlinedTextField(
+                value = vm.draftTitle,
+                onValueChange = { vm.draftTitle = it },
+                label = { Text("Title") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("title-field"),
+            )
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = vm.draftTags,
+                onValueChange = { vm.draftTags = it },
+                label = { Text("Tags (comma separated)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("tags-field"),
+            )
+            Spacer(Modifier.height(8.dp))
+            if (vm.previewMode) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("markdown-preview"),
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(6.dp),
+                    tonalElevation = 2.dp,
+                ) {
+                    if (vm.draftBody.isBlank()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Nothing to preview", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    } else {
+                        MarkdownView(vm.draftBody, Modifier.fillMaxSize())
+                    }
+                }
+            } else {
+                OutlinedTextField(
+                    value = vm.draftBody,
+                    onValueChange = { vm.draftBody = it },
+                    label = { Text("Markdown body") },
+                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("body-field"),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, fontSize = 14.sp),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(vm.statusMessage, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("editor-status"))
+                val n = vm.selectedId?.let { vm.engine.store.getNote(it) }
+                if (n != null) Text("Updated ${formatDate(n.updatedAt)}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete this note?") },
+            text = { Text("A tombstone will be synced to other devices.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; vm.deleteSelected() }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(vm: AppViewModel) {
+    var importText by remember { mutableStateOf("") }
+    var pendingImport by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    fun copyText(label: String, value: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, value))
+        vm.statusMessage = "$label copied to clipboard"
+    }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                navigationIcon = {
+                    TextButton(onClick = { vm.screen = "list"; vm.refresh() }) {
+                        Text("Back", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            // Action feedback stays pinned above the scrollable settings so it is always visible.
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    vm.statusMessage,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).testTag("settings-status"),
+                )
+            }
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+                Text("Sync Identity (shared between devices)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Public key (npub):", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { copyText("npub", vm.engine.npub) }, modifier = Modifier.testTag("copy-npub")) { Text("Copy") }
+                }
+                Text(vm.engine.npub, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.testTag("npub-text"))
+                Text(vm.engine.identityPubHex, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Secret key (nsec):", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { vm.showNsec = !vm.showNsec }) { Text(if (vm.showNsec) "Hide" else "Reveal") }
+                    Spacer(Modifier.width(4.dp))
+                    OutlinedButton(onClick = { copyText("nsec", vm.identityNsec) }, modifier = Modifier.testTag("copy-nsec")) { Text("Copy") }
+                }
+                if (vm.showNsec) {
+                    Text(vm.identityNsec, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.testTag("nsec-text"))
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = importText,
+                    onValueChange = { importText = it },
+                    label = { Text("Import nsec1… or 64-char hex private key") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("import-nsec-field"),
+                )
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = {
+                        // Validate the key first so invalid input shows the existing inline error without a warning.
+                        val valid = try { SyncEngine.parseIdentity(importText); true } catch (e: Exception) { false }
+                        if (!valid) {
+                            vm.importIdentity(importText)
+                        } else {
+                            val warning = vm.importWarningMessage()
+                            if (warning != null) pendingImport = importText
+                            else if (vm.importIdentity(importText)) importText = ""
+                        }
+                    },
+                    modifier = Modifier.testTag("import-nsec-button"),
+                ) { Text("Import identity") }
+                Spacer(Modifier.height(16.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
+                Text("Relays (one ws:// or wss:// URL per line)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = vm.relaysText,
+                    onValueChange = { vm.relaysText = it },
+                    modifier = Modifier.fillMaxWidth().height(140.dp).testTag("relays-field"),
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { vm.saveRelays() }) { Text("Save relays") }
+                    OutlinedButton(onClick = { vm.resetRelays() }) { Text("Reset defaults") }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("Device id: ${vm.engine.deviceId}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+    val pending = pendingImport
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = {
+                pendingImport = null
+                vm.statusMessage = "Identity import cancelled; current identity unchanged."
+            },
+            title = { Text("Import new identity?") },
+            text = { Text(vm.importWarningMessage() ?: "") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingImport = null
+                        if (vm.importIdentity(pending)) importText = ""
+                    },
+                    modifier = Modifier.testTag("import-confirm"),
+                ) { Text("Import anyway", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingImport = null
+                        vm.statusMessage = "Identity import cancelled; current identity unchanged."
+                    },
+                    modifier = Modifier.testTag("import-cancel"),
+                ) { Text("Cancel") }
+            },
+        )
+    }
+}

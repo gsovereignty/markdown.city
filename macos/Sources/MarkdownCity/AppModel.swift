@@ -1,0 +1,348 @@
+import Foundation
+import AppKit
+import Combine
+import MarkdownCityCore
+
+func defaultDBPath() -> String {
+    if let env = ProcessInfo.processInfo.environment["MC_DB_PATH"], !env.isEmpty { return env }
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return home + "/Library/Application Support/MarkdownCity/markdowncity.sqlite"
+}
+
+final class AppModel: ObservableObject {
+    let store: SQLiteStore
+    let engine: SyncEngine
+
+    @Published var notes: [Note] = []
+    @Published var selectedId: String?
+    @Published var draftTitle: String = ""
+    @Published var draftBody: String = ""
+    @Published var draftTags: String = ""
+    @Published var searchText: String = ""
+    @Published var statusMessage: String = "Ready"
+    @Published var settingsMessage: String = ""
+    @Published var syncing: Bool = false
+    @Published var showSettings: Bool = false
+    @Published var relaysText: String = ""
+    @Published var identityNsec: String = ""
+    @Published var showNsec: Bool = false
+    @Published var lastSync: SyncSummary? = nil
+    @Published var pendingCount: Int = 0
+    @Published var showSyncDetails: Bool = false
+    @Published var showUnsavedDialog: Bool = false
+
+    private enum PendingAction {
+        case select(String?)
+        case newNote
+    }
+    private var pendingAction: PendingAction?
+    /// Values of the note as last loaded/saved; dirty tracking compares the editor against this
+    /// baseline so a remote update won while the draft is clean can be reloaded.
+    private var loadedTitle = ""
+    private var loadedBody = ""
+    private var loadedTags = ""
+
+    init(dbPath: String) throws {
+        store = try SQLiteStore(path: dbPath)
+        let priv = try SyncEngine.loadOrCreateIdentity(store: store)
+        engine = try SyncEngine(store: store, identityPriv: priv)
+        relaysText = engine.relayURLs.joined(separator: "\n")
+        identityNsec = engine.nsec
+        lastSync = engine.loadLastSync()
+        if let persisted = lastSync { statusMessage = summaryMessage(persisted) }
+        refresh()
+        if let first = notes.first {
+            selectedId = first.id
+            loadDraft(first.id)
+        }
+    }
+
+    /// True when the editor fields differ from the baseline last loaded/saved for this note.
+    var isDirty: Bool {
+        guard selectedId != nil else { return false }
+        return draftTitle != loadedTitle || draftBody != loadedBody || draftTags != loadedTags
+    }
+
+    func refresh() {
+        do {
+            notes = try engine.searchNotes(searchText)
+        } catch {
+            statusMessage = "Load error: \(error.localizedDescription)"
+        }
+        pendingCount = (try? store.outboxPendingCount()) ?? 0
+        reconcileSelection()
+    }
+
+    /// Keeps the editor consistent with the store after refresh/sync: clears the selection if the
+    /// open note was deleted by another device, and reloads clean drafts when a newer remote
+    /// version won while the user had no unsaved edits.
+    private func reconcileSelection() {
+        guard let id = selectedId else { return }
+        guard let n = try? store.getNote(id), !n.deleted else {
+            selectedId = nil
+            loadDraft(nil)
+            statusMessage = "The open note was deleted on another device."
+            return
+        }
+        if !isDirty {
+            let freshTags = n.tags.joined(separator: ", ")
+            if draftTitle != n.title || draftBody != n.body || draftTags != freshTags {
+                loadDraft(id)
+            }
+        }
+    }
+
+    func loadDraft(_ id: String?) {
+        guard let id = id, let n = try? store.getNote(id), !n.deleted else {
+            draftTitle = ""
+            draftBody = ""
+            draftTags = ""
+            loadedTitle = ""
+            loadedBody = ""
+            loadedTags = ""
+            return
+        }
+        draftTitle = n.title
+        draftBody = n.body
+        draftTags = n.tags.joined(separator: ", ")
+        loadedTitle = draftTitle
+        loadedBody = draftBody
+        loadedTags = draftTags
+    }
+
+    func selectionChanged() {
+        loadDraft(selectedId)
+    }
+
+    /// Called by the sidebar selection binding; prompts before discarding unsaved edits.
+    func requestSelection(_ id: String?) {
+        if id == selectedId { return }
+        if isDirty {
+            pendingAction = .select(id)
+            showUnsavedDialog = true
+        } else {
+            selectedId = id
+            loadDraft(id)
+        }
+    }
+
+    var parsedTags: [String] {
+        draftTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    func requestNewNote() {
+        if isDirty {
+            pendingAction = .newNote
+            showUnsavedDialog = true
+        } else {
+            newNote()
+        }
+    }
+
+    func newNote() {
+        do {
+            let n = try engine.createNote(title: "Untitled", body: "", tags: [])
+            searchText = ""
+            refresh()
+            selectedId = n.id
+            loadDraft(n.id)
+            statusMessage = "Created note (queued for sync)"
+        } catch {
+            statusMessage = "Create failed: \(error.localizedDescription)"
+        }
+    }
+
+    func saveDraft() {
+        guard let id = selectedId else { return }
+        guard let existing = try? store.getNote(id), !existing.deleted else {
+            statusMessage = "This note was deleted on another device."
+            refresh()
+            return
+        }
+        let tags = parsedTags
+        if existing.title == draftTitle && existing.body == draftBody && existing.tags == tags {
+            loadedTitle = draftTitle
+            loadedBody = draftBody
+            loadedTags = draftTags
+            statusMessage = "No changes to save"
+            return
+        }
+        do {
+            _ = try engine.updateNote(id: id, title: draftTitle, body: draftBody, tags: tags)
+            loadDraft(id)
+            refresh()
+            statusMessage = "Saved ✓ (queued for sync)"
+        } catch {
+            statusMessage = "Save failed: \(error.localizedDescription)"
+        }
+    }
+
+    func saveAndPerformPending() {
+        showUnsavedDialog = false
+        saveDraft()
+        if !isDirty { performPending() } else { pendingAction = nil }
+    }
+
+    func discardAndPerformPending() {
+        showUnsavedDialog = false
+        performPending()
+    }
+
+    func cancelPending() {
+        showUnsavedDialog = false
+        pendingAction = nil
+    }
+
+    private func performPending() {
+        let action = pendingAction
+        pendingAction = nil
+        switch action {
+        case .select(let id):
+            selectedId = id
+            loadDraft(id)
+        case .newNote:
+            newNote()
+        case .none:
+            break
+        }
+    }
+
+    func deleteSelected() {
+        guard let id = selectedId else { return }
+        do {
+            _ = try engine.deleteNote(id: id)
+            selectedId = nil
+            loadDraft(nil)
+            refresh()
+            statusMessage = "Deleted (tombstone queued for sync)"
+        } catch {
+            statusMessage = "Delete failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Persisted time of the last completed sync, or "Never" before the first sync.
+    var lastSyncedText: String {
+        guard let s = lastSync else { return "Never" }
+        return formatDate(s.finishedAt)
+    }
+
+    var pendingText: String {
+        pendingCount == 1 ? "1 note pending" : "\(pendingCount) notes pending"
+    }
+
+    /// True when the last sync had a failed relay (or no reachable relay); drives the Retry action.
+    var hasSyncFailures: Bool {
+        guard let s = lastSync else { return false }
+        return s.allRelaysFailed || s.relays.contains { $0.hasFailures }
+    }
+
+    /// One-line summary of a sync result (kept in the status footer).
+    func summaryBase(_ s: SyncSummary) -> String {
+        let okRelays = s.relays.filter { $0.reachable }.count
+        if s.published == 0 && okRelays == 0 && s.fetchedEvents == 0 {
+            return "Sync failed: no relay reachable. Local notes unaffected."
+        }
+        return "Synced: published \(s.published), fetched \(s.fetchedEvents), applied \(s.appliedOps), relays \(okRelays)/\(s.relays.count), pending \(s.pendingRemaining)"
+    }
+
+    func summaryMessage(_ s: SyncSummary) -> String {
+        var msg = summaryBase(s)
+        if !s.resurrectedTitles.isEmpty {
+            let shown = s.resurrectedTitles.prefix(3).joined(separator: ", ")
+            let more = s.resurrectedTitles.count > 3 ? " (+\(s.resurrectedTitles.count - 3) more)" : ""
+            msg += " · restored by newer edit: \(shown)\(more)"
+        }
+        return msg
+    }
+
+    func syncNow() {
+        guard !syncing else { return }
+        syncing = true
+        statusMessage = "Syncing with \(engine.relayURLs.count) relay(s)…"
+        let eng = engine
+        let openedBeforeSync = selectedId
+        Task {
+            let summary = await eng.sync()
+            DispatchQueue.main.async {
+                self.syncing = false
+                self.lastSync = summary
+                self.refresh()
+                var msg = self.summaryBase(summary)
+                if let opened = openedBeforeSync, self.selectedId == nil, (try? self.store.getNote(opened))?.deleted == true {
+                    msg += " · open note was deleted on another device"
+                }
+                if !summary.resurrectedTitles.isEmpty {
+                    let shown = summary.resurrectedTitles.prefix(3).joined(separator: ", ")
+                    let more = summary.resurrectedTitles.count > 3 ? " (+\(summary.resurrectedTitles.count - 3) more)" : ""
+                    msg += " · restored by newer edit: \(shown)\(more)"
+                }
+                self.statusMessage = msg
+            }
+        }
+    }
+
+    func openSettings() {
+        settingsMessage = ""
+        showSettings = true
+    }
+
+    func saveRelays() {
+        do {
+            let urls = relaysText.split(whereSeparator: { $0 == "\n" || $0 == "," }).map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            try engine.setRelays(urls)
+            relaysText = engine.relayURLs.joined(separator: "\n")
+            let msg = "Relays saved (\(engine.relayURLs.count))"
+            statusMessage = msg
+            settingsMessage = msg
+        } catch {
+            let msg = "Relay update failed: \(error.localizedDescription)"
+            statusMessage = msg
+            settingsMessage = msg
+        }
+    }
+
+    func resetRelays() {
+        relaysText = SyncSettings.defaultRelays.joined(separator: "\n")
+        saveRelays()
+    }
+
+    /// Warning shown before importing an identity over existing local notes or pending outbox entries
+    /// (SYNC_SPEC §7). Returns nil when the database is fresh and the import can proceed directly.
+    func importWarningMessage() -> String? {
+        let notes = (try? store.listNotes().count) ?? 0
+        let pending = (try? store.outboxPendingCount()) ?? 0
+        if notes == 0 && pending == 0 { return nil }
+        let nWord = notes == 1 ? "note" : "notes"
+        let pWord = pending == 1 ? "change" : "changes"
+        return "This device has \(notes) local \(nWord) and \(pending) pending \(pWord). Your local notes stay on this device. Queued changes remain addressed to the previous identity and will not be published under the new identity. Notes created before the import are not re-published to the new identity until edited and saved."
+    }
+
+    @discardableResult
+    func importIdentity(_ text: String) -> Bool {
+        do {
+            try engine.importIdentity(text)
+            identityNsec = engine.nsec
+            let msg = "Identity imported: \(engine.identityPubHex.prefix(12))…"
+            statusMessage = msg
+            settingsMessage = msg
+            refresh()
+            return true
+        } catch {
+            let msg = "Import failed: \(error.localizedDescription)"
+            statusMessage = msg
+            settingsMessage = msg
+            return false
+        }
+    }
+
+    func copyToPasteboard(_ text: String, confirmation: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        statusMessage = confirmation
+        settingsMessage = confirmation
+    }
+
+    func wipeLocalData() {
+        // Not used; intentionally omitted to protect notes.
+    }
+}
