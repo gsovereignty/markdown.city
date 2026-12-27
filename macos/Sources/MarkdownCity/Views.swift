@@ -147,7 +147,7 @@ struct EditorView: View {
 
 }
 
-/// Block-aware markdown preview (headings, lists, code fences, quotes, rules, inline styles).
+/// Block-aware markdown preview (headings, lists, code fences, quotes, rules, tables, inline styles).
 /// SwiftUI's Text(AttributedString(markdown:)) drops block separation and newlines, so blocks are
 /// parsed explicitly here, mirroring the Android MarkdownView renderer.
 enum MarkdownBlock {
@@ -157,6 +157,7 @@ enum MarkdownBlock {
     case numbered(String, String)
     case quote([String])
     case code(String)
+    case table(MarkdownTable)
     case rule
     case spacer
 
@@ -202,6 +203,9 @@ enum MarkdownBlock {
                 let num = full.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
                 blocks.append(.numbered(num, String(line[r.upperBound...])))
                 i += 1
+            } else if let parsed = MarkdownTables.parseAt(lines: lines, start: i) {
+                blocks.append(.table(parsed.table))
+                i = parsed.nextIndex
             } else if trimmed.isEmpty {
                 blocks.append(.spacer)
                 i += 1
@@ -209,8 +213,16 @@ enum MarkdownBlock {
                 var para: [String] = []
                 while i < lines.count {
                     let l = lines[i]
-                    if l.trimmingCharacters(in: .whitespaces).isEmpty || isBlockStart(l) { break }
+                    if l.trimmingCharacters(in: .whitespaces).isEmpty
+                        || isBlockStart(l)
+                        || MarkdownTables.parseAt(lines: lines, start: i) != nil { break }
                     para.append(l)
+                    i += 1
+                }
+                if para.isEmpty {
+                    // Defensive: a line that looks like a block start but was not matched by any
+                    // block branch must still advance so parsing always terminates.
+                    para.append(lines[i])
                     i += 1
                 }
                 blocks.append(.paragraph(para.joined(separator: "\n")))
@@ -265,6 +277,8 @@ struct MarkdownPreviewView: View {
             }
             .background(Color.secondary.opacity(0.12))
             .cornerRadius(4)
+        case .table(let table):
+            tableBlock(table)
         case .rule:
             Divider().padding(.vertical, 4)
         case .heading(let level, let text):
@@ -312,6 +326,108 @@ struct MarkdownPreviewView: View {
         case 4: return 18
         default: return 16
         }
+    }
+
+    private func tableColumnWidths(_ table: MarkdownTable) -> [CGFloat] {
+        table.header.indices.map { col in
+            let longest = ([table.header[col]] + table.rows.map { $0[col] })
+                .map { $0.count }
+                .max() ?? 0
+            return min(max(CGFloat(longest) * 7.2 + 18, 76), 260)
+        }
+    }
+
+    private func tableTextAlignment(_ alignment: MarkdownTableAlignment) -> TextAlignment {
+        switch alignment {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        }
+    }
+
+    private func tableFrameAlignment(_ alignment: MarkdownTableAlignment) -> Alignment {
+        switch alignment {
+        case .left: return .topLeading
+        case .center: return .top
+        case .right: return .topTrailing
+        }
+    }
+
+    private func tableCell(
+        _ text: String,
+        width: CGFloat,
+        alignment: MarkdownTableAlignment,
+        isHeader: Bool
+    ) -> some View {
+        Text(MarkdownBlock.inline(text))
+            .font(.system(size: 13, weight: isHeader ? .bold : .regular))
+            .multilineTextAlignment(tableTextAlignment(alignment))
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: max(0, width - 16), alignment: tableFrameAlignment(alignment))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+    }
+
+    private func tableRow(
+        _ cells: [String],
+        widths: [CGFloat],
+        alignments: [MarkdownTableAlignment],
+        isHeader: Bool
+    ) -> some View {
+        let totalWidth = widths.reduce(0, +)
+        return HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(cells.enumerated()), id: \.offset) { index, cell in
+                tableCell(
+                    cell,
+                    width: widths[index],
+                    alignment: alignments.indices.contains(index) ? alignments[index] : .left,
+                    isHeader: isHeader
+                )
+            }
+        }
+        .frame(width: totalWidth, alignment: .leading)
+        .background(isHeader ? Color.secondary.opacity(0.12) : Color.clear)
+        .overlay(alignment: .topLeading) {
+            GeometryReader { geo in
+                Path { path in
+                    var x: CGFloat = 0
+                    for index in widths.indices {
+                        x += widths[index]
+                        if index < widths.count - 1 {
+                            path.move(to: CGPoint(x: x - 0.5, y: 0))
+                            path.addLine(to: CGPoint(x: x - 0.5, y: geo.size.height))
+                        }
+                    }
+                }
+                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+            }
+        }
+    }
+
+    private func tableBlock(_ table: MarkdownTable) -> some View {
+        let widths = tableColumnWidths(table)
+        let totalWidth = widths.reduce(0, +)
+        let gridLine = Color.secondary.opacity(0.25)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                tableRow(table.header, widths: widths, alignments: table.alignments, isHeader: true)
+                ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
+                    Rectangle()
+                        .fill(gridLine)
+                        .frame(width: totalWidth, height: 1)
+                    tableRow(row, widths: widths, alignments: table.alignments, isHeader: false)
+                }
+            }
+            .frame(width: totalWidth, alignment: .leading)
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+            )
+        }
+        .padding(.vertical, 6)
     }
 }
 
