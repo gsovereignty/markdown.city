@@ -15,6 +15,8 @@ final class AppModel: ObservableObject {
 
     @Published var notes: [Note] = []
     @Published var selectedId: String?
+    /// Existing notes open straight into Reading; new notes open in Edit so they can be typed into.
+    @Published var readingMode: Bool = true
     @Published var draftTitle: String = ""
     @Published var draftBody: String = ""
     @Published var draftTags: String = ""
@@ -123,6 +125,7 @@ final class AppModel: ObservableObject {
         } else {
             selectedId = id
             loadDraft(id)
+            if id != nil { readingMode = true }
         }
     }
 
@@ -146,6 +149,7 @@ final class AppModel: ObservableObject {
             refresh()
             selectedId = n.id
             loadDraft(n.id)
+            readingMode = false
             statusMessage = "Created note (queued for sync)"
         } catch {
             statusMessage = "Create failed: \(error.localizedDescription)"
@@ -205,6 +209,7 @@ final class AppModel: ObservableObject {
         case .select(let id):
             selectedId = id
             loadDraft(id)
+            if id != nil { readingMode = true }
         case .newNote:
             newNote()
         case .none:

@@ -53,7 +53,6 @@ struct NoteRowView: View {
 
 struct EditorView: View {
     @EnvironmentObject var model: AppModel
-    @State private var mode: Int = 0
     @State private var confirmDelete = false
 
     var body: some View {
@@ -75,22 +74,22 @@ struct EditorView: View {
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        if mode == 0 {
+                        if !model.readingMode {
                             TextField("Tags (comma separated)", text: $model.draftTags)
                                 .textFieldStyle(.roundedBorder)
                                 .accessibilityIdentifier("note-tags")
                         } else {
                             Spacer()
                         }
-                        Picker("Mode", selection: $mode) {
-                            Text("Edit").tag(0)
-                            Text("Reading").tag(1)
+                        Picker("Mode", selection: $model.readingMode) {
+                            Text("Edit").tag(false)
+                            Text("Reading").tag(true)
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 180)
                         .accessibilityIdentifier("editor-mode")
                     }
-                    if mode == 0 {
+                    if !model.readingMode {
                         TextEditor(text: $model.draftBody)
                             .font(.system(.body, design: .monospaced))
                             .accessibilityIdentifier("note-body")

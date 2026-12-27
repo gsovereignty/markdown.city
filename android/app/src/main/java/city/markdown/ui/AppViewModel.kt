@@ -146,7 +146,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
     fun openNote(id: String) {
         selectedId = id
         loadDraft(id)
-        readingMode = false
+        readingMode = true
         screen = "editor"
     }
 
