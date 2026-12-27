@@ -103,16 +103,16 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
             TopAppBar(
                 title = { Text("Markdown City", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
-                    actionIconContentColor = MaterialTheme.colorScheme.onPrimary,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    actionIconContentColor = MaterialTheme.colorScheme.onSurface,
                 ),
                 actions = {
                     TextButton(onClick = { vm.syncNow(scope) }, enabled = !vm.syncing) {
-                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                     TextButton(onClick = { vm.screen = "settings" }) {
-                        Text("Settings", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                        Text("Settings", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                 }
             )
@@ -181,8 +181,8 @@ fun RelayStatusRow(r: RelayStatus, index: Int) {
     }
     val color = when {
         !r.reachable -> MaterialTheme.colorScheme.error
-        r.hasFailures -> Color(0xFFB26A00)
-        else -> Color(0xFF2E7D32)
+        r.hasFailures -> Color(0xFFFF9230)
+        else -> Color(0xFF30D158)
     }
     val publishLine = if (r.publishAttempts == 0) "Publish: nothing pending"
         else "Publish: ${r.publishSuccesses}/${r.publishAttempts} acknowledged"
@@ -298,29 +298,29 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
             TopAppBar(
                 title = { Text(if (vm.readingMode) "Reading" else "Edit note", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
-                    actionIconContentColor = MaterialTheme.colorScheme.onPrimary,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    actionIconContentColor = MaterialTheme.colorScheme.onSurface,
                 ),
                 navigationIcon = {
-                    TextButton(onClick = { vm.requestBackToList() }) { Text("Back", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1) }
+                    TextButton(onClick = { vm.requestBackToList() }) { Text("Back", color = MaterialTheme.colorScheme.onSurface, maxLines = 1) }
                 },
                 actions = {
                     TextButton(onClick = { vm.readingMode = !vm.readingMode }) {
-                        Text(if (vm.readingMode) "Edit" else "Reading", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                        Text(if (vm.readingMode) "Edit" else "Reading", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                     TextButton(onClick = { vm.saveDraft() }) {
-                        Text("Save", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                        Text("Save", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                     TextButton(
                         onClick = { vm.syncNow(scope) },
                         enabled = !vm.syncing,
                         modifier = Modifier.testTag("editor-sync"),
                     ) {
-                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                     TextButton(onClick = { confirmDelete = true }) {
-                        Text("Delete", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                        Text("Delete", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                 }
             )
@@ -414,12 +414,12 @@ fun SettingsScreen(vm: AppViewModel) {
             TopAppBar(
                 title = { Text("Settings", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimary,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
                 ),
                 navigationIcon = {
                     TextButton(onClick = { vm.screen = "list"; vm.refresh() }) {
-                        Text("Back", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                        Text("Back", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                 }
             )

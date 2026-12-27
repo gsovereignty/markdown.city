@@ -187,7 +187,7 @@ private fun TableRowView(cells: List<String>, alignments: List<TableAlignment>, 
 /** Inline markdown: **bold**, *italic*, _italic_, __bold__, `code`, ~~strike~~, [text](url). */
 fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
     val patterns = listOf(
-        Triple(Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)"), SpanStyle(color = Color(0xFF1F4E79), textDecoration = TextDecoration.Underline), "link"),
+        Triple(Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)"), SpanStyle(color = Color(0xFF419CFF), textDecoration = TextDecoration.Underline), "link"),
         Triple(Regex("\\*\\*(.+?)\\*\\*"), SpanStyle(fontWeight = FontWeight.Bold), "bold"),
         Triple(Regex("__(.+?)__"), SpanStyle(fontWeight = FontWeight.Bold), "bold"),
         Triple(Regex("~~(.+?)~~"), SpanStyle(textDecoration = TextDecoration.LineThrough), "strike"),
