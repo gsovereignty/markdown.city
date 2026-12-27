@@ -249,10 +249,11 @@ fun SyncDetailsDialog(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope
 fun NoteCard(note: Note, onClick: () -> Unit) {
     Card(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Column(Modifier.padding(12.dp)) {
-            Text(note.title.ifEmpty { "(Untitled)" }, fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("note-title-${note.id}"))
-            if (note.body.isNotEmpty()) {
+            Text(noteDisplayTitle(note), fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("note-title-${note.id}"))
+            val snippet = noteBodySnippet(note.body)
+            if (snippet.isNotEmpty()) {
                 Spacer(Modifier.height(3.dp))
-                Text(note.body.replace("\n", " "), maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
+                Text(snippet, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
             }
             Spacer(Modifier.height(4.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -295,7 +296,7 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (vm.previewMode) "Preview" else "Edit note", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                title = { Text(if (vm.readingMode) "Reading" else "Edit note", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     titleContentColor = MaterialTheme.colorScheme.onPrimary,
@@ -305,8 +306,8 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                     TextButton(onClick = { vm.requestBackToList() }) { Text("Back", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1) }
                 },
                 actions = {
-                    TextButton(onClick = { vm.previewMode = !vm.previewMode }) {
-                        Text(if (vm.previewMode) "Edit" else "Preview", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
+                    TextButton(onClick = { vm.readingMode = !vm.readingMode }) {
+                        Text(if (vm.readingMode) "Edit" else "Reading", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
                     }
                     TextButton(onClick = { vm.saveDraft() }) {
                         Text("Save", color = MaterialTheme.colorScheme.onPrimary, maxLines = 1)
@@ -326,36 +327,28 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(12.dp)) {
-            OutlinedTextField(
-                value = vm.draftTitle,
-                onValueChange = { vm.draftTitle = it },
-                label = { Text("Title") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().testTag("title-field"),
-            )
-            Spacer(Modifier.height(6.dp))
-            OutlinedTextField(
-                value = vm.draftTags,
-                onValueChange = { vm.draftTags = it },
-                label = { Text("Tags (comma separated)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().testTag("tags-field"),
-            )
-            Spacer(Modifier.height(8.dp))
-            if (vm.previewMode) {
+            if (vm.readingMode) {
                 Surface(
-                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("markdown-preview"),
+                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("markdown-reading"),
                     color = MaterialTheme.colorScheme.surface,
                     shape = RoundedCornerShape(6.dp),
                     tonalElevation = 2.dp,
                 ) {
                     if (vm.draftBody.isBlank()) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Nothing to preview", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Nothing to read", color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     } else {
                         MarkdownView(vm.draftBody, Modifier.fillMaxSize())
                     }
                 }
             } else {
+                OutlinedTextField(
+                    value = vm.draftTags,
+                    onValueChange = { vm.draftTags = it },
+                    label = { Text("Tags (comma separated)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("tags-field"),
+                )
+                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = vm.draftBody,
                     onValueChange = { vm.draftBody = it },

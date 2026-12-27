@@ -32,7 +32,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
     var pendingCount by mutableStateOf(0)
         private set
     var screen by mutableStateOf("list") // "list" | "editor" | "settings"
-    var previewMode by mutableStateOf(false)
+    var readingMode by mutableStateOf(false)
     var relaysText by mutableStateOf("")
     var identityNsec by mutableStateOf("")
     var showNsec by mutableStateOf(false)
@@ -96,7 +96,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
         if (n == null || n.deleted) {
             selectedId = null
             loadDraft(null)
-            previewMode = false
+            readingMode = false
             showUnsavedDialog = false
             pending = PendingAction.None
             screen = "list"
@@ -135,7 +135,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
             refresh()
             selectedId = n.id
             loadDraft(n.id)
-            previewMode = false
+            readingMode = false
             screen = "editor"
             statusMessage = "Created note (queued for sync)"
         } catch (e: Exception) {
@@ -146,7 +146,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
     fun openNote(id: String) {
         selectedId = id
         loadDraft(id)
-        previewMode = false
+        readingMode = false
         screen = "editor"
     }
 
@@ -174,7 +174,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
     private fun goToList() {
         screen = "list"
         selectedId = null
-        previewMode = false
+        readingMode = false
         refresh()
     }
 
@@ -222,13 +222,18 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
             return false
         }
         val tags = parsedTags()
-        if (existing.title == draftTitle && existing.body == draftBody && existing.tags == tags) {
-            loadedTitle = draftTitle; loadedBody = draftBody; loadedTags = draftTags
+        // The stored title is kept for sync compatibility, but the user never edits it directly:
+        // derive it from the markdown heading (or first line) whenever the note is saved.
+        val derivedTitle = deriveMarkdownTitle(draftBody)
+        val title = derivedTitle.ifEmpty { existing.title.ifEmpty { "Untitled" } }
+        draftTitle = title
+        if (existing.title == title && existing.body == draftBody && existing.tags == tags) {
+            loadedTitle = title; loadedBody = draftBody; loadedTags = draftTags
             statusMessage = "No changes to save"
             return true
         }
         return try {
-            engine.updateNote(id, draftTitle, draftBody, tags)
+            engine.updateNote(id, title, draftBody, tags)
             loadDraft(id)
             refresh()
             statusMessage = "Saved ✓ (queued for sync)"
@@ -246,7 +251,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
             selectedId = null
             loadDraft(null)
             refresh()
-            previewMode = false
+            readingMode = false
             screen = "list"
             statusMessage = "Deleted (tombstone queued for sync)"
         } catch (e: Exception) {

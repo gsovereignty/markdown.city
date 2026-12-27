@@ -21,7 +21,7 @@ One person, two devices, one shared identity keypair: generate on first run, exp
 
 ## Features
 
-- **Local-first notes**: create, read, edit, delete, list, search by title/body/tags substring (leading `#` matches tags; Unicode case-insensitive, spec §8); markdown editing plus rendered preview (headings, lists, code fences, quotes, rules, tables, bold/italic/code/strikethrough); title, tags, created/updated timestamps; SQLite persistence across restarts; fully usable offline.
+- **Local-first notes**: create, read, edit, delete, list, search by title/body/tags substring (leading `#` matches tags; Unicode case-insensitive, spec §8); markdown editing plus a Reading mode (headings, lists, code fences, quotes, rules, tables, bold/italic/code/strikethrough); note titles are derived from the markdown heading, tags, created/updated timestamps; SQLite persistence across restarts; fully usable offline.
 - **Shared identity**: secp256k1 keypair generated on first run; Settings shows npub, reveals/copies `nsec`, imports `nsec1…` or 64-char hex. Both devices import the same `nsec` and can decrypt each other's wraps.
 - **Encrypted Nostr CRUD**: each operation is an inner operation object (`put`/`delete`) in an unsigned rumor (kind 30078, tags `[["d","note:<uuid>"],["v","mc1"]]`) → seal (kind 13, pubkey = identity pubkey, signed by the identity key, NIP-44 v2 to self) → wrap (kind 1059, fresh ephemeral key, randomized `created_at`, single tag `["p", identity_pub]`, NIP-44 v2 ciphertext). Only the wrap is published.
 - **Conflict rule**: per note id, the operation with greatest `(ts, rank, device, op_id)` wins (`ts` in ms; rank delete=1 > put=0). Order-independent, idempotent, deterministic; tombstones are permanent. Full schema in `docs/SYNC_SPEC.md`.
@@ -145,7 +145,7 @@ node verify-relay-redundancy.mjs --nsec-file ../evidence/android/nsec-dump.txt -
 1. **First run** generates an identity keypair locally and stores it in the local SQLite settings table. Open **Settings** to see the npub; **Reveal** shows the nsec, **Copy** copies it, and the import field accepts `nsec1…` or hex.
 2. **Pair devices**: reveal/copy nsec on device A, paste into the import field on device B (or on macOS use `MarkdownCity --cli import-identity --key <nsec>`). Both now share one identity and can decrypt each other's wraps.
 3. **Relays**: Settings lists relays one per line; save to apply. Defaults are the 10 relays listed under Features (all `wss://`, tested in `evidence/relays/SELECTION.md`).
-4. **Notes**: New note creates an "Untitled" op immediately; editing title/tags/body and pressing Save emits an update op; Delete creates a tombstone. Preview renders markdown on both platforms.
+4. **Notes**: New note creates an "Untitled" op immediately; editing tags/body and pressing Save emits an update op (the stored title is derived from the markdown heading for compatibility); Delete creates a tombstone. Reading mode renders markdown on both platforms.
 5. **Sync**: tap Sync. The app publishes pending outbox wraps, fetches all kind-1059 events addressed to the identity pubkey, decrypts/validates each (wrap sig/id → seal sig/id/kind/tags/identity pubkey → rumor id/kind/tags/op validation), inserts new ops, recomputes notes, and shows per-relay status (published/fetched/applied/pending + per-relay lines).
 
 ## Wire format summary (normative: `docs/SYNC_SPEC.md`)

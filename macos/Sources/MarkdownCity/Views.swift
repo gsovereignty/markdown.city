@@ -12,14 +12,17 @@ func formatDate(_ ms: Int64) -> String {
 struct NoteRowView: View {
     let note: Note
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(note.title.isEmpty ? "(Untitled)" : note.title)
+        let snippet = MarkdownNoteTitle.snippet(from: note.body)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(MarkdownNoteTitle.displayTitle(body: note.body, storedTitle: note.title))
                 .font(.headline)
                 .lineLimit(1)
-            Text(note.body.replacingOccurrences(of: "\n", with: " "))
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .lineLimit(2)
+            if !snippet.isEmpty {
+                Text(snippet)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
             HStack(spacing: 6) {
                 Text(formatDate(note.updatedAt))
                     .font(.caption2)
@@ -71,17 +74,17 @@ struct EditorView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("Title", text: $model.draftTitle)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 26, weight: .bold))
-                        .accessibilityIdentifier("note-title")
                     HStack {
-                        TextField("Tags (comma separated)", text: $model.draftTags)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("note-tags")
+                        if mode == 0 {
+                            TextField("Tags (comma separated)", text: $model.draftTags)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityIdentifier("note-tags")
+                        } else {
+                            Spacer()
+                        }
                         Picker("Mode", selection: $mode) {
                             Text("Edit").tag(0)
-                            Text("Preview").tag(1)
+                            Text("Reading").tag(1)
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 180)
@@ -96,7 +99,7 @@ struct EditorView: View {
                                     .stroke(Color.secondary.opacity(0.2))
                             )
                     } else if model.draftBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Nothing to preview")
+                        Text("Nothing to read")
                             .foregroundColor(.secondary)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Color(nsColor: .textBackgroundColor))
@@ -109,7 +112,7 @@ struct EditorView: View {
                             MarkdownPreviewView(markdown: model.draftBody)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .accessibilityIdentifier("markdown-preview")
+                                .accessibilityIdentifier("markdown-reading")
                                 .padding(12)
                         }
                         .background(Color(nsColor: .textBackgroundColor))

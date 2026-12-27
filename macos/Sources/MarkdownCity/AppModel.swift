@@ -160,15 +160,20 @@ final class AppModel: ObservableObject {
             return
         }
         let tags = parsedTags
-        if existing.title == draftTitle && existing.body == draftBody && existing.tags == tags {
-            loadedTitle = draftTitle
+        // The stored title is kept for sync compatibility, but the user never edits it directly:
+        // derive it from the markdown heading (or first line) whenever the note is saved.
+        let derivedTitle = MarkdownNoteTitle.derive(from: draftBody)
+        let title = derivedTitle.isEmpty ? (existing.title.isEmpty ? "Untitled" : existing.title) : derivedTitle
+        draftTitle = title
+        if existing.title == title && existing.body == draftBody && existing.tags == tags {
+            loadedTitle = title
             loadedBody = draftBody
             loadedTags = draftTags
             statusMessage = "No changes to save"
             return
         }
         do {
-            _ = try engine.updateNote(id: id, title: draftTitle, body: draftBody, tags: tags)
+            _ = try engine.updateNote(id: id, title: title, body: draftBody, tags: tags)
             loadDraft(id)
             refresh()
             statusMessage = "Saved ✓ (queued for sync)"
