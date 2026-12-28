@@ -1,37 +1,31 @@
 import Foundation
-import AppKit
 import Combine
-import MarkdownCityCore
 
-func defaultDBPath() -> String {
-    if let env = ProcessInfo.processInfo.environment["MC_DB_PATH"], !env.isEmpty { return env }
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    return home + "/Library/Application Support/MarkdownCity/markdowncity.sqlite"
-}
+@MainActor
+public final class AppModel: ObservableObject {
+    public let store: SQLiteStore
+    public let engine: SyncEngine
+    private let clipboard: (String) -> Void
 
-final class AppModel: ObservableObject {
-    let store: SQLiteStore
-    let engine: SyncEngine
-
-    @Published var notes: [Note] = []
-    @Published var selectedId: String?
+    @Published public var notes: [Note] = []
+    @Published public var selectedId: String?
     /// Existing notes open straight into Reading; new notes open in Edit so they can be typed into.
-    @Published var readingMode: Bool = true
-    @Published var draftTitle: String = ""
-    @Published var draftBody: String = ""
-    @Published var draftTags: String = ""
-    @Published var searchText: String = ""
-    @Published var statusMessage: String = "Ready"
-    @Published var settingsMessage: String = ""
-    @Published var syncing: Bool = false
-    @Published var showSettings: Bool = false
-    @Published var relaysText: String = ""
-    @Published var identityNsec: String = ""
-    @Published var showNsec: Bool = false
-    @Published var lastSync: SyncSummary? = nil
-    @Published var pendingCount: Int = 0
-    @Published var showSyncDetails: Bool = false
-    @Published var showUnsavedDialog: Bool = false
+    @Published public var readingMode: Bool = true
+    @Published public var draftTitle: String = ""
+    @Published public var draftBody: String = ""
+    @Published public var draftTags: String = ""
+    @Published public var searchText: String = ""
+    @Published public var statusMessage: String = "Ready"
+    @Published public var settingsMessage: String = ""
+    @Published public var syncing: Bool = false
+    @Published public var showSettings: Bool = false
+    @Published public var relaysText: String = ""
+    @Published public var identityNsec: String = ""
+    @Published public var showNsec: Bool = false
+    @Published public var lastSync: SyncSummary? = nil
+    @Published public var pendingCount: Int = 0
+    @Published public var showSyncDetails: Bool = false
+    @Published public var showUnsavedDialog: Bool = false
 
     private enum PendingAction {
         case select(String?)
@@ -44,7 +38,8 @@ final class AppModel: ObservableObject {
     private var loadedBody = ""
     private var loadedTags = ""
 
-    init(dbPath: String) throws {
+    public init(dbPath: String, clipboard: @escaping (String) -> Void = { _ in }) throws {
+        self.clipboard = clipboard
         store = try SQLiteStore(path: dbPath)
         let priv = try SyncEngine.loadOrCreateIdentity(store: store)
         engine = try SyncEngine(store: store, identityPriv: priv)
@@ -60,12 +55,12 @@ final class AppModel: ObservableObject {
     }
 
     /// True when the editor fields differ from the baseline last loaded/saved for this note.
-    var isDirty: Bool {
+    public var isDirty: Bool {
         guard selectedId != nil else { return false }
         return draftTitle != loadedTitle || draftBody != loadedBody || draftTags != loadedTags
     }
 
-    func refresh() {
+    public func refresh() {
         do {
             notes = try engine.searchNotes(searchText)
         } catch {
@@ -94,7 +89,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func loadDraft(_ id: String?) {
+    public func loadDraft(_ id: String?) {
         guard let id = id, let n = try? store.getNote(id), !n.deleted else {
             draftTitle = ""
             draftBody = ""
@@ -112,12 +107,12 @@ final class AppModel: ObservableObject {
         loadedTags = draftTags
     }
 
-    func selectionChanged() {
+    public func selectionChanged() {
         loadDraft(selectedId)
     }
 
     /// Called by the sidebar selection binding; prompts before discarding unsaved edits.
-    func requestSelection(_ id: String?) {
+    public func requestSelection(_ id: String?) {
         if id == selectedId { return }
         if isDirty {
             pendingAction = .select(id)
@@ -129,11 +124,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var parsedTags: [String] {
+    public var parsedTags: [String] {
         draftTags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
-    func requestNewNote() {
+    public func requestNewNote() {
         if isDirty {
             pendingAction = .newNote
             showUnsavedDialog = true
@@ -142,7 +137,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func newNote() {
+    public func newNote() {
         do {
             let n = try engine.createNote(title: "Untitled", body: "", tags: [])
             searchText = ""
@@ -156,7 +151,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func saveDraft() {
+    public func saveDraft() {
         guard let id = selectedId else { return }
         guard let existing = try? store.getNote(id), !existing.deleted else {
             statusMessage = "This note was deleted on another device."
@@ -186,18 +181,18 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func saveAndPerformPending() {
+    public func saveAndPerformPending() {
         showUnsavedDialog = false
         saveDraft()
         if !isDirty { performPending() } else { pendingAction = nil }
     }
 
-    func discardAndPerformPending() {
+    public func discardAndPerformPending() {
         showUnsavedDialog = false
         performPending()
     }
 
-    func cancelPending() {
+    public func cancelPending() {
         showUnsavedDialog = false
         pendingAction = nil
     }
@@ -217,7 +212,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func deleteSelected() {
+    public func deleteSelected() {
         guard let id = selectedId else { return }
         do {
             _ = try engine.deleteNote(id: id)
@@ -231,23 +226,23 @@ final class AppModel: ObservableObject {
     }
 
     /// Persisted time of the last completed sync, or "Never" before the first sync.
-    var lastSyncedText: String {
+    public var lastSyncedText: String {
         guard let s = lastSync else { return "Never" }
         return formatDate(s.finishedAt)
     }
 
-    var pendingText: String {
+    public var pendingText: String {
         pendingCount == 1 ? "1 note pending" : "\(pendingCount) notes pending"
     }
 
     /// True when the last sync had a failed relay (or no reachable relay); drives the Retry action.
-    var hasSyncFailures: Bool {
+    public var hasSyncFailures: Bool {
         guard let s = lastSync else { return false }
         return s.allRelaysFailed || s.relays.contains { $0.hasFailures }
     }
 
     /// One-line summary of a sync result (kept in the status footer).
-    func summaryBase(_ s: SyncSummary) -> String {
+    public func summaryBase(_ s: SyncSummary) -> String {
         let okRelays = s.relays.filter { $0.reachable }.count
         if s.published == 0 && okRelays == 0 && s.fetchedEvents == 0 {
             return "Sync failed: no relay reachable. Local notes unaffected."
@@ -255,7 +250,7 @@ final class AppModel: ObservableObject {
         return "Synced: published \(s.published), fetched \(s.fetchedEvents), applied \(s.appliedOps), relays \(okRelays)/\(s.relays.count), pending \(s.pendingRemaining)"
     }
 
-    func summaryMessage(_ s: SyncSummary) -> String {
+    public func summaryMessage(_ s: SyncSummary) -> String {
         var msg = summaryBase(s)
         if !s.resurrectedTitles.isEmpty {
             let shown = s.resurrectedTitles.prefix(3).joined(separator: ", ")
@@ -265,7 +260,7 @@ final class AppModel: ObservableObject {
         return msg
     }
 
-    func syncNow() {
+    public func syncNow() {
         guard !syncing else { return }
         syncing = true
         statusMessage = "Syncing with \(engine.relayURLs.count) relay(s)…"
@@ -273,30 +268,28 @@ final class AppModel: ObservableObject {
         let openedBeforeSync = selectedId
         Task {
             let summary = await eng.sync()
-            DispatchQueue.main.async {
-                self.syncing = false
-                self.lastSync = summary
-                self.refresh()
-                var msg = self.summaryBase(summary)
-                if let opened = openedBeforeSync, self.selectedId == nil, (try? self.store.getNote(opened))?.deleted == true {
-                    msg += " · open note was deleted on another device"
-                }
-                if !summary.resurrectedTitles.isEmpty {
-                    let shown = summary.resurrectedTitles.prefix(3).joined(separator: ", ")
-                    let more = summary.resurrectedTitles.count > 3 ? " (+\(summary.resurrectedTitles.count - 3) more)" : ""
-                    msg += " · restored by newer edit: \(shown)\(more)"
-                }
-                self.statusMessage = msg
+            self.syncing = false
+            self.lastSync = summary
+            self.refresh()
+            var msg = self.summaryBase(summary)
+            if let opened = openedBeforeSync, self.selectedId == nil, (try? self.store.getNote(opened))?.deleted == true {
+                msg += " · open note was deleted on another device"
             }
+            if !summary.resurrectedTitles.isEmpty {
+                let shown = summary.resurrectedTitles.prefix(3).joined(separator: ", ")
+                let more = summary.resurrectedTitles.count > 3 ? " (+\(summary.resurrectedTitles.count - 3) more)" : ""
+                msg += " · restored by newer edit: \(shown)\(more)"
+            }
+            self.statusMessage = msg
         }
     }
 
-    func openSettings() {
+    public func openSettings() {
         settingsMessage = ""
         showSettings = true
     }
 
-    func saveRelays() {
+    public func saveRelays() {
         do {
             let urls = relaysText.split(whereSeparator: { $0 == "\n" || $0 == "," }).map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             try engine.setRelays(urls)
@@ -311,14 +304,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func resetRelays() {
+    public func resetRelays() {
         relaysText = SyncSettings.defaultRelays.joined(separator: "\n")
         saveRelays()
     }
 
     /// Warning shown before importing an identity over existing local notes or pending outbox entries
     /// (SYNC_SPEC §7). Returns nil when the database is fresh and the import can proceed directly.
-    func importWarningMessage() -> String? {
+    public func importWarningMessage() -> String? {
         let notes = (try? store.listNotes().count) ?? 0
         let pending = (try? store.outboxPendingCount()) ?? 0
         if notes == 0 && pending == 0 { return nil }
@@ -328,7 +321,7 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func importIdentity(_ text: String) -> Bool {
+    public func importIdentity(_ text: String) -> Bool {
         do {
             try engine.importIdentity(text)
             identityNsec = engine.nsec
@@ -345,14 +338,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func copyToPasteboard(_ text: String, confirmation: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+    public func copyToPasteboard(_ text: String, confirmation: String) {
+        clipboard(text)
         statusMessage = confirmation
         settingsMessage = confirmation
     }
 
-    func wipeLocalData() {
+    public func wipeLocalData() {
         // Not used; intentionally omitted to protect notes.
     }
 }
+

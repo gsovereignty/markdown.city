@@ -1,5 +1,5 @@
 import XCTest
-@testable import MarkdownCityCore
+import MarkdownCityCore
 
 final class VectorTests: XCTestCase {
     static let vectorsURL = URL(fileURLWithPath: #filePath)

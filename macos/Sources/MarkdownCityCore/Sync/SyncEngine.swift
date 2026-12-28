@@ -13,6 +13,24 @@ public struct RelayStatus: Equatable, Codable {
     public var fetchedEvents: Int = 0
     public var fetchError: String? = nil
 
+    public init(
+        relay: String,
+        publishAttempts: Int = 0,
+        publishSuccesses: Int = 0,
+        publishErrors: [String] = [],
+        fetchOk: Bool = false,
+        fetchedEvents: Int = 0,
+        fetchError: String? = nil
+    ) {
+        self.relay = relay
+        self.publishAttempts = publishAttempts
+        self.publishSuccesses = publishSuccesses
+        self.publishErrors = publishErrors
+        self.fetchOk = fetchOk
+        self.fetchedEvents = fetchedEvents
+        self.fetchError = fetchError
+    }
+
     /// True when the relay acknowledged at least one publish or completed a fetch.
     public var reachable: Bool { fetchOk || publishSuccesses > 0 }
     /// True when any publish or fetch attempt failed on this relay.
@@ -31,6 +49,30 @@ public struct SyncSummary: Equatable, Codable {
     public var duplicates: Int
     public var invalid: Int
     public var relays: [RelayStatus]
+
+    public init(
+        startedAt: Int64,
+        finishedAt: Int64,
+        published: Int,
+        pendingRemaining: Int,
+        fetchedEvents: Int,
+        appliedOps: Int,
+        resurrectedTitles: [String],
+        duplicates: Int,
+        invalid: Int,
+        relays: [RelayStatus]
+    ) {
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.published = published
+        self.pendingRemaining = pendingRemaining
+        self.fetchedEvents = fetchedEvents
+        self.appliedOps = appliedOps
+        self.resurrectedTitles = resurrectedTitles
+        self.duplicates = duplicates
+        self.invalid = invalid
+        self.relays = relays
+    }
 
     /// Number of relays that acknowledged a publish or completed a fetch during this sync.
     public var reachableRelayCount: Int { relays.filter { $0.reachable }.count }

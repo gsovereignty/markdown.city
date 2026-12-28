@@ -1,0 +1,278 @@
+import XCTest
+import MarkdownCityCore
+
+final class AppModelTests: XCTestCase {
+    private func tempDB(_ name: String) -> String {
+        let dir = NSTemporaryDirectory() + "/mc-appmodel-tests-" + name + "-" + UUID().uuidString
+        return dir + "/markdowncity.sqlite"
+    }
+
+    @MainActor
+    private func makeModel(_ name: String, clipboard: @escaping (String) -> Void = { _ in }) throws -> AppModel {
+        try AppModel(dbPath: tempDB(name), clipboard: clipboard)
+    }
+
+    @MainActor
+    func testInitCreatesIdentityDefaultsAndEmptyList() throws {
+        let model = try makeModel("init")
+        XCTAssertTrue(model.notes.isEmpty)
+        XCTAssertNil(model.selectedId)
+        XCTAssertEqual(model.pendingCount, 0)
+        XCTAssertEqual(model.statusMessage, "Ready")
+        XCTAssertEqual(model.lastSyncedText, "Never")
+        XCTAssertEqual(model.pendingText, "0 notes pending")
+        XCTAssertEqual(model.engine.relayURLs, SyncSettings.defaultRelays)
+        XCTAssertEqual(model.relaysText, SyncSettings.defaultRelays.joined(separator: "\n"))
+        XCTAssertTrue(model.engine.npub.hasPrefix("npub1"))
+        XCTAssertTrue(model.identityNsec.hasPrefix("nsec1"))
+        XCTAssertFalse(model.isDirty)
+        XCTAssertFalse(model.hasSyncFailures)
+        XCTAssertNil(model.importWarningMessage())
+    }
+
+    @MainActor
+    func testNewNoteOpensInEditAndSavesDerivedTitle() throws {
+        let model = try makeModel("edit")
+        model.requestNewNote()
+        XCTAssertFalse(model.readingMode)
+        XCTAssertNotNil(model.selectedId)
+        XCTAssertEqual(model.draftTitle, "Untitled")
+        XCTAssertEqual(model.pendingCount, 1)
+        XCTAssertEqual(model.statusMessage, "Created note (queued for sync)")
+        XCTAssertFalse(model.isDirty)
+
+        model.draftBody = "# Hello World\n\nSome **body** text"
+        model.draftTags = "alpha, beta ,, "
+        XCTAssertTrue(model.isDirty)
+        XCTAssertEqual(model.parsedTags, ["alpha", "beta"])
+
+        model.saveDraft()
+        XCTAssertFalse(model.isDirty)
+        XCTAssertEqual(model.draftTitle, "Hello World")
+        XCTAssertEqual(model.draftTags, "alpha, beta")
+        XCTAssertEqual(model.pendingCount, 2)
+        XCTAssertEqual(model.statusMessage, "Saved ✓ (queued for sync)")
+        XCTAssertEqual(model.notes.count, 1)
+        XCTAssertEqual(model.notes[0].title, "Hello World")
+        XCTAssertEqual(model.notes[0].body, "# Hello World\n\nSome **body** text")
+        XCTAssertEqual(model.notes[0].tags, ["alpha", "beta"])
+
+        model.saveDraft()
+        XCTAssertEqual(model.statusMessage, "No changes to save")
+        XCTAssertEqual(model.pendingCount, 2)
+    }
+
+    @MainActor
+    func testUnsavedChangesCancelDiscardAndSavePaths() throws {
+        let model = try makeModel("guard")
+        model.requestNewNote()
+        let firstId = model.selectedId!
+        model.draftBody = "first note body"
+        model.saveDraft()
+
+        model.requestNewNote()
+        let secondId = model.selectedId!
+        model.draftBody = "second draft body"
+        XCTAssertTrue(model.isDirty)
+
+        // Cancel keeps the draft and selection.
+        model.requestSelection(firstId)
+        XCTAssertTrue(model.showUnsavedDialog)
+        model.cancelPending()
+        XCTAssertFalse(model.showUnsavedDialog)
+        XCTAssertEqual(model.selectedId, secondId)
+        XCTAssertEqual(model.draftBody, "second draft body")
+        XCTAssertTrue(model.isDirty)
+
+        // Save and switch saves the draft first, then switches and opens reading mode.
+        model.requestSelection(firstId)
+        XCTAssertTrue(model.showUnsavedDialog)
+        model.saveAndPerformPending()
+        XCTAssertFalse(model.showUnsavedDialog)
+        XCTAssertEqual(model.selectedId, firstId)
+        XCTAssertEqual(model.draftBody, "first note body")
+        XCTAssertTrue(model.readingMode)
+        XCTAssertFalse(model.isDirty)
+        let saved = try model.store.getNote(secondId)!
+        XCTAssertEqual(saved.body, "second draft body")
+
+        // Discard and switch throws away the draft.
+        model.requestSelection(secondId)
+        model.draftBody = "unsaved junk"
+        model.requestSelection(firstId)
+        XCTAssertTrue(model.showUnsavedDialog)
+        model.discardAndPerformPending()
+        XCTAssertEqual(model.selectedId, firstId)
+        XCTAssertEqual(model.draftBody, "first note body")
+        XCTAssertEqual(try model.store.getNote(secondId)!.body, "second draft body")
+
+        // Dirty guard also covers creating a new note.
+        model.draftBody = "dirty edit"
+        model.requestNewNote()
+        XCTAssertTrue(model.showUnsavedDialog)
+        model.discardAndPerformPending()
+        XCTAssertEqual(model.notes.count, 3)
+        XCTAssertFalse(model.readingMode)
+    }
+
+    @MainActor
+    func testDeleteQueuesTombstoneAndClearsSelection() throws {
+        let model = try makeModel("delete")
+        model.requestNewNote()
+        model.draftBody = "to be deleted"
+        model.saveDraft()
+        let id = model.selectedId!
+        let pendingBefore = model.pendingCount
+
+        model.deleteSelected()
+        XCTAssertNil(model.selectedId)
+        XCTAssertEqual(model.draftBody, "")
+        XCTAssertEqual(model.notes.count, 0)
+        XCTAssertEqual(model.pendingCount, pendingBefore + 1)
+        XCTAssertEqual(model.statusMessage, "Deleted (tombstone queued for sync)")
+        XCTAssertEqual(try model.store.getNote(id)!.deleted, true)
+        XCTAssertEqual(model.pendingText, "\(model.pendingCount) notes pending")
+
+        // Saving against a deleted selection is reported and clears the draft state.
+        model.selectedId = id
+        model.draftBody = "ghost edit"
+        model.saveDraft()
+        XCTAssertEqual(model.statusMessage, "The open note was deleted on another device.")
+        XCTAssertNil(model.selectedId)
+    }
+
+    @MainActor
+    func testReconcileReloadsCleanDraftAndKeepsDirtyDraftAfterRemoteUpdate() throws {
+        let model = try makeModel("reconcile")
+        model.requestNewNote()
+        model.draftBody = "# Note\n\nv1"
+        model.saveDraft()
+        let id = model.selectedId!
+
+        // A second device with the same identity first receives the note, then edits it.
+        let remote = try SyncEngine(store: SQLiteStore(path: tempDB("reconcile-remote")), identityPriv: model.engine.identityPriv, now: { Int64(Date().timeIntervalSince1970 * 1000) + 60_000 })
+        let localWrap = try XCTUnwrap(model.store.pendingOutbox().last { $0.noteId == id })
+        guard case .applied = remote.ingest(wrapJson: localWrap.wrapJson) else { return XCTFail("expected remote apply") }
+        let remoteEdit = try remote.updateNote(id: id, title: "Note", body: "# Note\n\nv2 remote", tags: ["remote"])
+        let wrap = try XCTUnwrap(remote.store.pendingOutbox().last { $0.opId == remoteEdit.winOpId }).wrapJson
+        guard case .applied = model.engine.ingest(wrapJson: wrap) else { return XCTFail("expected applied") }
+
+        // Clean draft: refresh reloads the newer remote version.
+        XCTAssertFalse(model.isDirty)
+        model.refresh()
+        XCTAssertEqual(model.draftBody, "# Note\n\nv2 remote")
+        XCTAssertEqual(model.draftTags, "remote")
+        XCTAssertEqual(model.notes.first?.tags, ["remote"])
+
+        // Dirty draft: refresh keeps the user's unsaved edit.
+        model.draftBody = "local unsaved edit"
+        XCTAssertTrue(model.isDirty)
+        model.refresh()
+        XCTAssertEqual(model.draftBody, "local unsaved edit")
+
+        // Remote delete while the open note is dirty clears selection with a message.
+        let remoteDelete = try remote.deleteNote(id: id)
+        XCTAssertTrue(remoteDelete)
+        let deleteWrap = try remote.store.pendingOutbox().last!.wrapJson
+        guard case .applied = model.engine.ingest(wrapJson: deleteWrap) else { return XCTFail("expected applied delete") }
+        model.refresh()
+        XCTAssertNil(model.selectedId)
+        XCTAssertEqual(model.statusMessage, "The open note was deleted on another device.")
+        XCTAssertEqual(model.draftBody, "")
+    }
+
+    @MainActor
+    func testIdentityImportValidationWarningAndClipboard() throws {
+        var copied: [String] = []
+        let model = try makeModel("identity", clipboard: { copied.append($0) })
+
+        model.copyToPasteboard(model.engine.npub, confirmation: "npub copied to clipboard")
+        XCTAssertEqual(copied, [model.engine.npub])
+        XCTAssertEqual(model.statusMessage, "npub copied to clipboard")
+        XCTAssertEqual(model.settingsMessage, "npub copied to clipboard")
+
+        XCTAssertFalse(model.importIdentity("not-a-key"))
+        XCTAssertTrue(model.statusMessage.hasPrefix("Import failed:"))
+        XCTAssertFalse(model.identityNsec.isEmpty)
+
+        // Warning text appears once local notes/pending changes exist.
+        model.requestNewNote()
+        model.draftBody = "body"
+        model.saveDraft()
+        let warning = try XCTUnwrap(model.importWarningMessage())
+        XCTAssertTrue(warning.contains("1 local note and 2 pending changes"))
+        XCTAssertTrue(warning.contains("remain addressed to the previous identity"))
+
+        let newPriv = SyncEngine.newIdentity()
+        let newNsec = Bech32.encode(hrp: "nsec", data: newPriv)
+        let oldNpub = model.engine.npub
+        XCTAssertTrue(model.importIdentity(newNsec))
+        XCTAssertEqual(model.identityNsec, newNsec)
+        XCTAssertNotEqual(model.engine.npub, oldNpub)
+        XCTAssertTrue(model.statusMessage.hasPrefix("Identity imported:"))
+        XCTAssertEqual(model.settingsMessage, model.statusMessage)
+        XCTAssertEqual(model.engine.identityPriv, newPriv)
+
+        // Hex key import is accepted as well.
+        let hexPriv = Hex.encode(SyncEngine.newIdentity())
+        XCTAssertTrue(model.importIdentity(hexPriv))
+        XCTAssertEqual(Hex.encode(model.engine.identityPriv), hexPriv)
+    }
+
+    @MainActor
+    func testRelaySaveValidationResetAndPersistence() throws {
+        let db = tempDB("relays")
+        let model = try AppModel(dbPath: db)
+
+        model.relaysText = "not a url"
+        model.saveRelays()
+        XCTAssertTrue(model.settingsMessage.hasPrefix("Relay update failed:"))
+        XCTAssertTrue(model.statusMessage.hasPrefix("Relay update failed:"))
+        XCTAssertEqual(model.engine.relayURLs, SyncSettings.defaultRelays)
+
+        model.relaysText = "wss://relay.example.com\nws://127.0.0.1:7777\nwss://relay.example.com"
+        model.saveRelays()
+        XCTAssertEqual(model.settingsMessage, "Relays saved (2)")
+        XCTAssertEqual(model.engine.relayURLs, ["wss://relay.example.com", "ws://127.0.0.1:7777"])
+        XCTAssertEqual(model.relaysText, "wss://relay.example.com\nws://127.0.0.1:7777")
+
+        // Persisted across a fresh model on the same database.
+        let reopened = try AppModel(dbPath: db)
+        XCTAssertEqual(reopened.engine.relayURLs, ["wss://relay.example.com", "ws://127.0.0.1:7777"])
+
+        reopened.openSettings()
+        XCTAssertTrue(reopened.showSettings)
+        XCTAssertEqual(reopened.settingsMessage, "")
+
+        reopened.resetRelays()
+        XCTAssertEqual(reopened.engine.relayURLs, SyncSettings.defaultRelays)
+        XCTAssertEqual(reopened.settingsMessage, "Relays saved (10)")
+        XCTAssertEqual(reopened.relaysText, SyncSettings.defaultRelays.joined(separator: "\n"))
+    }
+
+    @MainActor
+    func testSummaryFormattingAndSyncFailureFlag() throws {
+        let model = try makeModel("summary")
+        var statuses = [RelayStatus(relay: "wss://a.example")]
+        statuses[0].fetchOk = true
+        statuses[0].fetchedEvents = 1
+        let ok = SyncSummary(startedAt: 1, finishedAt: 2, published: 2, pendingRemaining: 0, fetchedEvents: 1, appliedOps: 1, resurrectedTitles: [], duplicates: 0, invalid: 0, relays: statuses)
+        XCTAssertFalse(ok.allRelaysFailed)
+        XCTAssertEqual(model.summaryBase(ok), "Synced: published 2, fetched 1, applied 1, relays 1/1, pending 0")
+        XCTAssertEqual(model.summaryMessage(ok), model.summaryBase(ok))
+
+        let failed = SyncSummary(startedAt: 1, finishedAt: 2, published: 0, pendingRemaining: 1, fetchedEvents: 0, appliedOps: 0, resurrectedTitles: [], duplicates: 0, invalid: 0, relays: [RelayStatus(relay: "wss://b.example", fetchError: "timeout")])
+        XCTAssertTrue(failed.allRelaysFailed)
+        XCTAssertEqual(model.summaryBase(failed), "Sync failed: no relay reachable. Local notes unaffected.")
+        model.pendingCount = 1
+        XCTAssertEqual(model.pendingText, "1 note pending")
+
+        model.lastSync = failed
+        XCTAssertTrue(model.hasSyncFailures)
+        XCTAssertEqual(model.lastSyncedText, formatDate(2))
+
+        var resurrected = ok
+        resurrected.resurrectedTitles = ["A", "B", "C", "D"]
+        XCTAssertTrue(model.summaryMessage(resurrected).hasSuffix("· restored by newer edit: A, B, C (+1 more)"))
+    }
+}

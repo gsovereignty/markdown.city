@@ -1,5 +1,5 @@
 import XCTest
-@testable import MarkdownCityCore
+import MarkdownCityCore
 
 final class SyncAndCryptoFlowTests: XCTestCase {
     func makeEngine(_ dir: String, identity: [UInt8], now: @escaping () -> Int64 = { 1_766_700_000_000 }) throws -> SyncEngine {

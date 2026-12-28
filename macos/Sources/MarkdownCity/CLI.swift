@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import MarkdownCityCore
 
@@ -141,3 +142,5 @@ enum CLI {
         return result
     }
 }
+
+#endif

@@ -1,10 +1,10 @@
 #ifndef MC_SECP256K1_SHIM_H
 #define MC_SECP256K1_SHIM_H
 #include <string.h>
-#include "/opt/homebrew/include/secp256k1.h"
-#include "/opt/homebrew/include/secp256k1_ecdh.h"
-#include "/opt/homebrew/include/secp256k1_extrakeys.h"
-#include "/opt/homebrew/include/secp256k1_schnorrsig.h"
+#include "../vendor/include/secp256k1.h"
+#include "../vendor/include/secp256k1_ecdh.h"
+#include "../vendor/include/secp256k1_extrakeys.h"
+#include "../vendor/include/secp256k1_schnorrsig.h"
 
 static inline int mc_ecdh_hash_x(unsigned char *output, const unsigned char *x, const unsigned char *y, void *data) {
     (void)y; (void)data;

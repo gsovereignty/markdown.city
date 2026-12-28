@@ -1,0 +1,179 @@
+import SwiftUI
+import MarkdownCityCore
+
+struct NotesListView: View {
+    @EnvironmentObject var model: AppModel
+    /// Explicit navigation path so relaunching with a selected note still lands on the list.
+    @State private var path: [String] = []
+
+    private var trimmedSearch: String {
+        model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            Group {
+                if model.notes.isEmpty {
+                    emptyState
+                } else {
+                    List {
+                        ForEach(model.notes, id: \.id) { note in
+                            Button(action: { requestOpen(note.id) }) {
+                                NoteRowView(note: note)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("note-row")
+                        }
+                    }
+                    .listStyle(.plain)
+                    .accessibilityIdentifier("notes-list")
+                }
+            }
+            .navigationTitle("Markdown City")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $model.searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Search notes"
+            )
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button(action: { requestNew() }) {
+                        Label("New Note", systemImage: "plus")
+                    }
+                    .accessibilityIdentifier("new-note-button")
+                    Button(action: { model.syncNow() }) {
+                        Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(model.syncing)
+                    .accessibilityIdentifier("sync-button")
+                    Button(action: { model.openSettings() }) {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                    .accessibilityIdentifier("settings-button")
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                statusFooter
+            }
+            .navigationDestination(for: String.self) { _ in
+                NoteDetailView()
+            }
+            .onChange(of: model.selectedId) { newValue in
+                model.selectionChanged()
+                if newValue == nil { path = [] }
+            }
+            .onChange(of: model.searchText) { _ in model.refresh() }
+            .sheet(isPresented: $model.showSettings) {
+                SettingsView().environmentObject(model)
+            }
+            .sheet(isPresented: $model.showSyncDetails) {
+                SyncDetailsView().environmentObject(model)
+            }
+            .confirmationDialog(
+                "Unsaved changes",
+                isPresented: Binding(
+                    get: { model.showUnsavedDialog && path.isEmpty },
+                    set: { if !$0 { model.showUnsavedDialog = false } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Save") {
+                    model.saveAndPerformPending()
+                    syncPathWithSelection()
+                }
+                Button("Discard Changes", role: .destructive) {
+                    model.discardAndPerformPending()
+                    syncPathWithSelection()
+                }
+                Button("Cancel", role: .cancel) { model.cancelPending() }
+            } message: {
+                Text("Your edits to the open note will be lost if you discard them.")
+            }
+        }
+    }
+
+    private func requestOpen(_ id: String) {
+        model.requestSelection(id)
+        if !model.showUnsavedDialog, model.selectedId == id {
+            path = [id]
+        }
+    }
+
+    private func requestNew() {
+        model.requestNewNote()
+        if !model.showUnsavedDialog, let id = model.selectedId {
+            path = [id]
+        }
+    }
+
+    private func syncPathWithSelection() {
+        if let id = model.selectedId {
+            path = [id]
+        } else {
+            path = []
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: trimmedSearch.isEmpty ? "note.text" : "magnifyingglass")
+                .font(.system(size: 34))
+                .foregroundColor(.secondary)
+            Text(trimmedSearch.isEmpty ? "No notes yet" : "No notes match your search")
+                .font(.callout)
+                .foregroundColor(.secondary)
+            if trimmedSearch.isEmpty {
+                Text("Tap + to create a note")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("empty-list-state")
+    }
+
+    private var statusFooter: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                if model.syncing {
+                    ProgressView().scaleEffect(0.7).frame(width: 14, height: 14)
+                }
+                Text(model.statusMessage)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                    .accessibilityIdentifier("status-label")
+                Spacer(minLength: 0)
+            }
+            Text("Last synced: \(model.lastSyncedText)")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .accessibilityIdentifier("last-synced-label")
+            HStack(spacing: 12) {
+                Text(model.pendingText)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("pending-count-label")
+                Spacer(minLength: 0)
+                Button("Sync details") { model.showSyncDetails = true }
+                    .font(.caption2)
+                    .accessibilityIdentifier("sync-details-button")
+                if model.hasSyncFailures {
+                    Button("Retry") { model.syncNow() }
+                        .font(.caption2)
+                        .disabled(model.syncing)
+                        .accessibilityIdentifier("status-retry-button")
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+    }
+}

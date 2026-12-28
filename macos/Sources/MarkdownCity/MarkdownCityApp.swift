@@ -1,4 +1,6 @@
+#if os(macOS)
 import SwiftUI
+import AppKit
 import MarkdownCityCore
 
 struct MarkdownCityApp: App {
@@ -8,7 +10,10 @@ struct MarkdownCityApp: App {
         let dbPath = defaultDBPath()
         let m: AppModel
         do {
-            m = try AppModel(dbPath: dbPath)
+            m = try AppModel(dbPath: dbPath, clipboard: { text in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            })
         } catch {
             fatalError("Failed to open store at \(dbPath): \(error)")
         }
@@ -35,3 +40,12 @@ struct MarkdownCityMain {
         MarkdownCityApp.main()
     }
 }
+
+#else
+import Foundation
+
+@main
+struct MarkdownCityIOSPlaceholder {
+    static func main() {}
+}
+#endif
