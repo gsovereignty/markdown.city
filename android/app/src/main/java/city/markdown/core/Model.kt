@@ -23,6 +23,36 @@ data class Note(
     val winOpId: String,
 )
 
+/** One immutable saved version of a note, projected from a `put` operation. */
+data class NoteVersion(
+    val opId: String,
+    val timestamp: Long,
+    val title: String,
+    val body: String,
+    val tags: List<String>,
+    val device: String,
+)
+
+/** Builds the note history list (newest first) from the operations store. */
+object NoteHistory {
+    fun versions(ops: List<Operation>): List<NoteVersion> {
+        val seen = HashSet<String>()
+        return ops
+            .filter { it.op == "put" && seen.add(it.opId) }
+            .sortedWith { a, b -> Operation.compare(b, a) }
+            .map {
+                NoteVersion(
+                    opId = it.opId,
+                    timestamp = it.ts,
+                    title = it.title ?: "",
+                    body = it.body ?: "",
+                    tags = it.tags ?: emptyList(),
+                    device = it.device,
+                )
+            }
+    }
+}
+
 data class Operation(
     val v: Int = 1,
     val op: String,

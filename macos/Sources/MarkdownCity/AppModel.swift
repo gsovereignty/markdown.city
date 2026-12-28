@@ -31,7 +31,14 @@ final class AppModel: ObservableObject {
     @Published var lastSync: SyncSummary? = nil
     @Published var pendingCount: Int = 0
     @Published var showSyncDetails: Bool = false
+    @Published var showHistory: Bool = false
+    @Published var historyVersions: [NoteVersion] = []
+    @Published var historyPreviewOpId: String? = nil
     @Published var showUnsavedDialog: Bool = false
+
+    var historyPreview: NoteVersion? {
+        historyPreviewOpId.flatMap { id in historyVersions.first { $0.opId == id } }
+    }
 
     private enum PendingAction {
         case select(String?)
@@ -227,6 +234,59 @@ final class AppModel: ObservableObject {
             statusMessage = "Deleted (tombstone queued for sync)"
         } catch {
             statusMessage = "Delete failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Opens the saved-version history for the currently selected note, newest first.
+    func openHistory() {
+        guard let id = selectedId else { return }
+        do {
+            historyVersions = NoteHistory.versions(from: try store.allOps(noteId: id))
+        } catch {
+            historyVersions = []
+            statusMessage = "History error: \(error.localizedDescription)"
+        }
+        historyPreviewOpId = historyVersions.first?.opId
+        showHistory = true
+    }
+
+    func closeHistory() {
+        showHistory = false
+        historyPreviewOpId = nil
+    }
+
+    func selectHistoryVersion(_ opId: String) {
+        if historyVersions.contains(where: { $0.opId == opId }) {
+            historyPreviewOpId = opId
+        }
+    }
+
+    func isCurrentHistoryVersion(_ version: NoteVersion) -> Bool {
+        guard let id = selectedId, let note = try? store.getNote(id) else { return false }
+        return note.winOpId == version.opId
+    }
+
+    /// Restores an older version by saving its content as a new edit (keeps full history, syncs).
+    @discardableResult
+    func restoreHistoryVersion(_ version: NoteVersion) -> Bool {
+        guard let id = selectedId else { return false }
+        guard let existing = try? store.getNote(id), !existing.deleted else {
+            statusMessage = "This note was deleted on another device."
+            closeHistory()
+            refresh()
+            return false
+        }
+        do {
+            _ = try engine.updateNote(id: id, title: version.title, body: version.body, tags: version.tags)
+            loadDraft(id)
+            refresh()
+            readingMode = true
+            statusMessage = "Restored version from \(formatDate(version.timestamp)) (queued for sync)"
+            closeHistory()
+            return true
+        } catch {
+            statusMessage = "Restore failed: \(error.localizedDescription)"
+            return false
         }
     }
 

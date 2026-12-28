@@ -35,6 +35,48 @@ public enum OperationError: Error, LocalizedError {
     }
 }
 
+/// One immutable saved version of a note, projected from a `put` operation.
+public struct NoteVersion: Equatable, Identifiable {
+    public var opId: String
+    public var timestamp: Int64
+    public var title: String
+    public var body: String
+    public var tags: [String]
+    public var device: String
+    public var id: String { opId }
+
+    public init(opId: String, timestamp: Int64, title: String, body: String, tags: [String], device: String) {
+        self.opId = opId
+        self.timestamp = timestamp
+        self.title = title
+        self.body = body
+        self.tags = tags
+        self.device = device
+    }
+}
+
+/// Builds the note history list (newest first) from the operations store.
+public enum NoteHistory {
+    public static func versions(from ops: [Operation]) -> [NoteVersion] {
+        var seen = Set<String>()
+        var puts: [Operation] = []
+        for op in ops where op.op == "put" && seen.insert(op.opId).inserted {
+            puts.append(op)
+        }
+        puts.sort { Operation.compare($0, $1) > 0 }
+        return puts.map {
+            NoteVersion(
+                opId: $0.opId,
+                timestamp: $0.ts,
+                title: $0.title ?? "",
+                body: $0.body ?? "",
+                tags: $0.tags ?? [],
+                device: $0.device
+            )
+        }
+    }
+}
+
 public struct Operation: Equatable {
     public var v: Int
     public var op: String // "put" | "delete"

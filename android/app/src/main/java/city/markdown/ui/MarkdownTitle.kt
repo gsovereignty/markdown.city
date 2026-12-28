@@ -10,9 +10,12 @@ fun deriveMarkdownTitle(body: String): String {
     return headingText(lines[idx]) ?: lines[idx].trim()
 }
 
+/** Title shown for a body + stored title pair: markdown heading first, then the stored title, then "(Untitled)". */
+fun versionDisplayTitle(body: String, storedTitle: String): String =
+    deriveMarkdownTitle(body).ifEmpty { storedTitle.ifEmpty { "(Untitled)" } }
+
 /** Title shown in lists: markdown heading first, then the stored title, then "(Untitled)". */
-fun noteDisplayTitle(note: Note): String =
-    deriveMarkdownTitle(note.body).ifEmpty { note.title.ifEmpty { "(Untitled)" } }
+fun noteDisplayTitle(note: Note): String = versionDisplayTitle(note.body, note.title)
 
 /** Remaining body text for list snippets, with the line used as the title removed. */
 fun noteBodySnippet(body: String): String {
