@@ -10,7 +10,7 @@ One person, two devices, one shared identity keypair: generate on first run, exp
 |---|---|---|
 | Android release APK | `/Volumes/SSD/git/markdown.city/dist/android/markdown-city-release.apk` | 17,254,082 bytes; SHA-256 `70f4b1691b91ae948a6e0f597d105ed493f0ffc4cbc41a6dfc2cc2cddbfe64b9`; versionName 1.0.1 (versionCode 2); signed with APK Signature Scheme v2; package `city.markdown`; minSdk 26; targetSdk 36 |
 | macOS app bundle | `/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.app` | binary 2,399,104 bytes; SHA-256 `9e3ca568a026bf8515677ec121bc14c854eb8c1ab5414a47ccf8925d1ef2aae5`; ad-hoc signed (`codesign --verify` valid); bundle id `city.markdown.MarkdownCity`; macOS 13+ |
-| iOS Simulator app bundle | `/Volumes/SSD/git/markdown.city-worktrees/ios-app/dist/ios/MarkdownCity.app` | **iOS port (2026-12-28):** unsigned Debug simulator build (`CODE_SIGNING_ALLOWED=NO`), 4.8 MB; main executable SHA-256 `3c3cea9f3b8a3d75b917bf53749e05b3b39d591704e2c5ea659fa147ec83db43`, `MarkdownCity.debug.dylib` SHA-256 `bfe6f34fb6c1d8103355143664f1c6abb57b2d142e58f2e0c7ed2adc6e21c2f9`; bundle id `city.markdown.ios`; display name "Markdown City"; iOS 17.0+ universal iPhone/iPad; physical-device/archive signing not done |
+| iOS Simulator app bundle | `/Volumes/SSD/git/markdown.city-worktrees/ios-app/dist/ios/MarkdownCity.app` | **iOS port (2026-12-28):** unsigned Debug simulator build (`CODE_SIGNING_ALLOWED=NO`), 5.2 MB; main executable SHA-256 `3c3cea9f3b8a3d75b917bf53749e05b3b39d591704e2c5ea659fa147ec83db43`, `MarkdownCity.debug.dylib` SHA-256 `6051f836846300fe6671889eb470c3302ce127688eb61f4eda8df476dce649e2`; bundle id `city.markdown.ios`; display name "Markdown City"; iOS 17.0+ universal iPhone/iPad; physical-device/archive signing not done |
 | Normative wire spec | `/Volumes/SSD/git/markdown.city/docs/SYNC_SPEC.md` | event kinds, tags, ciphertext format, conflict order, relay protocol, visible metadata |
 | Shared test vectors | `/Volumes/SSD/git/markdown.city/shared/vectors/vectors.json` | generated with reference `nostr-tools` 2.27.0 by `tools/gen-vectors.mjs` |
 | Evidence | `/Volumes/SSD/git/markdown.city/evidence/` | screenshots, DB dumps, raw relay capture and analyses; index in `evidence/README.md` |
@@ -22,12 +22,12 @@ One person, two devices, one shared identity keypair: generate on first run, exp
 
 ## Features
 
-- **Local-first notes**: create, read, edit, delete, list, search by title/body/tags substring (leading `#` matches tags; Unicode case-insensitive, spec §8); markdown editing plus a Reading mode (headings, lists, code fences, quotes, rules, tables, bold/italic/code/strikethrough); note titles are derived from the markdown heading, tags, created/updated timestamps; SQLite persistence across restarts; fully usable offline.
+- **Local-first notes**: create, read, edit, delete, list, search by title/body/tags substring (leading `#` matches tags; Unicode case-insensitive, spec §8); markdown editing plus a Reading mode (headings, lists, code fences, quotes, rules, tables, bold/italic/code/strikethrough); note titles are derived from the markdown heading, tags, created/updated timestamps; per-note saved-version history (newest-first list, markdown preview, restore as a new edit) on macOS, Android and iOS; SQLite persistence across restarts; fully usable offline.
 - **Shared identity**: secp256k1 keypair generated on first run; Settings shows npub, reveals/copies `nsec`, imports `nsec1…` or 64-char hex. Devices import the same `nsec` and can decrypt each other's wraps.
 - **Encrypted Nostr CRUD**: each operation is an inner operation object (`put`/`delete`) in an unsigned rumor (kind 30078, tags `[["d","note:<uuid>"],["v","mc1"]]`) → seal (kind 13, pubkey = identity pubkey, signed by the identity key, NIP-44 v2 to self) → wrap (kind 1059, fresh ephemeral key, randomized `created_at`, single tag `["p", identity_pub]`, NIP-44 v2 ciphertext). Only the wrap is published.
 - **Conflict rule**: per note id, the operation with greatest `(ts, rank, device, op_id)` wins (`ts` in ms; rank delete=1 > put=0). Order-independent, idempotent, deterministic; tombstones are permanent. Full schema in `docs/SYNC_SPEC.md`.
 - **Relays**: defaults are 10 multi-round-tested public relays — `wss://nostr.middling.mydns.jp`, `wss://relay.ditto.pub`, `wss://relay.coinos.io`, `wss://nostr.data.haus`, `wss://relay.satlantis.io`, `wss://relay.ru.ac.th`, `wss://relay.carlismo.mx`, `wss://nostr.hifish.org`, `wss://relay.grunq.com`, `wss://relay.notoshi.win` (selection in `evidence/relays/SELECTION.md`); editable in all apps. Publish pending outbox wraps to all relays (marked published after ≥1 OK), fetch `{"kinds":[1059],"#p":[identity]}` from all relays, dedupe by event id, keep unacknowledged wraps pending and republish the identical signed wrap on the next sync (outbox-republish-on-next-sync, spec §6), show per-relay status, and degrade gracefully when a relay fails.
-- **Explicit sync**: Sync in the macOS toolbar, Android note list/editor (draft-safe), iOS list toolbar/footer Retry + Sync details / `--cli sync`; explicit on-demand only (no background timer), runs off the UI thread and never blocks local edits. The iOS app is reader-first (existing notes open in Reading, new notes in Edit) with the same markdown blocks/GFM tables, tags, dirty guard, settings and sync-details screens as macOS.
+- **Explicit sync**: Sync in the macOS toolbar, Android note list/editor (draft-safe), iOS list toolbar/footer Retry + Sync details / `--cli sync`; explicit on-demand only (no background timer), runs off the UI thread and never blocks local edits. The iOS app is reader-first (existing notes open in Reading, new notes in Edit) with the same markdown blocks/GFM tables, tags, dirty guard, note history viewer, settings and sync-details screens as macOS.
 
 ## Repository layout
 
@@ -56,7 +56,7 @@ Requirements: macOS 13+, Xcode command-line tools (Swift 6.x tested), system `li
 
 ```bash
 cd /Volumes/SSD/git/markdown.city
-# unit tests (48 shared Swift tests: vectors, wrap reference, crypto, conflict, leak canary, identity import/export, relay validation, tag search, resurrection reporting, identity parsing, AppModel state, MarkdownBlock parser/table/title)
+# unit tests (51 shared Swift tests: vectors, wrap reference, crypto, conflict, leak canary, identity import/export, relay validation, tag search, resurrection reporting, identity parsing, AppModel state, MarkdownBlock parser/table/title, note history)
 (cd macos && swift test)
 # build release .app (uses scratch path /Volumes/SSD/DerivedData/markdown-city-macos) and ad-hoc sign
 ./scripts/build-macos-app.sh
@@ -89,7 +89,7 @@ Requirements: macOS with Xcode 26.5 (iOS 26.5 SDK tested; deployment target iOS 
 cd /Volumes/SSD/git/markdown.city-worktrees/ios-app
 # shared core tests on iOS Simulator (package scheme; separate DerivedData avoids the CLI product name)
 (cd macos && xcodebuild test -scheme MarkdownCity-Package -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath /Volumes/SSD/DerivedData/markdown-city-ios-package)
-# app-project tests: 48 shared unit tests + XCUITest UI flows (local-relay E2E test skips unless ws://127.0.0.1:7777 is up)
+# app-project tests: 51 shared unit tests + XCUITest UI flows (local-relay E2E test skips unless ws://127.0.0.1:7777 is up)
 xcodebuild test -project ios/MarkdownCity.xcodeproj -scheme MarkdownCity -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath /Volumes/SSD/DerivedData/markdown-city-ios
 # build unsigned Simulator app -> dist/ios/MarkdownCity.app
 ./scripts/build-ios-app.sh
@@ -105,7 +105,7 @@ xcrun simctl get_app_container booted city.markdown.ios data
 ./scripts/e2e-ios-local-relay.sh
 ```
 
-Notes: the app target's blueprint name is `MarkdownCityApp` (to avoid a `TEST_TARGET_NAME` collision with the SwiftPM executable product `MarkdownCity` when both share DerivedData); the scheme is still `MarkdownCity`, the product is `MarkdownCity.app`, bundle id `city.markdown.ios`, display name "Markdown City". The app links the shared `MarkdownCityCore` package product from `../macos`. `Info-Debug.plist` adds `NSAppTransportSecurity/NSAllowsLocalNetworking=true` only for `ws://127.0.0.1:7777` local-relay tests; Release `Info.plist` has no ATS exception. The DB path is `<sandbox>/Library/Application Support/MarkdownCity/markdowncity.sqlite` (`MC_DB_PATH` overrides; DEBUG `--ui-testing-reset` starts clean for UI tests). The simulator shares the host loopback, so the local relay is `ws://127.0.0.1:7777` (not `10.0.2.2`). Evidence and 26 XCUITest screenshots are under `evidence/ios/`.
+Notes: the app target's blueprint name is `MarkdownCityApp` (to avoid a `TEST_TARGET_NAME` collision with the SwiftPM executable product `MarkdownCity` when both share DerivedData); the scheme is still `MarkdownCity`, the product is `MarkdownCity.app`, bundle id `city.markdown.ios`, display name "Markdown City". The app links the shared `MarkdownCityCore` package product from `../macos`. `Info-Debug.plist` adds `NSAppTransportSecurity/NSAllowsLocalNetworking=true` only for `ws://127.0.0.1:7777` local-relay tests; Release `Info.plist` has no ATS exception. The DB path is `<sandbox>/Library/Application Support/MarkdownCity/markdowncity.sqlite` (`MC_DB_PATH` overrides; DEBUG `--ui-testing-reset` starts clean for UI tests). The simulator shares the host loopback, so the local relay is `ws://127.0.0.1:7777` (not `10.0.2.2`). Evidence and 30 XCUITest screenshots are under `evidence/ios/`.
 
 ### Android
 

@@ -275,4 +275,47 @@ final class AppModelTests: XCTestCase {
         resurrected.resurrectedTitles = ["A", "B", "C", "D"]
         XCTAssertTrue(model.summaryMessage(resurrected).hasSuffix("· restored by newer edit: A, B, C (+1 more)"))
     }
+
+    @MainActor
+    func testHistoryOpensSelectsRestoresAndCloses() throws {
+        let model = try makeModel("history")
+        model.requestNewNote()
+        model.draftBody = "# V1\n\nbody one"
+        model.saveDraft()
+        model.draftBody = "# V2\n\nbody two"
+        model.saveDraft()
+
+        model.openHistory()
+        XCTAssertTrue(model.showHistory)
+        XCTAssertEqual(model.historyVersions.count, 3) // initial blank put + two saves
+        XCTAssertEqual(model.historyPreviewOpId, model.historyVersions.first?.opId)
+        XCTAssertEqual(model.historyPreview?.body, "# V2\n\nbody two")
+        XCTAssertTrue(model.isCurrentHistoryVersion(model.historyVersions[0]))
+        XCTAssertFalse(model.isCurrentHistoryVersion(model.historyVersions[1]))
+
+        let older = model.historyVersions[1]
+        model.selectHistoryVersion(older.opId)
+        XCTAssertEqual(model.historyPreviewOpId, older.opId)
+        XCTAssertEqual(model.historyPreview?.body, "# V1\n\nbody one")
+        model.selectHistoryVersion("not-a-version")
+        XCTAssertEqual(model.historyPreviewOpId, older.opId)
+
+        XCTAssertTrue(model.restoreHistoryVersion(older))
+        XCTAssertFalse(model.showHistory)
+        XCTAssertNil(model.historyPreviewOpId)
+        XCTAssertEqual(model.draftBody, "# V1\n\nbody one")
+        XCTAssertEqual(model.draftTitle, "V1")
+        XCTAssertTrue(model.readingMode)
+        XCTAssertTrue(model.statusMessage.hasPrefix("Restored version from"))
+        XCTAssertEqual(model.pendingCount, 4)
+        XCTAssertEqual(model.notes.first?.body, "# V1\n\nbody one")
+
+        model.openHistory()
+        XCTAssertEqual(model.historyVersions.count, 4)
+        XCTAssertEqual(model.historyVersions.first?.body, "# V1\n\nbody one")
+        XCTAssertTrue(model.isCurrentHistoryVersion(model.historyVersions.first!))
+        model.closeHistory()
+        XCTAssertFalse(model.showHistory)
+        XCTAssertNil(model.historyPreviewOpId)
+    }
 }

@@ -463,6 +463,91 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         waitForLabel(anyElement(relaunched, "status-label"), toContain: "Sync failed")
         attach(relaunched, "20b-offline-relaunch-pending")
     }
+
+    func testNoteHistoryPreviewAndRestore() throws {
+        let app = launchApp(reset: true)
+        createNote(app, body: "# History One\n\nfirst body", tags: "hist")
+        let oneRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "History One")).firstMatch
+        XCTAssertTrue(oneRow.waitForExistence(timeout: 10))
+        oneRow.tap()
+        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
+
+        // Second saved version.
+        tapSegment(app, "Edit")
+        let body2 = app.textViews["note-body"]
+        XCTAssertTrue(body2.waitForExistence(timeout: 5))
+        replaceText(body2, with: "# History Two\n\nsecond body", app: app)
+        dismissKeyboard(app)
+        app.buttons["save-button"].tap()
+        tapSegment(app, "Reading")
+        XCTAssertTrue(app.staticTexts["History Two"].waitForExistence(timeout: 10))
+
+        // Third saved version.
+        tapSegment(app, "Edit")
+        let body3 = app.textViews["note-body"]
+        XCTAssertTrue(body3.waitForExistence(timeout: 5))
+        replaceText(body3, with: "# History Three\n\nthird body", app: app)
+        dismissKeyboard(app)
+        app.buttons["save-button"].tap()
+        tapSegment(app, "Reading")
+        XCTAssertTrue(app.staticTexts["History Three"].waitForExistence(timeout: 10))
+
+        // Open history: newest version is listed first and marked Current.
+        let historyButton = app.buttons["history-button"]
+        XCTAssertTrue(historyButton.waitForExistence(timeout: 5))
+        historyButton.tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        let versionRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "history-version-"))
+        let newestRow = versionRows.element(boundBy: 0)
+        XCTAssertTrue(newestRow.waitForExistence(timeout: 10))
+        XCTAssertGreaterThanOrEqual(versionRows.count, 4) // initial blank version + three saves
+        XCTAssertTrue(newestRow.label.contains("History Three"), "Newest row label: \(newestRow.label)")
+        XCTAssertTrue(newestRow.label.contains("Current"), "Newest row label: \(newestRow.label)")
+        attach(app, "27-history-list")
+
+        // Preview an older version and restore it.
+        let olderRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS[c] %@", "history-version-", "History One")).firstMatch
+        XCTAssertTrue(olderRow.waitForExistence(timeout: 5))
+        olderRow.tap()
+        XCTAssertTrue(anyElement(app, "history-preview-body").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["History One"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["first body"].waitForExistence(timeout: 5))
+        let restoreButton = app.buttons["history-restore-button"]
+        XCTAssertTrue(restoreButton.waitForExistence(timeout: 5))
+        XCTAssertEqual(restoreButton.label, "Restore this version")
+        XCTAssertTrue(restoreButton.isEnabled)
+        attach(app, "28-history-preview-older")
+        restoreButton.tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["History One"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["first body"].waitForExistence(timeout: 5))
+        attach(app, "29-history-restored")
+
+        // Restored content is now the newest/current version and cannot be restored again.
+        XCTAssertTrue(app.buttons["history-button"].waitForExistence(timeout: 5))
+        app.buttons["history-button"].tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        let restoredRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "history-version-")).element(boundBy: 0)
+        XCTAssertTrue(restoredRow.waitForExistence(timeout: 10))
+        XCTAssertTrue(restoredRow.label.contains("History One"), "Restored row label: \(restoredRow.label)")
+        XCTAssertTrue(restoredRow.label.contains("Current"), "Restored row label: \(restoredRow.label)")
+        restoredRow.tap()
+        XCTAssertTrue(anyElement(app, "history-preview-body").waitForExistence(timeout: 10))
+        let currentButton = app.buttons["history-restore-button"]
+        XCTAssertTrue(currentButton.waitForExistence(timeout: 5))
+        XCTAssertEqual(currentButton.label, "Current version")
+        XCTAssertFalse(currentButton.isEnabled)
+        attach(app, "30-history-preview-current")
+        app.buttons["history-preview-back"].tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        app.buttons["history-close"].tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["history-button"].waitForExistence(timeout: 5))
+        app.buttons["back-button"].tap()
+        XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
+        waitForLabel(anyElement(app, "status-label"), toContain: "Restored version")
+    }
 }
 
 final class LocalRelayE2ETests: MarkdownCityUITestCase {

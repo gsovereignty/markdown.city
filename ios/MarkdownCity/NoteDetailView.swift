@@ -83,6 +83,11 @@ struct NoteDetailView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("save-button")
+                Button(action: { model.openHistory() }) {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("history-button")
                 Button(role: .destructive, action: { confirmDelete = true }) {
                     Label("Delete", systemImage: "trash")
                 }
@@ -134,6 +139,9 @@ struct NoteDetailView: View {
             Button("Cancel", role: .cancel) { model.cancelPending() }
         } message: {
             Text("Your edits to the open note will be lost if you discard them.")
+        }
+        .sheet(isPresented: $model.showHistory) {
+            HistoryView().environmentObject(model)
         }
     }
 }
