@@ -6,6 +6,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import city.markdown.core.AndroidSQLiteStore
 import city.markdown.core.Note
+import city.markdown.core.NoteHistory
+import city.markdown.core.NoteVersion
 import city.markdown.core.RelayStatus
 import city.markdown.core.SyncEngine
 import city.markdown.core.SyncSettings
@@ -60,8 +62,16 @@ class AppViewModel(
         private set
     var pendingCount by mutableStateOf(0)
         private set
-    var screen by mutableStateOf("list") // "list" | "editor" | "settings"
+    var screen by mutableStateOf("list") // "list" | "editor" | "settings" | "history"
     var readingMode by mutableStateOf(false)
+    /** Saved versions of the open note (newest first) while the history screen is open. */
+    var historyVersions by mutableStateOf<List<NoteVersion>>(emptyList())
+        private set
+    /** Selected history version for preview; null shows the version list. */
+    var historyPreviewOpId by mutableStateOf<String?>(null)
+        private set
+    val historyPreview: NoteVersion?
+        get() = historyPreviewOpId?.let { opId -> historyVersions.firstOrNull { it.opId == opId } }
     var relaysText by mutableStateOf("")
     var identityNsec by mutableStateOf("")
     var showNsec by mutableStateOf(false)
@@ -236,6 +246,7 @@ class AppViewModel(
         screen = "list"
         selectedId = null
         readingMode = false
+        historyPreviewOpId = null
         refresh()
     }
 
@@ -244,11 +255,68 @@ class AppViewModel(
         readingMode = reading
     }
 
+    /** Opens the saved-version history for the currently open note. */
+    fun openHistory() {
+        val id = selectedId ?: return
+        historyVersions = try {
+            NoteHistory.versions(store.allOps(id))
+        } catch (e: Exception) {
+            statusMessage = "History error: ${e.message}"
+            emptyList()
+        }
+        historyPreviewOpId = null
+        screen = "history"
+    }
+
+    fun closeHistory() {
+        historyPreviewOpId = null
+        screen = if (selectedId != null) "editor" else "list"
+    }
+
+    fun previewHistoryVersion(opId: String) {
+        if (historyVersions.any { it.opId == opId }) historyPreviewOpId = opId
+    }
+
+    fun closeHistoryPreview() {
+        historyPreviewOpId = null
+    }
+
+    fun isCurrentHistoryVersion(version: NoteVersion): Boolean =
+        selectedId?.let { store.getNote(it)?.winOpId } == version.opId
+
+    /** Restores an older version by saving its content as a new edit (keeps full history, syncs). */
+    fun restoreHistoryVersion(opId: String): Boolean {
+        val id = selectedId ?: return false
+        val existing = store.getNote(id)
+        if (existing == null || existing.deleted) {
+            statusMessage = "This note was deleted on another device."
+            closeHistory()
+            refresh()
+            return false
+        }
+        val version = historyVersions.firstOrNull { it.opId == opId } ?: return false
+        return try {
+            engine.updateNote(id, version.title, version.body, version.tags)
+            loadDraft(id)
+            refresh()
+            readingMode = true
+            setReaderAnchor(0, 0)
+            historyPreviewOpId = null
+            screen = "editor"
+            statusMessage = "Restored version from ${formatDate(version.timestamp)} (queued for sync)"
+            true
+        } catch (e: Exception) {
+            statusMessage = "Restore failed: ${e.message}"
+            false
+        }
+    }
+
     /** Handles the Android system Back button while not on the list screen. */
     fun handleSystemBack() {
         when (screen) {
             "settings" -> { screen = "list"; refresh() }
             "editor" -> requestBackToList()
+            "history" -> { if (historyPreviewOpId != null) closeHistoryPreview() else closeHistory() }
             else -> { /* list screen: default behavior */ }
         }
     }

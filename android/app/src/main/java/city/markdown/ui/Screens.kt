@@ -66,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import city.markdown.core.Note
+import city.markdown.core.NoteVersion
 import city.markdown.core.RelayStatus
 import city.markdown.core.SyncEngine
 import java.text.SimpleDateFormat
@@ -90,6 +91,7 @@ fun AppRoot(vm: AppViewModel) {
         } else {
             when (vm.screen) {
                 "editor" -> EinkEditorScreen(vm, scope)
+                "history" -> EinkHistoryScreen(vm)
                 "settings" -> EinkSettingsScreen(vm)
                 else -> EinkListScreen(vm, scope)
             }
@@ -98,6 +100,7 @@ fun AppRoot(vm: AppViewModel) {
     }
     when (vm.screen) {
         "editor" -> EditorScreen(vm, scope)
+        "history" -> HistoryScreen(vm)
         "settings" -> SettingsScreen(vm)
         else -> ListScreen(vm, scope)
     }
@@ -447,6 +450,13 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                TextButton(
+                    onClick = { vm.openHistory() },
+                    enabled = vm.selectedId != null,
+                    modifier = Modifier.testTag("editor-history"),
+                ) {
+                    Text("History", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                }
             }
         }
     }
@@ -460,6 +470,170 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
+    }
+}
+
+fun historyDeviceLabel(device: String, currentDevice: String): String =
+    if (device == currentDevice) "This device" else device.take(8)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HistoryScreen(vm: AppViewModel) {
+    val preview = vm.historyPreview
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        if (preview != null) "Version ${formatDate(preview.timestamp)}" else "History",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+                navigationIcon = {
+                    TextButton(
+                        onClick = { if (preview != null) vm.closeHistoryPreview() else vm.closeHistory() },
+                        modifier = Modifier.testTag("history-back"),
+                    ) {
+                        Text("Back", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        if (preview == null) {
+            if (vm.historyVersions.isEmpty()) {
+                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                    Text("No saved versions for this note.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxSize().padding(padding).padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(vm.historyVersions, key = { it.opId }) { v ->
+                        HistoryCard(
+                            version = v,
+                            isCurrent = vm.isCurrentHistoryVersion(v),
+                            deviceLabel = historyDeviceLabel(v.device, vm.engine.deviceId),
+                            onClick = { vm.previewHistoryVersion(v.opId) },
+                        )
+                    }
+                }
+            }
+        } else {
+            val isCurrent = vm.isCurrentHistoryVersion(preview)
+            Column(Modifier.fillMaxSize().padding(padding).padding(12.dp)) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("history-preview-body"),
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(6.dp),
+                    tonalElevation = 2.dp,
+                ) {
+                    if (preview.body.isBlank()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("Nothing to read", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        MarkdownView(preview.body, Modifier.fillMaxSize())
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "${formatDate(preview.timestamp)} · ${historyDeviceLabel(preview.device, vm.engine.deviceId)}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (preview.tags.isNotEmpty()) {
+                            Text(
+                                preview.tags.joinToString(" ") { "#$it" },
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { vm.restoreHistoryVersion(preview.opId) },
+                        enabled = !isCurrent,
+                        modifier = Modifier.testTag("history-restore"),
+                    ) {
+                        Text(if (isCurrent) "Current version" else "Restore this version")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabel: String, onClick: () -> Unit) {
+    Card(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .testTag("history-version-${version.opId}")
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    versionDisplayTitle(version.body, version.title),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isCurrent) {
+                    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(4.dp)) {
+                        Text(
+                            "Current",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+            }
+            val snippet = noteBodySnippet(version.body)
+            if (snippet.isNotEmpty()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    snippet,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp,
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                buildString {
+                    append(formatDate(version.timestamp))
+                    append(" · ")
+                    append(deviceLabel)
+                    version.tags.take(3).forEach { append("  #"); append(it) }
+                    if (version.tags.size > 3) append("  +${version.tags.size - 3}")
+                },
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

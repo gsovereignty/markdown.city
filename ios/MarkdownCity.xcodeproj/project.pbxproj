@@ -23,6 +23,7 @@
 		C50000000000000000000004 /* MarkdownTitleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000004 /* MarkdownTitleTests.swift */; };
 		C50000000000000000000005 /* SyncAndCryptoFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000005 /* SyncAndCryptoFlowTests.swift */; };
 		C50000000000000000000006 /* VectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000006 /* VectorTests.swift */; };
+		C50000000000000000000007 /* NoteHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000007 /* NoteHistoryTests.swift */; };
 		C60000000000000000000001 /* MarkdownCityCore in Frameworks */ = {isa = PBXBuildFile; productRef = A30000000000000000000002 /* MarkdownCityCore */; };
 		C70000000000000000000001 /* MarkdownCityUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B50000000000000000000001 /* MarkdownCityUITests.swift */; };
 /* End PBXBuildFile section */
@@ -55,6 +56,7 @@
 		B40000000000000000000004 /* MarkdownTitleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Tests/MarkdownCityCoreTests/MarkdownTitleTests.swift"; sourceTree = "<group>"; };
 		B40000000000000000000005 /* SyncAndCryptoFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Tests/MarkdownCityCoreTests/SyncAndCryptoFlowTests.swift"; sourceTree = "<group>"; };
 		B40000000000000000000006 /* VectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Tests/MarkdownCityCoreTests/VectorTests.swift"; sourceTree = "<group>"; };
+		B40000000000000000000007 /* NoteHistoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macos/Tests/MarkdownCityCoreTests/NoteHistoryTests.swift"; sourceTree = "<group>"; };
 		B50000000000000000000001 /* MarkdownCityUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownCityUITests.swift; sourceTree = "<group>"; };
 		B10000000000000000000001 /* MarkdownCity.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MarkdownCity.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000000000000000000002 /* MarkdownCityTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MarkdownCityTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -136,6 +138,7 @@
 				B40000000000000000000004 /* MarkdownTitleTests.swift */,
 				B40000000000000000000005 /* SyncAndCryptoFlowTests.swift */,
 				B40000000000000000000006 /* VectorTests.swift */,
+				B40000000000000000000007 /* NoteHistoryTests.swift */,
 			);
 			name = MarkdownCityTests;
 			sourceTree = "<group>";
@@ -289,6 +292,7 @@
 				C50000000000000000000004 /* MarkdownTitleTests.swift in Sources */,
 				C50000000000000000000005 /* SyncAndCryptoFlowTests.swift in Sources */,
 				C50000000000000000000006 /* VectorTests.swift in Sources */,
+				C50000000000000000000007 /* NoteHistoryTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

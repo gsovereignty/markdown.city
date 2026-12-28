@@ -119,6 +119,10 @@ struct EditorView: View {
                         }
                         .keyboardShortcut("s", modifiers: .command)
                         .accessibilityIdentifier("save-button")
+                        Button(action: { model.openHistory() }) {
+                            Label("History", systemImage: "clock.arrow.circlepath")
+                        }
+                        .accessibilityIdentifier("history-button")
                         Button(role: .destructive, action: { confirmDelete = true }) {
                             Label("Delete", systemImage: "trash")
                         }
@@ -566,6 +570,153 @@ struct SyncDetailsView: View {
     }
 }
 
+
+struct HistoryView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Note history")
+                    .font(.headline)
+                Spacer()
+                Button("Close") { model.closeHistory() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("history-close")
+            }
+            .padding(12)
+            Divider()
+            if model.historyVersions.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 30))
+                        .foregroundColor(.secondary)
+                    Text("No saved versions for this note.")
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    List(selection: Binding(
+                        get: { model.historyPreviewOpId },
+                        set: { newValue in
+                            if let id = newValue { model.selectHistoryVersion(id) }
+                        }
+                    )) {
+                        ForEach(model.historyVersions) { v in
+                            HistoryVersionRow(version: v, isCurrent: model.isCurrentHistoryVersion(v))
+                                .tag(v.opId)
+                                .accessibilityIdentifier("history-version-\(v.opId)")
+                        }
+                    }
+                    .listStyle(.sidebar)
+                    .frame(width: 260)
+                    Divider()
+                    if let v = model.historyPreview {
+                        HistoryPreviewPane(
+                            version: v,
+                            isCurrent: model.isCurrentHistoryVersion(v),
+                            deviceLabel: deviceLabel(v.device),
+                            onRestore: { model.restoreHistoryVersion(v) }
+                        )
+                    } else {
+                        Text("Select a version to preview.")
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+        }
+        .frame(width: 860, height: 580)
+    }
+
+    private func deviceLabel(_ device: String) -> String {
+        device == model.engine.deviceId ? "This device" : String(device.prefix(8))
+    }
+}
+
+struct HistoryVersionRow: View {
+    let version: NoteVersion
+    let isCurrent: Bool
+
+    private var snippet: String { MarkdownNoteTitle.snippet(from: version.body) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(MarkdownNoteTitle.displayTitle(body: version.body, storedTitle: version.title))
+                    .font(.headline)
+                    .lineLimit(1)
+                if isCurrent {
+                    Text("Current")
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.18))
+                        .cornerRadius(4)
+                }
+            }
+            if !snippet.isEmpty {
+                Text(snippet)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+            Text(formatDate(version.timestamp))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct HistoryPreviewPane: View {
+    let version: NoteVersion
+    let isCurrent: Bool
+    let deviceLabel: String
+    let onRestore: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView {
+                if version.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("Nothing to read")
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(20)
+                } else {
+                    MarkdownPreviewView(markdown: version.body)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .textBackgroundColor))
+            .accessibilityIdentifier("history-preview-body")
+            Divider()
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(formatDate(version.timestamp)) · \(deviceLabel)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if !version.tags.isEmpty {
+                        Text(version.tags.map { "#" + $0 }.joined(separator: " "))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+                Button(isCurrent ? "Current version" : "Restore this version", action: onRestore)
+                    .disabled(isCurrent)
+                    .accessibilityIdentifier("history-restore-button")
+            }
+            .padding(12)
+        }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
 
@@ -669,6 +820,7 @@ struct ContentView: View {
         .onChange(of: model.searchText) { _ in model.refresh() }
         .sheet(isPresented: $model.showSettings) { SettingsView().environmentObject(model) }
         .sheet(isPresented: $model.showSyncDetails) { SyncDetailsView().environmentObject(model) }
+        .sheet(isPresented: $model.showHistory) { HistoryView().environmentObject(model) }
         .confirmationDialog("Unsaved changes", isPresented: $model.showUnsavedDialog, titleVisibility: .visible) {
             Button("Save") { model.saveAndPerformPending() }
             Button("Discard Changes", role: .destructive) { model.discardAndPerformPending() }

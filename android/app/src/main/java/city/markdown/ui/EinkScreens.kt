@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import city.markdown.core.Note
+import city.markdown.core.NoteVersion
 import city.markdown.core.RelayStatus
 import city.markdown.core.SyncEngine
 import kotlinx.coroutines.CoroutineScope
@@ -571,6 +572,11 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
                         modifier = Modifier.testTag("editor-display"),
                     )
                     EinkButton(
+                        text = "History",
+                        onClick = { vm.openHistory() },
+                        modifier = Modifier.testTag("editor-history"),
+                    )
+                    EinkButton(
                         text = "Edit",
                         onClick = { vm.applyReadingMode(false) },
                         modifier = Modifier.testTag("editor-edit-mode"),
@@ -608,6 +614,11 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
                         text = "Reading",
                         onClick = { vm.applyReadingMode(true) },
                         modifier = Modifier.testTag("editor-reading-mode"),
+                    )
+                    EinkButton(
+                        text = "History",
+                        onClick = { vm.openHistory() },
+                        modifier = Modifier.testTag("editor-history"),
                     )
                     EinkButton(
                         text = if (vm.syncing) "Syncing…" else "Sync",
@@ -988,4 +999,225 @@ fun EinkUnsavedDialog(vm: AppViewModel) {
             EinkDialogAction(label = "Cancel", onClick = { vm.cancelPending() }, testTag = "unsaved-cancel"),
         ),
     )
+}
+
+/** E-ink note history: paginated static list of saved versions followed by a paginated preview
+ *  with a Restore action. No dialogs, animations, or scrolling; hardware page keys work. */
+@Composable
+fun EinkHistoryScreen(vm: AppViewModel) {
+    // Kept here so returning from the preview stays on the same list page.
+    var page by remember { mutableStateOf(0) }
+    val preview = vm.historyPreview
+    if (preview != null) {
+        EinkHistoryPreview(vm, preview)
+    } else {
+        EinkHistoryList(vm, page, onPageChange = { page = it })
+    }
+}
+
+@Composable
+private fun EinkHistoryPreview(vm: AppViewModel, version: NoteVersion) {
+    val isCurrent = vm.isCurrentHistoryVersion(version)
+    var anchorBlock by remember(version.opId) { mutableStateOf(0) }
+    var anchorOffset by remember(version.opId) { mutableStateOf(0) }
+    EinkScreen {
+        EinkTopBar(
+            title = "Version ${formatDate(version.timestamp)}",
+            navigation = {
+                EinkButton(
+                    text = "Back",
+                    onClick = { vm.closeHistoryPreview() },
+                    modifier = Modifier.testTag("history-preview-back"),
+                )
+            },
+            actions = {
+                EinkButton(
+                    text = if (isCurrent) "Current version" else "Restore this version",
+                    onClick = { vm.restoreHistoryVersion(version.opId) },
+                    enabled = !isCurrent,
+                    primary = !isCurrent,
+                    modifier = Modifier.testTag("history-restore"),
+                )
+            },
+        )
+        val tags = version.tags.joinToString(" ") { "#$it" }
+        val meta = buildString {
+            append("Saved on ")
+            append(historyDeviceLabel(version.device, vm.engine.deviceId))
+            if (tags.isNotEmpty()) {
+                append(" · ")
+                append(tags)
+            }
+        }
+        Text(
+            meta,
+            fontSize = 14.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+        HorizontalDivider(color = Color.Black, thickness = 1.dp)
+        EinkReaderPage(
+            markdown = version.body,
+            textSizeSp = vm.readerTextSize,
+            lineSpacingTenths = vm.readerLineSpacingTenths,
+            marginDp = vm.readerMargin,
+            anchorBlock = anchorBlock,
+            anchorOffset = anchorOffset,
+            onAnchorChange = { b, o -> anchorBlock = b; anchorOffset = o },
+            modifier = Modifier.weight(1f).fillMaxWidth().testTag("history-preview-body"),
+        )
+    }
+}
+
+@Composable
+private fun EinkHistoryList(vm: AppViewModel, page: Int, onPageChange: (Int) -> Unit) {
+    val focusRequester = remember { FocusRequester() }
+    val keyHandle = remember { EinkPageKeyHandle() }
+    val density = LocalDensity.current
+    val footerHeight = einkPaginationFooterHeight()
+    val rowHeight = einkNoteRowHeight()
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    EinkScreen(
+        modifier = Modifier
+            .focusRequester(focusRequester)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                val dir = einkPageKeyDirection(event, includeSpace = false)
+                if (dir == 0) {
+                    false
+                } else {
+                    if (dir > 0) keyHandle.next?.invoke() else keyHandle.prev?.invoke()
+                    true
+                }
+            },
+    ) {
+        EinkTopBar(
+            title = "History",
+            navigation = {
+                EinkButton(
+                    text = "Back",
+                    onClick = { vm.closeHistory() },
+                    modifier = Modifier.testTag("history-back"),
+                )
+            },
+        )
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val footerPx = with(density) { footerHeight.toPx() }
+            val verticalPaddingPx = with(density) { 16.dp.toPx() }
+            val rowHeightPx = with(density) { rowHeight.toPx() }
+            val spacingPx = with(density) { 8.dp.toPx() }
+            val availableHeightPx = (constraints.maxHeight - footerPx - verticalPaddingPx).coerceAtLeast(1f)
+            val perPage = maxOf(1, ((availableHeightPx + spacingPx) / (rowHeightPx + spacingPx)).toInt())
+            val totalPages = if (vm.historyVersions.isEmpty()) 0 else (vm.historyVersions.size + perPage - 1) / perPage
+            val currentPage = page.coerceIn(0, maxOf(0, totalPages - 1))
+            keyHandle.prev = if (currentPage > 0) { { onPageChange(currentPage - 1) } } else null
+            keyHandle.next = if (currentPage < totalPages - 1) { { onPageChange(currentPage + 1) } } else null
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
+                    if (vm.historyVersions.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(
+                                "No saved versions for this note.",
+                                fontSize = 16.sp,
+                                lineHeight = 23.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.Black,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    } else {
+                        val pageVersions = vm.historyVersions.drop(currentPage * perPage).take(perPage)
+                        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pageVersions.forEach { version ->
+                                EinkHistoryCard(
+                                    version = version,
+                                    isCurrent = vm.isCurrentHistoryVersion(version),
+                                    deviceLabel = historyDeviceLabel(version.device, vm.engine.deviceId),
+                                    height = rowHeight,
+                                    onClick = { vm.previewHistoryVersion(version.opId) },
+                                )
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = Color.Black, thickness = 1.dp)
+                EinkPaginationFooter(
+                    pageIndex = currentPage,
+                    pageCount = totalPages,
+                    height = footerHeight,
+                    prevEnabled = currentPage > 0,
+                    nextEnabled = currentPage < totalPages - 1,
+                    onPrev = { if (currentPage > 0) onPageChange(currentPage - 1) },
+                    onNext = { if (currentPage < totalPages - 1) onPageChange(currentPage + 1) },
+                    prevTag = "history-prev",
+                    nextTag = "history-next",
+                    indicatorTag = "history-page",
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EinkHistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabel: String, height: Dp, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(4.dp)
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .background(Color.White, shape)
+            .border(2.dp, Color.Black, shape)
+            .clickable(indication = null, interactionSource = interaction, onClick = onClick)
+            .testTag("history-version-${version.opId}")
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Text(
+                versionDisplayTitle(version.body, version.title),
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                lineHeight = 22.sp,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                noteBodySnippet(version.body).ifEmpty { " " },
+                fontSize = 15.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            val meta = buildString {
+                append(formatDate(version.timestamp))
+                append("  ")
+                append(deviceLabel)
+                if (isCurrent) append("  Current")
+                version.tags.take(2).forEach { tag ->
+                    append("  #")
+                    append(tag)
+                }
+                if (version.tags.size > 2) append("  +${version.tags.size - 2}")
+            }
+            Text(
+                meta,
+                fontSize = 14.sp,
+                lineHeight = 18.sp,
+                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
