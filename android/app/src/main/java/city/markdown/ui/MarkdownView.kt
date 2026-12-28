@@ -71,7 +71,7 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
                     val level = line.takeWhile { it == '#' }.length
                     val text = line.drop(level).trim()
                     val size = when (level) { 1 -> 28.sp; 2 -> 23.sp; 3 -> 20.sp; 4 -> 18.sp; else -> 16.sp }
-                    Text(inlineMarkdown(text), fontSize = size, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp), lineHeight = size * 1.25f)
+                    Text(themedInlineMarkdown(text), fontSize = size, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp), lineHeight = size * 1.25f)
                     if (level <= 2) HorizontalDivider(Modifier.padding(bottom = 6.dp))
                     i += 1
                 }
@@ -85,13 +85,13 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
                     Row(Modifier.padding(vertical = 4.dp).height(IntrinsicSize.Min)) {
                         Box(Modifier.width(3.dp).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
                         Spacer(Modifier.width(8.dp))
-                        Text(inlineMarkdown(quote.toString()), color = MaterialTheme.colorScheme.onSurfaceVariant, fontStyle = FontStyle.Italic, modifier = Modifier.weight(1f))
+                        Text(themedInlineMarkdown(quote.toString()), color = MaterialTheme.colorScheme.onSurfaceVariant, fontStyle = FontStyle.Italic, modifier = Modifier.weight(1f))
                     }
                 }
                 Regex("^\\s*[-*+]\\s+.*").matches(line) -> {
                     Row(Modifier.padding(vertical = 2.dp, horizontal = 4.dp)) {
                         Text("•", modifier = Modifier.width(18.dp), fontWeight = FontWeight.Bold)
-                        Text(inlineMarkdown(line.replaceFirst(Regex("^\\s*[-*+]\\s+"), "")))
+                        Text(themedInlineMarkdown(line.replaceFirst(Regex("^\\s*[-*+]\\s+"), "")))
                     }
                     i += 1
                 }
@@ -99,7 +99,7 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
                     val num = Regex("^\\s*(\\d+)\\.").find(line)!!.groupValues[1]
                     Row(Modifier.padding(vertical = 2.dp, horizontal = 4.dp)) {
                         Text("$num.", modifier = Modifier.width(26.dp), fontWeight = FontWeight.Bold)
-                        Text(inlineMarkdown(line.replaceFirst(Regex("^\\s*\\d+\\.\\s+"), "")))
+                        Text(themedInlineMarkdown(line.replaceFirst(Regex("^\\s*\\d+\\.\\s+"), "")))
                     }
                     i += 1
                 }
@@ -115,7 +115,7 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
                         para.append(lines[i])
                         i += 1
                     }
-                    Text(inlineMarkdown(para.toString()), lineHeight = 22.sp, modifier = Modifier.padding(vertical = 2.dp))
+                    Text(themedInlineMarkdown(para.toString()), lineHeight = 22.sp, modifier = Modifier.padding(vertical = 2.dp))
                 }
             }
         }
@@ -172,7 +172,7 @@ private fun TableRowView(cells: List<String>, alignments: List<TableAlignment>, 
                     .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
                 Text(
-                    inlineMarkdown(cell),
+                    themedInlineMarkdown(cell),
                     fontSize = 13.sp,
                     lineHeight = 17.sp,
                     fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
@@ -184,10 +184,14 @@ private fun TableRowView(cells: List<String>, alignments: List<TableAlignment>, 
     }
 }
 
+@Composable
+private fun themedInlineMarkdown(text: String): AnnotatedString =
+    inlineMarkdown(text, MaterialTheme.colorScheme.tertiary)
+
 /** Inline markdown: **bold**, *italic*, _italic_, __bold__, `code`, ~~strike~~, [text](url). */
-fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
+fun inlineMarkdown(text: String, linkColor: Color = Color(0xFF419CFF)): AnnotatedString = buildAnnotatedString {
     val patterns = listOf(
-        Triple(Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)"), SpanStyle(color = Color(0xFF419CFF), textDecoration = TextDecoration.Underline), "link"),
+        Triple(Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)"), SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline), "link"),
         Triple(Regex("\\*\\*(.+?)\\*\\*"), SpanStyle(fontWeight = FontWeight.Bold), "bold"),
         Triple(Regex("__(.+?)__"), SpanStyle(fontWeight = FontWeight.Bold), "bold"),
         Triple(Regex("~~(.+?)~~"), SpanStyle(textDecoration = TextDecoration.LineThrough), "strike"),

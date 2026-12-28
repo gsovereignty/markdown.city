@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -179,10 +180,11 @@ fun RelayStatusRow(r: RelayStatus, index: Int) {
         r.hasFailures -> "Partial failure"
         else -> "OK"
     }
+    val dark = isSystemInDarkTheme()
     val color = when {
         !r.reachable -> MaterialTheme.colorScheme.error
-        r.hasFailures -> Color(0xFFFF9230)
-        else -> Color(0xFF30D158)
+        r.hasFailures -> if (dark) Color(0xFFFF9230) else Color(0xFFB45309)
+        else -> if (dark) Color(0xFF30D158) else Color(0xFF1B7F3A)
     }
     val publishLine = if (r.publishAttempts == 0) "Publish: nothing pending"
         else "Publish: ${r.publishSuccesses}/${r.publishAttempts} acknowledged"
