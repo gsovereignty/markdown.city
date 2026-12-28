@@ -25,15 +25,24 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -61,6 +71,7 @@ import city.markdown.core.SyncEngine
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 fun formatDate(ms: Long): String {
     val f = SimpleDateFormat("MMM d, HH:mm", Locale.US)
@@ -95,70 +106,109 @@ fun AppRoot(vm: AppViewModel) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
     var showSyncDetails by remember { mutableStateOf(false) }
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Markdown City", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    titleContentColor = MaterialTheme.colorScheme.onSurface,
-                    actionIconContentColor = MaterialTheme.colorScheme.onSurface,
-                ),
-                actions = {
-                    TextButton(onClick = { vm.syncNow(scope) }, enabled = !vm.syncing) {
-                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
-                    }
-                    TextButton(onClick = { vm.screen = "settings" }) {
-                        Text("Settings", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
-                    }
-                }
-            )
-        },
-        floatingActionButton = {
-            Button(onClick = { vm.newNote() }, modifier = Modifier.testTag("new-note")) {
-                Text("+ New note")
-            }
-        }
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
-                Column(Modifier.fillMaxWidth().padding(8.dp)) {
-                    OutlinedTextField(
-                        value = vm.searchText,
-                        onValueChange = { vm.searchChanged(it) },
-                        modifier = Modifier.fillMaxWidth().testTag("search-field"),
-                        placeholder = { Text("Search notes") },
-                        singleLine = true,
-                        label = { Text("Search") },
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(vm.statusMessage, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("status-label"))
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet {
+                Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 20.dp)) {
+                    Text("Markdown City", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    Text(vm.statusMessage, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("status-label"))
                     Spacer(Modifier.height(2.dp))
                     Text("Last synced: ${vm.lastSyncedText}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("last-synced-label"))
                     Text(vm.pendingText, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("pending-count-label"))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = { showSyncDetails = true }, modifier = Modifier.testTag("sync-details-button")) {
+                        TextButton(
+                            onClick = {
+                                scope.launch { drawerState.close() }
+                                showSyncDetails = true
+                            },
+                            modifier = Modifier.testTag("sync-details-button"),
+                        ) {
                             Text("Sync details", fontSize = 12.sp, maxLines = 1)
                         }
                         if (vm.hasSyncFailures) {
-                            TextButton(onClick = { vm.syncNow(scope) }, enabled = !vm.syncing, modifier = Modifier.testTag("status-retry-button")) {
+                            TextButton(
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    vm.syncNow(scope)
+                                },
+                                enabled = !vm.syncing,
+                                modifier = Modifier.testTag("status-retry-button"),
+                            ) {
                                 Text("Retry", fontSize = 12.sp, maxLines = 1)
                             }
                         }
                     }
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider()
+                    Spacer(Modifier.height(8.dp))
+                    NavigationDrawerItem(
+                        label = { Text(if (vm.syncing) "Syncing…" else "Sync") },
+                        selected = false,
+                        onClick = {
+                            if (!vm.syncing) {
+                                scope.launch { drawerState.close() }
+                                vm.syncNow(scope)
+                            }
+                        },
+                        modifier = Modifier.testTag("menu-sync").alpha(if (vm.syncing) 0.5f else 1f),
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Settings") },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            vm.screen = "settings"
+                        },
+                        modifier = Modifier.testTag("menu-settings"),
+                    )
                 }
             }
-            if (vm.notes.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one." else "No notes match your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        },
+    ) {
+        Scaffold(
+            floatingActionButton = {
+                Button(onClick = { vm.newNote() }, modifier = Modifier.testTag("new-note")) {
+                    Text("+ New note")
                 }
-            } else {
-                LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(vm.notes, key = { it.id }) { note -> NoteCard(note, onClick = { vm.requestOpenNote(note.id) }) }
+            }
+        ) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        IconButton(
+                            onClick = { scope.launch { drawerState.open() } },
+                            modifier = Modifier.testTag("menu-button"),
+                        ) {
+                            Icon(Icons.Filled.Menu, contentDescription = "Menu")
+                        }
+                        OutlinedTextField(
+                            value = vm.searchText,
+                            onValueChange = { vm.searchChanged(it) },
+                            modifier = Modifier.weight(1f).testTag("search-field"),
+                            placeholder = { Text("Search notes") },
+                            singleLine = true,
+                        )
+                    }
+                }
+                if (vm.notes.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one." else "No notes match your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(vm.notes, key = { it.id }) { note -> NoteCard(note, onClick = { vm.requestOpenNote(note.id) }) }
+                    }
                 }
             }
         }
