@@ -15,10 +15,39 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
+class AppViewModel(
+    private val store: AndroidSQLiteStore,
+    private val prefs: DisplayPrefs,
+    private val einkDetected: Boolean = EinkDetector.autoDetect(),
+) : ViewModel() {
     val engine: SyncEngine
     var notes by mutableStateOf<List<Note>>(emptyList())
         private set
+    /** User-chosen display mode. AUTO follows [einkDetected]; E-ink/Standard force a layout. */
+    var displayMode by mutableStateOf(prefs.displayMode)
+        private set
+    val einkActive: Boolean
+        get() = when (displayMode) {
+            DisplayMode.AUTO -> einkDetected
+            DisplayMode.EINK -> true
+            DisplayMode.STANDARD -> false
+        }
+    val autoDetectionLabel: String
+        get() = if (einkDetected) "E-ink display detected: ${EinkDetector.detectedDeviceLabel()}"
+        else "Standard display detected: ${EinkDetector.detectedDeviceLabel()}"
+    /** E-ink reading display preferences, persisted across launches. */
+    var readerTextSize by mutableStateOf(prefs.readerTextSize)
+        private set
+    var readerLineSpacingTenths by mutableStateOf(prefs.readerLineSpacingTenths)
+        private set
+    var readerMargin by mutableStateOf(prefs.readerMargin)
+        private set
+    /** E-ink paginated list page (0-based); preserved across refresh/sync, clamped by the UI. */
+    var listPage by mutableStateOf(0)
+    /** Anchor of the first block/offset on the current e-ink reading page. Used to keep the
+     *  reader's place when text size, spacing, margins, or window size change. */
+    var readerAnchorBlock by mutableStateOf(0)
+    var readerAnchorOffset by mutableStateOf(0)
     var selectedId by mutableStateOf<String?>(null)
     var draftTitle by mutableStateOf("")
     var draftBody by mutableStateOf("")
@@ -110,8 +139,37 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
         }
     }
 
+    fun selectDisplayMode(mode: DisplayMode) {
+        displayMode = mode
+        prefs.displayMode = mode
+    }
+
+    fun changeReaderTextSize(deltaSteps: Int) {
+        val v = ReaderPrefsLimits.adjustedTextSize(readerTextSize, deltaSteps)
+        readerTextSize = v
+        prefs.readerTextSize = v
+    }
+
+    fun changeReaderLineSpacing(deltaSteps: Int) {
+        val v = ReaderPrefsLimits.adjustedLineSpacingTenths(readerLineSpacingTenths, deltaSteps)
+        readerLineSpacingTenths = v
+        prefs.readerLineSpacingTenths = v
+    }
+
+    fun changeReaderMargin(deltaSteps: Int) {
+        val v = ReaderPrefsLimits.adjustedMargin(readerMargin, deltaSteps)
+        readerMargin = v
+        prefs.readerMargin = v
+    }
+
+    fun setReaderAnchor(block: Int, offset: Int) {
+        readerAnchorBlock = block
+        readerAnchorOffset = offset
+    }
+
     fun searchChanged(q: String) {
         searchText = q
+        listPage = 0
         refresh()
     }
 
@@ -132,10 +190,12 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
         try {
             val n = engine.createNote("Untitled", "", emptyList())
             searchText = ""
+            listPage = 0
             refresh()
             selectedId = n.id
             loadDraft(n.id)
             readingMode = false
+            setReaderAnchor(0, 0)
             screen = "editor"
             statusMessage = "Created note (queued for sync)"
         } catch (e: Exception) {
@@ -147,6 +207,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
         selectedId = id
         loadDraft(id)
         readingMode = true
+        setReaderAnchor(0, 0)
         screen = "editor"
     }
 
@@ -176,6 +237,11 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
         selectedId = null
         readingMode = false
         refresh()
+    }
+
+    /** Switches the open note from reading to editing (or back) without losing the draft. */
+    fun applyReadingMode(reading: Boolean) {
+        readingMode = reading
     }
 
     /** Handles the Android system Back button while not on the list screen. */
@@ -252,6 +318,7 @@ class AppViewModel(private val store: AndroidSQLiteStore) : ViewModel() {
             loadDraft(null)
             refresh()
             readingMode = false
+            setReaderAnchor(0, 0)
             screen = "list"
             statusMessage = "Deleted (tombstone queued for sync)"
         } catch (e: Exception) {

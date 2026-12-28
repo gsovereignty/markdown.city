@@ -188,8 +188,13 @@ private fun TableRowView(cells: List<String>, alignments: List<TableAlignment>, 
 private fun themedInlineMarkdown(text: String): AnnotatedString =
     inlineMarkdown(text, MaterialTheme.colorScheme.tertiary)
 
-/** Inline markdown: **bold**, *italic*, _italic_, __bold__, `code`, ~~strike~~, [text](url). */
-fun inlineMarkdown(text: String, linkColor: Color = Color(0xFF419CFF)): AnnotatedString = buildAnnotatedString {
+/** Inline markdown: **bold**, *italic*, _italic_, __bold__, `code`, ~~strike~~, [text](url).
+ *  [codeBackground] is null in e-ink mode so inline code stays monospace without a gray fill. */
+fun inlineMarkdown(
+    text: String,
+    linkColor: Color = Color(0xFF419CFF),
+    codeBackground: Color? = Color(0x22888888),
+): AnnotatedString = buildAnnotatedString {
     val patterns = listOf(
         Triple(Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)"), SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline), "link"),
         Triple(Regex("\\*\\*(.+?)\\*\\*"), SpanStyle(fontWeight = FontWeight.Bold), "bold"),
@@ -197,7 +202,11 @@ fun inlineMarkdown(text: String, linkColor: Color = Color(0xFF419CFF)): Annotate
         Triple(Regex("~~(.+?)~~"), SpanStyle(textDecoration = TextDecoration.LineThrough), "strike"),
         Triple(Regex("(?<!\\*)\\*(?!\\*)(.+?)(?<!\\*)\\*(?!\\*)"), SpanStyle(fontStyle = FontStyle.Italic), "italic"),
         Triple(Regex("(?<!_)_(?!_)([^_\\n]+?)(?<!_)_(?!_)"), SpanStyle(fontStyle = FontStyle.Italic), "italic"),
-        Triple(Regex("\\u0060([^\\u0060]+)\\u0060"), SpanStyle(fontFamily = FontFamily.Monospace, background = Color(0x22888888)), "code"),
+        Triple(
+            Regex("\\u0060([^\\u0060]+)\\u0060"),
+            SpanStyle(fontFamily = FontFamily.Monospace, background = codeBackground ?: Color.Unspecified),
+            "code",
+        ),
     )
     // tokenise left to right by earliest match among patterns
     var pos = 0

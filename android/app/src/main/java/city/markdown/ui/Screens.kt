@@ -81,8 +81,21 @@ fun formatDate(ms: Long): String {
 @Composable
 fun AppRoot(vm: AppViewModel) {
     val scope = rememberCoroutineScope()
+    val eink = LocalEinkMode.current
     // System Back navigates within the app instead of finishing the activity and losing state.
-    BackHandler(enabled = vm.screen != "list") { vm.handleSystemBack() }
+    BackHandler(enabled = vm.screen != "list" && !(eink && vm.showUnsavedDialog)) { vm.handleSystemBack() }
+    if (eink) {
+        if (vm.showUnsavedDialog) {
+            EinkUnsavedDialog(vm)
+        } else {
+            when (vm.screen) {
+                "editor" -> EinkEditorScreen(vm, scope)
+                "settings" -> EinkSettingsScreen(vm)
+                else -> EinkListScreen(vm, scope)
+            }
+        }
+        return
+    }
     when (vm.screen) {
         "editor" -> EditorScreen(vm, scope)
         "settings" -> SettingsScreen(vm)
@@ -488,6 +501,9 @@ fun SettingsScreen(vm: AppViewModel) {
                 )
             }
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+                DisplayModeSectionStandard(vm)
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
                 Text("Sync Identity (shared between devices)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {

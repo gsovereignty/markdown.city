@@ -1,0 +1,991 @@
+package city.markdown.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import city.markdown.core.Note
+import city.markdown.core.RelayStatus
+import city.markdown.core.SyncEngine
+import kotlinx.coroutines.CoroutineScope
+
+/** E-ink entry point for the note list. Menu and sync details are static full-screen panels
+ *  instead of an animated navigation drawer. */
+@Composable
+fun EinkListScreen(vm: AppViewModel, scope: CoroutineScope) {
+    var menuOpen by remember { mutableStateOf(false) }
+    var showSyncDetails by remember { mutableStateOf(false) }
+    if (showSyncDetails) {
+        EinkSyncDetailsScreen(vm, scope, onBack = { showSyncDetails = false })
+        return
+    }
+    if (menuOpen) {
+        EinkMenuScreen(
+            vm = vm,
+            scope = scope,
+            onClose = { menuOpen = false },
+            onOpenSyncDetails = { showSyncDetails = true },
+        )
+        return
+    }
+    EinkListMain(vm, onMenu = { menuOpen = true })
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
+    var searchFocused by remember { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
+    val keyHandle = remember { EinkPageKeyHandle() }
+    val density = LocalDensity.current
+    val listFooterHeight = einkListFooterHeight()
+    val buttonRowHeight = einkButtonRowHeight()
+    val paginationRowHeight = einkPaginationRowHeight()
+    val rowHeight = einkNoteRowHeight()
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    EinkScreen(
+        modifier = Modifier
+            .focusRequester(focusRequester)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                if (searchFocused) {
+                    false
+                } else {
+                    val dir = einkPageKeyDirection(event, includeSpace = false)
+                    if (dir == 0) {
+                        false
+                    } else {
+                        if (dir > 0) keyHandle.next?.invoke() else keyHandle.prev?.invoke()
+                        true
+                    }
+                }
+            },
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            EinkButton(
+                text = "Menu",
+                onClick = onMenu,
+                modifier = Modifier.testTag("menu-button").semantics { contentDescription = "Menu" },
+            )
+            EinkTextField(
+                value = vm.searchText,
+                onValueChange = { vm.searchChanged(it) },
+                modifier = Modifier.weight(1f).onFocusChanged { searchFocused = it.isFocused },
+                modifierForField = Modifier.testTag("search-field"),
+                placeholder = "Search notes",
+                singleLine = true,
+            )
+        }
+        HorizontalDivider(color = Color.Black, thickness = 2.dp)
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val footerPx = with(density) { listFooterHeight.toPx() }
+            val verticalPaddingPx = with(density) { 16.dp.toPx() }
+            val rowHeightPx = with(density) { rowHeight.toPx() }
+            val spacingPx = with(density) { 8.dp.toPx() }
+            val availableHeightPx = (constraints.maxHeight - footerPx - verticalPaddingPx).coerceAtLeast(1f)
+            val perPage = maxOf(1, ((availableHeightPx + spacingPx) / (rowHeightPx + spacingPx)).toInt())
+            val totalPages = if (vm.notes.isEmpty()) 0 else (vm.notes.size + perPage - 1) / perPage
+            val page = vm.listPage.coerceIn(0, maxOf(0, totalPages - 1))
+            keyHandle.prev = if (page > 0) { { vm.listPage = page - 1 } } else null
+            keyHandle.next = if (page < totalPages - 1) { { vm.listPage = page + 1 } } else null
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
+                    if (vm.notes.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(
+                                if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one."
+                                else "No notes match your search.",
+                                fontSize = 16.sp,
+                                lineHeight = 23.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.Black,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    } else {
+                        val pageNotes = vm.notes.drop(page * perPage).take(perPage)
+                        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pageNotes.forEach { note ->
+                                EinkNoteCard(note, rowHeight, onClick = { vm.requestOpenNote(note.id) })
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = Color.Black, thickness = 1.dp)
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(listFooterHeight)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().height(buttonRowHeight),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        EinkButton(
+                            text = "+ New note",
+                            onClick = { vm.newNote() },
+                            primary = true,
+                            modifier = Modifier.testTag("new-note"),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        Modifier.fillMaxWidth().height(paginationRowHeight),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f).padding(end = 6.dp)) {
+                            EinkButton(
+                                text = "Prev",
+                                onClick = { if (page > 0) vm.listPage = page - 1 },
+                                enabled = page > 0,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("eink-list-prev")
+                                    .semantics { contentDescription = "Previous page" },
+                            )
+                        }
+                        Text(
+                            text = if (totalPages > 0) "Page ${page + 1} of $totalPages" else "No notes",
+                            fontSize = 15.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.Black,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            modifier = Modifier.weight(1.2f).testTag("eink-list-page"),
+                        )
+                        Box(Modifier.weight(1f).padding(start = 6.dp)) {
+                            EinkButton(
+                                text = "Next",
+                                onClick = { if (page < totalPages - 1) vm.listPage = page + 1 },
+                                enabled = page < totalPages - 1,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("eink-list-next")
+                                    .semantics { contentDescription = "Next page" },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EinkNoteCard(note: Note, height: Dp, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(4.dp)
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .background(Color.White, shape)
+            .border(2.dp, Color.Black, shape)
+            .clickable(indication = null, interactionSource = interaction, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Text(
+                noteDisplayTitle(note),
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                lineHeight = 22.sp,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("note-title-${note.id}"),
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                noteBodySnippet(note.body).ifEmpty { " " },
+                fontSize = 15.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            val meta = buildString {
+                append(formatDate(note.updatedAt))
+                note.tags.take(3).forEach { tag ->
+                    append("  #")
+                    append(tag)
+                }
+                if (note.tags.size > 3) append("  +${note.tags.size - 3}")
+            }
+            Text(
+                meta,
+                fontSize = 14.sp,
+                lineHeight = 18.sp,
+                fontWeight = FontWeight.Normal,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EinkMenuScreen(
+    vm: AppViewModel,
+    scope: CoroutineScope,
+    onClose: () -> Unit,
+    onOpenSyncDetails: () -> Unit,
+) {
+    BackHandler(onBack = onClose)
+    EinkScreen {
+        EinkTopBar(
+            title = "Markdown City",
+            navigation = { EinkButton("Close", onClick = onClose, modifier = Modifier.testTag("menu-close")) },
+        )
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState(), flingBehavior = NoFlingBehavior)
+                .padding(16.dp),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .border(2.dp, Color.Black, RoundedCornerShape(6.dp))
+                    .padding(12.dp)
+            ) {
+                Text(
+                    vm.statusMessage,
+                    fontSize = 15.sp,
+                    lineHeight = 21.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().testTag("status-label"),
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Last synced: ${vm.lastSyncedText}",
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("last-synced-label"),
+                )
+                Text(
+                    vm.pendingText,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("pending-count-label"),
+                )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    EinkButton(
+                        text = "Sync details",
+                        onClick = onOpenSyncDetails,
+                        modifier = Modifier.testTag("sync-details-button"),
+                    )
+                    if (vm.hasSyncFailures) {
+                        EinkButton(
+                            text = "Retry",
+                            onClick = { vm.syncNow(scope) },
+                            enabled = !vm.syncing,
+                            modifier = Modifier.testTag("status-retry-button"),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            EinkButton(
+                text = if (vm.syncing) "Syncing…" else "Sync",
+                onClick = {
+                    onClose()
+                    vm.syncNow(scope)
+                },
+                enabled = !vm.syncing,
+                modifier = Modifier.fillMaxWidth().testTag("menu-sync"),
+            )
+            Spacer(Modifier.height(8.dp))
+            EinkButton(
+                text = "Settings",
+                onClick = {
+                    onClose()
+                    vm.screen = "settings"
+                },
+                modifier = Modifier.fillMaxWidth().testTag("menu-settings"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun EinkSyncDetailsScreen(vm: AppViewModel, scope: CoroutineScope, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    EinkScreen {
+        EinkTopBar(
+            title = "Sync details",
+            navigation = { EinkButton("Back", onClick = onBack, modifier = Modifier.testTag("sync-details-close")) },
+        )
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState(), flingBehavior = NoFlingBehavior)
+                .padding(12.dp),
+        ) {
+            Text(
+                "Last synced: ${vm.lastSyncedText}",
+                fontSize = 15.sp,
+                lineHeight = 21.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.Black,
+                modifier = Modifier.testTag("sync-details-last-synced"),
+            )
+            Text(
+                vm.pendingText,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+                modifier = Modifier.testTag("sync-details-pending"),
+            )
+            Spacer(Modifier.height(8.dp))
+            val summary = vm.lastSummary
+            if (summary == null) {
+                Text(
+                    "No sync has run yet. Local notes stay on this device until you sync.",
+                    fontSize = 15.sp,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                )
+            } else {
+                Text(
+                    vm.summaryBase(summary),
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                )
+                Spacer(Modifier.height(8.dp))
+                summary.relays.forEachIndexed { idx, relay ->
+                    EinkRelayStatusRow(relay, idx)
+                    if (idx != summary.relays.lastIndex) {
+                        HorizontalDivider(color = Color.Black, thickness = 1.dp)
+                    }
+                }
+            }
+        }
+        HorizontalDivider(color = Color.Black, thickness = 1.dp)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            EinkButton(
+                text = if (vm.syncing) "Syncing…" else "Sync now",
+                onClick = { vm.syncNow(scope) },
+                enabled = !vm.syncing,
+                primary = true,
+                modifier = Modifier.testTag("sync-details-retry"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun EinkRelayStatusRow(relay: RelayStatus, index: Int) {
+    val icon = when {
+        !relay.reachable -> "✕"
+        relay.hasFailures -> "!"
+        else -> "✓"
+    }
+    val stateLabel = when {
+        !relay.reachable -> "Unreachable"
+        relay.hasFailures -> "Partial failure"
+        else -> "OK"
+    }
+    val publishLine = if (relay.publishAttempts == 0) "Publish: nothing pending"
+    else "Publish: ${relay.publishSuccesses}/${relay.publishAttempts} acknowledged"
+    val fetchLine = when {
+        relay.fetchOk -> "Fetch: ok (${relay.fetchedEvents} event${if (relay.fetchedEvents == 1) "" else "s"})"
+        relay.fetchError != null -> "Fetch: failed — ${relay.fetchError}"
+        else -> "Fetch: not attempted"
+    }
+    val emphasis = if (!relay.reachable || relay.hasFailures || !relay.fetchOk) FontWeight.Bold else FontWeight.Medium
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp).testTag("relay-status-$index"),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(icon, fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold, color = Color.Black, modifier = Modifier.width(22.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                wrapLongToken(relay.relay, 36),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+            )
+            Text(
+                "$stateLabel · $publishLine",
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = emphasis,
+                color = Color.Black,
+            )
+            for (err in relay.publishErrors) {
+                Text(
+                    "Publish error: $err",
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black,
+                )
+            }
+            Text(
+                fetchLine,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = emphasis,
+                color = Color.Black,
+            )
+        }
+    }
+}
+
+@Composable
+fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
+    var confirmDelete by remember { mutableStateOf(false) }
+    var showDisplayPanel by remember { mutableStateOf(false) }
+    if (confirmDelete) {
+        EinkDialogScreen(
+            title = "Delete this note?",
+            message = "A tombstone will be synced to other devices.",
+            onBack = { confirmDelete = false },
+            actions = listOf(
+                EinkDialogAction(label = "Cancel", onClick = { confirmDelete = false }, testTag = "eink-delete-cancel"),
+                EinkDialogAction(
+                    label = "Delete",
+                    onClick = {
+                        confirmDelete = false
+                        vm.deleteSelected()
+                    },
+                    primary = true,
+                    testTag = "eink-delete-confirm",
+                ),
+            ),
+        )
+        return
+    }
+    if (vm.readingMode && showDisplayPanel) {
+        EinkDisplayPanel(vm, onClose = { showDisplayPanel = false })
+        return
+    }
+    EinkScreen {
+        if (vm.readingMode) {
+            EinkTopBar(
+                title = "Reading",
+                navigation = {
+                    EinkButton(
+                        text = "Back",
+                        onClick = { vm.requestBackToList() },
+                        modifier = Modifier.testTag("editor-back"),
+                    )
+                },
+                actions = {
+                    EinkButton(
+                        text = "Display",
+                        onClick = { showDisplayPanel = true },
+                        modifier = Modifier.testTag("editor-display"),
+                    )
+                    EinkButton(
+                        text = "Edit",
+                        onClick = { vm.applyReadingMode(false) },
+                        modifier = Modifier.testTag("editor-edit-mode"),
+                    )
+                },
+            )
+            EinkReaderPage(
+                markdown = vm.draftBody,
+                textSizeSp = vm.readerTextSize,
+                lineSpacingTenths = vm.readerLineSpacingTenths,
+                marginDp = vm.readerMargin,
+                anchorBlock = vm.readerAnchorBlock,
+                anchorOffset = vm.readerAnchorOffset,
+                onAnchorChange = vm::setReaderAnchor,
+                modifier = Modifier.weight(1f).fillMaxWidth().testTag("markdown-reading"),
+            )
+        } else {
+            EinkTopBar(
+                title = "Edit note",
+                navigation = {
+                    EinkButton(
+                        text = "Back",
+                        onClick = { vm.requestBackToList() },
+                        modifier = Modifier.testTag("editor-back"),
+                    )
+                },
+                actions = {
+                    EinkButton(
+                        text = "Save",
+                        onClick = { vm.saveDraft() },
+                        primary = true,
+                        modifier = Modifier.testTag("editor-save"),
+                    )
+                    EinkButton(
+                        text = "Reading",
+                        onClick = { vm.applyReadingMode(true) },
+                        modifier = Modifier.testTag("editor-reading-mode"),
+                    )
+                    EinkButton(
+                        text = if (vm.syncing) "Syncing…" else "Sync",
+                        onClick = { vm.syncNow(scope) },
+                        enabled = !vm.syncing,
+                        modifier = Modifier.testTag("editor-sync"),
+                    )
+                    EinkButton(
+                        text = "Delete",
+                        onClick = { confirmDelete = true },
+                        modifier = Modifier.testTag("editor-delete"),
+                    )
+                },
+            )
+            Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                EinkTextField(
+                    value = vm.draftTags,
+                    onValueChange = { vm.draftTags = it },
+                    label = "Tags (comma separated)",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    modifierForField = Modifier.testTag("tags-field"),
+                )
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.weight(1f).fillMaxWidth()) {
+                    Text(
+                        "Markdown body",
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.Black,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                    val shape = RoundedCornerShape(6.dp)
+                    BasicTextField(
+                        value = vm.draftBody,
+                        onValueChange = { vm.draftBody = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .background(Color.White, shape)
+                            .border(2.dp, Color.Black, shape)
+                            .padding(10.dp)
+                            .testTag("body-field"),
+                        textStyle = TextStyle(
+                            color = Color.Black,
+                            fontSize = 16.sp,
+                            lineHeight = 24.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        cursorBrush = SolidColor(Color.Black),
+                    )
+                }
+            }
+            HorizontalDivider(color = Color.Black, thickness = 1.dp)
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Text(
+                    vm.statusMessage,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().testTag("editor-status"),
+                )
+                Spacer(Modifier.height(2.dp))
+                val note = vm.selectedId?.let { vm.engine.store.getNote(it) }
+                Text(
+                    if (note != null) "Updated ${formatDate(note.updatedAt)}" else "Not saved yet",
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Normal,
+                    color = Color.Black,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun EinkSettingsScreen(vm: AppViewModel) {
+    var importText by remember { mutableStateOf("") }
+    var pendingImport by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    fun copyText(label: String, value: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, value))
+        vm.statusMessage = "$label copied to clipboard"
+    }
+    val pending = pendingImport
+    if (pending != null) {
+        val cancelImport = {
+            pendingImport = null
+            vm.statusMessage = "Identity import cancelled; current identity unchanged."
+        }
+        EinkDialogScreen(
+            title = "Import new identity?",
+            message = vm.importWarningMessage() ?: "",
+            onBack = cancelImport,
+            actions = listOf(
+                EinkDialogAction(label = "Cancel", onClick = cancelImport, testTag = "import-cancel"),
+                EinkDialogAction(
+                    label = "Import anyway",
+                    onClick = {
+                        pendingImport = null
+                        if (vm.importIdentity(pending)) importText = ""
+                    },
+                    primary = true,
+                    testTag = "import-confirm",
+                ),
+            ),
+        )
+        return
+    }
+    EinkScreen {
+        EinkTopBar(
+            title = "Settings",
+            navigation = {
+                EinkButton(
+                    text = "Back",
+                    onClick = {
+                        vm.screen = "list"
+                        vm.refresh()
+                    },
+                    modifier = Modifier.testTag("settings-back"),
+                )
+            },
+        )
+        Text(
+            vm.statusMessage,
+            fontSize = 14.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).testTag("settings-status"),
+        )
+        HorizontalDivider(color = Color.Black, thickness = 1.dp)
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState(), flingBehavior = NoFlingBehavior)
+                .padding(12.dp),
+        ) {
+            EinkDisplayModeSection(vm)
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = Color.Black, thickness = 1.dp)
+            Spacer(Modifier.height(16.dp))
+            Text("Sync Identity (shared between devices)", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Public key (npub):", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = Color.Black, modifier = Modifier.weight(1f))
+                EinkButton("Copy", onClick = { copyText("npub", vm.engine.npub) }, modifier = Modifier.testTag("copy-npub"))
+            }
+            Text(
+                wrapLongToken(vm.engine.npub),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+                modifier = Modifier.testTag("npub-text"),
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                wrapLongToken(vm.engine.identityPubHex),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+            )
+            Spacer(Modifier.height(10.dp))
+            EinkButton(
+                text = if (vm.showNsec) "Hide secret key" else "Reveal secret key",
+                onClick = { vm.showNsec = !vm.showNsec },
+                modifier = Modifier.testTag("toggle-nsec"),
+            )
+            Spacer(Modifier.height(6.dp))
+            EinkButton(
+                text = "Copy secret key",
+                onClick = { copyText("nsec", vm.identityNsec) },
+                modifier = Modifier.testTag("copy-nsec"),
+            )
+            if (vm.showNsec) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    wrapLongToken(vm.identityNsec),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("nsec-text"),
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            EinkTextField(
+                value = importText,
+                onValueChange = { importText = it },
+                label = "Import nsec1… or 64-char hex private key",
+                singleLine = false,
+                modifier = Modifier.fillMaxWidth(),
+                modifierForField = Modifier.testTag("import-nsec-field"),
+            )
+            Spacer(Modifier.height(8.dp))
+            EinkButton(
+                text = "Import identity",
+                onClick = {
+                    val valid = try {
+                        SyncEngine.parseIdentity(importText)
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
+                    if (!valid) {
+                        vm.importIdentity(importText)
+                    } else {
+                        val warning = vm.importWarningMessage()
+                        if (warning != null) pendingImport = importText
+                        else if (vm.importIdentity(importText)) importText = ""
+                    }
+                },
+                modifier = Modifier.testTag("import-nsec-button"),
+            )
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = Color.Black, thickness = 1.dp)
+            Spacer(Modifier.height(12.dp))
+            Text("Relays (one ws:// or wss:// URL per line)", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
+            Spacer(Modifier.height(8.dp))
+            EinkTextField(
+                value = vm.relaysText,
+                onValueChange = { vm.relaysText = it },
+                singleLine = false,
+                textStyle = TextStyle(
+                    color = Color.Black,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+                modifierForField = Modifier.height(180.dp).testTag("relays-field"),
+            )
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                EinkButton("Save relays", onClick = { vm.saveRelays() }, primary = true, modifier = Modifier.testTag("save-relays"))
+                EinkButton("Reset defaults", onClick = { vm.resetRelays() }, modifier = Modifier.testTag("reset-relays"))
+            }
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "Device id: " + wrapLongToken(vm.engine.deviceId),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun EinkDisplayModeSection(vm: AppViewModel) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .border(2.dp, Color.Black, RoundedCornerShape(6.dp))
+            .padding(12.dp)
+    ) {
+        Text("Display", fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "E-ink mode uses pure black and white, static screens, paginated reading, and no animations. Auto selects it on e-ink readers.",
+            fontSize = 14.sp,
+            lineHeight = 21.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(vm.autoDetectionLabel, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+        Text(
+            "Current mode: ${if (vm.einkActive) "E-ink" else "Standard"}",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+            modifier = Modifier.testTag("current-display-mode"),
+        )
+        Spacer(Modifier.height(10.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DisplayMode.entries.forEach { mode ->
+                val selected = vm.displayMode == mode
+                EinkButton(
+                    text = (if (selected) "✓ " else "") + mode.label,
+                    onClick = { vm.selectDisplayMode(mode) },
+                    primary = selected,
+                    modifier = Modifier.testTag("display-mode-${mode.key}"),
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Selected mode is remembered across launches.",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Normal,
+            color = Color.Black,
+        )
+    }
+}
+
+/** Display-mode chooser shown in the standard (non e-ink) Settings screen. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DisplayModeSectionStandard(vm: AppViewModel) {
+    Column(Modifier.fillMaxWidth()) {
+        Text("Display", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "E-ink mode uses pure black and white, static screens, paginated reading, and no animations. Auto selects it on e-ink readers.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(vm.autoDetectionLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Current mode: ${if (vm.einkActive) "E-ink" else "Standard"}",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("current-display-mode"),
+        )
+        Spacer(Modifier.height(6.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DisplayMode.entries.forEach { mode ->
+                val selected = vm.displayMode == mode
+                val label = (if (selected) "✓ " else "") + mode.label
+                if (selected) {
+                    Button(onClick = { vm.selectDisplayMode(mode) }, modifier = Modifier.testTag("display-mode-${mode.key}")) {
+                        Text(label)
+                    }
+                } else {
+                    OutlinedButton(onClick = { vm.selectDisplayMode(mode) }, modifier = Modifier.testTag("display-mode-${mode.key}")) {
+                        Text(label)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+/** Full-screen static confirmation dialog for unsaved changes in e-ink mode. */
+@Composable
+fun EinkUnsavedDialog(vm: AppViewModel) {
+    EinkDialogScreen(
+        title = "Unsaved changes",
+        message = "Your edits to the open note will be lost if you discard them.",
+        onBack = { vm.cancelPending() },
+        actions = listOf(
+            EinkDialogAction(label = "Save", onClick = { vm.saveAndPerformPending() }, primary = true, testTag = "unsaved-save"),
+            EinkDialogAction(label = "Discard", onClick = { vm.discardAndPerformPending() }, testTag = "unsaved-discard"),
+            EinkDialogAction(label = "Cancel", onClick = { vm.cancelPending() }, testTag = "unsaved-cancel"),
+        ),
+    )
+}
