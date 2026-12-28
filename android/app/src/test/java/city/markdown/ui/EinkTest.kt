@@ -207,7 +207,32 @@ class EinkTest {
         assertEquals(listOf(200f, 200f), roomy)
     }
 
-    @Test
+    @Test(timeout = 2000)
+    fun hashLinesThatAreNotHeadingsParseAsParagraphsWithoutStalling() {
+        val samples = listOf(
+            "#hashtag",
+            "#1 priority",
+            "#",
+            "####### seven hashes",
+            " # indented heading",
+            "#tag and #another",
+        )
+        samples.forEach { sample ->
+            val blocks = parseEinkBlocks(sample)
+            assertEquals(
+                sample,
+                listOf(EinkBlock.Paragraph(sample)),
+                blocks,
+            )
+        }
+        // A paragraph still ends at a real heading, and the heading renders as a heading.
+        val blocks = parseEinkBlocks("first line\n# Real heading\n#hashtag line")
+        assertEquals(EinkBlock.Paragraph("first line"), blocks[0])
+        assertEquals(EinkBlock.Heading(1, "Real heading"), blocks[1])
+        assertEquals(EinkBlock.Paragraph("#hashtag line"), blocks[2])
+    }
+
+    @Test(timeout = 2000)
     fun longTokensWrapWithZeroWidthSpaces() {
         val token = "npub166yh9hg85x0kf82v25ygcyycl9u6elalvantdsfxam0m8p7ypz0szq6xh8"
         val wrapped = wrapLongToken(token, 8)

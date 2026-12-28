@@ -134,6 +134,11 @@ fun parseEinkBlocks(markdown: String): List<EinkBlock> {
                     para.append(lines[i])
                     i += 1
                 }
+                if (para.isEmpty() && i < lines.size) {
+                    // Defensive: always consume the current line so parsing can never stall.
+                    para.append(lines[i])
+                    i += 1
+                }
                 blocks.add(EinkBlock.Paragraph(para.toString()))
             }
         }
@@ -144,7 +149,7 @@ fun parseEinkBlocks(markdown: String): List<EinkBlock> {
 private fun isEinkBlockStart(lines: List<String>, index: Int): Boolean {
     val line = lines[index]
     val t = line.trimStart()
-    val blockStart = t.startsWith("#") || t.startsWith("```") || t.startsWith("> ") || t == ">" ||
+    val blockStart = EINK_HEADING.matches(line) || t.startsWith("```") || t.startsWith("> ") || t == ">" ||
         EINK_BULLET.containsMatchIn(line) || EINK_NUMBERED.containsMatchIn(line) || EINK_RULE.matches(t.trim())
     return blockStart || MarkdownTables.parseAt(lines, index) != null
 }

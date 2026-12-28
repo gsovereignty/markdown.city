@@ -115,6 +115,11 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
                         para.append(lines[i])
                         i += 1
                     }
+                    if (para.isEmpty() && i < lines.size) {
+                        // Defensive: always consume the current line so preview rendering can never stall.
+                        para.append(lines[i])
+                        i += 1
+                    }
                     Text(themedInlineMarkdown(para.toString()), lineHeight = 22.sp, modifier = Modifier.padding(vertical = 2.dp))
                 }
             }
@@ -125,7 +130,8 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
 private fun isBlockStart(lines: List<String>, index: Int): Boolean {
     val line = lines[index]
     val t = line.trimStart()
-    val blockStart = t.startsWith("#") || t.startsWith("```") || t.startsWith("> ") || Regex("^\\s*[-*+]\\s+").containsMatchIn(line) || Regex("^\\s*\\d+\\.\\s+").containsMatchIn(line) || t.matches(Regex("^(---|\\*\\*\\*|___)\\s*$"))
+    val heading = Regex("^(#{1,6})\\s+.*").matches(line)
+    val blockStart = heading || t.startsWith("```") || t.startsWith("> ") || t == ">" || Regex("^\\s*[-*+]\\s+").containsMatchIn(line) || Regex("^\\s*\\d+\\.\\s+").containsMatchIn(line) || t.matches(Regex("^(---|\\*\\*\\*|___)\\s*$"))
     return blockStart || MarkdownTables.parseAt(lines, index) != null
 }
 
