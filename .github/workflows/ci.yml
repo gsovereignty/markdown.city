@@ -75,7 +75,7 @@ jobs:
 
   apple:
     name: macOS and iOS tests, app, and DMG
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
