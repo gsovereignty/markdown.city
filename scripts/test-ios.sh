@@ -6,7 +6,13 @@
 #   4. optional XCUITest flows when RUN_UI_TESTS=1
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DERIVED="${MC_IOS_DERIVED_DATA:-/Volumes/SSD/DerivedData/markdown-city-ios}"
+if [ -n "${MC_IOS_DERIVED_DATA:-}" ]; then
+  DERIVED="$MC_IOS_DERIVED_DATA"
+elif [ -d "/Volumes/SSD/DerivedData" ]; then
+  DERIVED="/Volumes/SSD/DerivedData/markdown-city-ios"
+else
+  DERIVED="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/markdown-city-ios"
+fi
 # Package-scheme tests build the CLI executable named MarkdownCity; keep them out of the
 # app project's DerivedData so TEST_TARGET_NAME never resolves to the package product.
 PACKAGE_DERIVED="${DERIVED}-package"

@@ -2,7 +2,13 @@
 # Builds the unsigned iOS Simulator app (Debug) and copies it to dist/ios/MarkdownCity.app.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DERIVED="${MC_IOS_DERIVED_DATA:-/Volumes/SSD/DerivedData/markdown-city-ios}"
+if [ -n "${MC_IOS_DERIVED_DATA:-}" ]; then
+  DERIVED="$MC_IOS_DERIVED_DATA"
+elif [ -d "/Volumes/SSD/DerivedData" ]; then
+  DERIVED="/Volumes/SSD/DerivedData/markdown-city-ios"
+else
+  DERIVED="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/markdown-city-ios"
+fi
 DEST="${MC_IOS_DESTINATION:-platform=iOS Simulator,name=iPhone 17}"
 cd "$ROOT"
 mkdir -p "$DERIVED"

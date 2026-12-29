@@ -3,7 +3,13 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-SCRATCH="/Volumes/SSD/DerivedData/markdown-city-macos"
+if [ -n "${MC_MACOS_SCRATCH:-}" ]; then
+  SCRATCH="$MC_MACOS_SCRATCH"
+elif [ -d "/Volumes/SSD/DerivedData" ]; then
+  SCRATCH="/Volumes/SSD/DerivedData/markdown-city-macos"
+else
+  SCRATCH="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/markdown-city-macos"
+fi
 mkdir -p "$SCRATCH"
 swift build -c release --package-path macos --scratch-path "$SCRATCH" --product MarkdownCity
 BIN="$SCRATCH/release/MarkdownCity"

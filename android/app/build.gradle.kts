@@ -78,7 +78,13 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
-    testImplementation("fr.acinq.secp256k1:secp256k1-kmp-jni-jvm-darwin:0.26.0")
+    val testOsName = System.getProperty("os.name").lowercase()
+    val secpJvmJni = when {
+        testOsName.contains("linux") -> "secp256k1-kmp-jni-jvm-linux"
+        testOsName.contains("win") -> "secp256k1-kmp-jni-jvm-mingw"
+        else -> "secp256k1-kmp-jni-jvm-darwin"
+    }
+    testImplementation("fr.acinq.secp256k1:$secpJvmJni:0.26.0")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
