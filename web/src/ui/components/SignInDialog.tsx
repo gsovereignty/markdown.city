@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { AppSnapshot } from "../../core/app/types";
 import { errorMessage } from "../../core/errors";
 import type { WorkerClient } from "../../worker/client";
-import { ConfirmDialog } from "./ConfirmDialog";
+import { KeepLocalNotesDialog } from "./KeepLocalNotesDialog";
 import { Modal } from "./Modal";
 import { PairingSharePanel } from "./PairingSharePanel";
 import { QrScanner } from "./QrScanner";
@@ -66,22 +66,27 @@ export function SignInDialog({ client, snapshot, onClose, onStatus }: SignInDial
       setError("Scan a QR code or paste an identity key or pairing payload first.");
       return;
     }
-    if (snapshot.notes.length > 0 || snapshot.pendingCount > 0) {
+    if (snapshot.keepableNoteCount > 0) {
       setConfirmRaw(trimmed);
     } else {
-      void doImport(trimmed);
+      void doImport(trimmed, false);
     }
   };
 
-  const doImport = async (value: string) => {
+  const doImport = async (value: string, keepLocalNotes: boolean) => {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      await client.call<AppSnapshot>("importIdentity", { raw: value });
+      await client.call<AppSnapshot>("importIdentity", { raw: value, keepLocalNotes });
       setConfirmRaw(null);
       setRaw("");
-      onStatus("Signed in. Press Sync to pull notes for this identity.");
+      const kept = keepLocalNotes ? snapshot.keepableNoteCount : 0;
+      onStatus(
+        kept > 0
+          ? "Signed in. Kept " + kept + " local " + (kept === 1 ? "note" : "notes") + " as new " + (kept === 1 ? "note" : "notes") + " queued for sync. Press Sync to sync them and load notes from relays."
+          : "Signed in. Press Sync to load notes from relays.",
+      );
       onClose();
     } catch (err) {
       setError(errorMessage(err));
@@ -313,34 +318,16 @@ export function SignInDialog({ client, snapshot, onClose, onStatus }: SignInDial
       )}
 
       {confirmRaw !== null && (
-        <ConfirmDialog
-          title="Replace identity?"
-          confirmLabel="Sign in"
+        <KeepLocalNotesDialog
+          noteCount={snapshot.keepableNoteCount}
           busy={busy}
+          error={error}
           onCancel={() => {
             if (!busy) setConfirmRaw(null);
           }}
-          onConfirm={() => void doImport(confirmRaw)}
-        >
-          <p>
-            This browser has {snapshot.notes.length} local note{snapshot.notes.length === 1 ? "" : "s"} and{" "}
-            {snapshot.pendingCount} pending wrap{snapshot.pendingCount === 1 ? "" : "s"}. Signing in replaces the
-            identity in this browser, but local notes stay in this browser:
-          </p>
-          <ul>
-            <li>Pre-sign-in notes are not republished under the new identity until edited and saved.</li>
-            <li>
-              Pending wraps stay addressed to the previous identity and are retried unchanged — they are never
-              re-wrapped for the new identity.
-            </li>
-            <li>Pairing payload relay hints replace the relay list.</li>
-          </ul>
-          {error && (
-            <p className="error" role="alert">
-              {error}
-            </p>
-          )}
-        </ConfirmDialog>
+          onDrop={() => void doImport(confirmRaw, false)}
+          onKeep={() => void doImport(confirmRaw, true)}
+        />
       )}
     </>
   );

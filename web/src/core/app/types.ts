@@ -12,6 +12,7 @@ export interface AppSnapshot {
   metaByNote: Record<string, Sidecar | null>;
   pendingCount: number;
   pendingPreviousIdentityCount: number;
+  keepableNoteCount: number;
   relayText: string;
   relayEntries: RelayEntry[];
   lastSync: SyncSummary | null;
@@ -31,6 +32,7 @@ export function emptySnapshot(): AppSnapshot {
     metaByNote: {},
     pendingCount: 0,
     pendingPreviousIdentityCount: 0,
+    keepableNoteCount: 0,
     relayText: "",
     relayEntries: [],
     lastSync: null,

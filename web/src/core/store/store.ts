@@ -176,6 +176,10 @@ export class MarkdownCityStore {
     await this.db.put("settings", { key, value });
   }
 
+  async deleteSetting(key: string): Promise<void> {
+    await this.db.delete("settings", key);
+  }
+
   async setSettings(entries: Record<string, string>): Promise<void> {
     const tx = this.db.transaction("settings", "readwrite");
     await withTx(tx, async () => {
@@ -690,6 +694,19 @@ export class MarkdownCityStore {
     }
 
     return { importedOps, importedMeta, importedOutbox };
+    });
+  }
+
+  async clearContentData(): Promise<void> {
+    const tx = this.db.transaction(["notes", "ops", "outbox", "processed_events", "note_meta"], "readwrite");
+    await withTx(tx, async () => {
+      await Promise.all([
+        tx.objectStore("notes").clear(),
+        tx.objectStore("ops").clear(),
+        tx.objectStore("outbox").clear(),
+        tx.objectStore("processed_events").clear(),
+        tx.objectStore("note_meta").clear(),
+      ]);
     });
   }
 

@@ -3,7 +3,7 @@ import type { AppSnapshot } from "../../core/app/types";
 import { errorMessage } from "../../core/errors";
 import { maskSecret } from "../format";
 import type { WorkerClient } from "../../worker/client";
-import { ConfirmDialog } from "./ConfirmDialog";
+import { KeepLocalNotesDialog } from "./KeepLocalNotesDialog";
 import { Modal } from "./Modal";
 import { PairingSharePanel } from "./PairingSharePanel";
 import { QrScanner } from "./QrScanner";
@@ -91,26 +91,31 @@ export function IdentitySettings({ client, snapshot, onStatus }: IdentitySetting
       setError("Paste an nsec, hex key, or pairing payload first.");
       return;
     }
-    if (snapshot.notes.length > 0 || snapshot.pendingCount > 0) {
+    if (snapshot.keepableNoteCount > 0) {
       setConfirmImportRaw(trimmed);
     } else {
-      void doImport(trimmed);
+      void doImport(trimmed, false);
     }
   };
 
-  const doImport = async (raw: string) => {
+  const doImport = async (raw: string, keepLocalNotes: boolean) => {
     setImporting(true);
     setImportError("");
     setError("");
     try {
-      await client.call<AppSnapshot>("importIdentity", { raw });
+      await client.call<AppSnapshot>("importIdentity", { raw, keepLocalNotes });
       setConfirmImportRaw(null);
       setImportRaw("");
       setScanText("");
       setScanOpen(false);
       clearReveal();
-      setStatus("Identity imported. Local notes stay in this browser; press Sync to pull notes for the new identity.");
-      onStatus("Identity imported. Press Sync to pull notes for the new identity.");
+      const kept = keepLocalNotes ? snapshot.keepableNoteCount : 0;
+      const message =
+        kept > 0
+          ? "Identity imported. Kept " + kept + " local " + (kept === 1 ? "note" : "notes") + " as new " + (kept === 1 ? "note" : "notes") + " queued for sync. Press Sync to sync them and load notes from relays."
+          : "Identity imported. Press Sync to load notes from relays.";
+      setStatus(message);
+      onStatus(message);
     } catch (err) {
       const message = errorMessage(err);
       setImportError(message);
@@ -207,9 +212,9 @@ export function IdentitySettings({ client, snapshot, onStatus }: IdentitySetting
           </button>
         </div>
         <p className="hint">
-          Importing replaces the identity, keeps local notes, and sets relay hints from a pairing payload. Queued wraps
-          remain addressed to the previous identity and are not published under the new identity, and pre-import notes
-          are not republished under the new identity until edited and saved.
+          Importing replaces the identity and sets relay hints from a pairing payload. The example note and unsynced
+          changes from the previous identity are dropped; if you have other local notes, you will be asked whether to
+          keep them as new notes in the new account or drop them.
         </p>
       </div>
 
@@ -229,34 +234,16 @@ export function IdentitySettings({ client, snapshot, onStatus }: IdentitySetting
       )}
 
       {confirmImportRaw !== null && (
-        <ConfirmDialog
-          title="Replace identity?"
-          confirmLabel="Import identity"
+        <KeepLocalNotesDialog
+          noteCount={snapshot.keepableNoteCount}
           busy={importing}
+          error={importError}
           onCancel={() => {
             if (!importing) setConfirmImportRaw(null);
           }}
-          onConfirm={() => void doImport(confirmImportRaw)}
-        >
-          <p>
-            This browser has {snapshot.notes.length} local note{snapshot.notes.length === 1 ? "" : "s"} and{" "}
-            {snapshot.pendingCount} pending wrap{snapshot.pendingCount === 1 ? "" : "s"}. Importing replaces the
-            identity in this browser, but local notes stay in this browser:
-          </p>
-          <ul>
-            <li>Pre-import notes are not republished under the new identity until edited and saved.</li>
-            <li>
-              Pending wraps stay addressed to the previous identity and are retried unchanged — they are never
-              re-wrapped for the new identity.
-            </li>
-            <li>Pairing payload relay hints replace the relay list.</li>
-          </ul>
-          {importError && (
-            <p className="error" role="alert">
-              {importError}
-            </p>
-          )}
-        </ConfirmDialog>
+          onDrop={() => void doImport(confirmImportRaw, false)}
+          onKeep={() => void doImport(confirmImportRaw, true)}
+        />
       )}
 
       {qrOpen && (

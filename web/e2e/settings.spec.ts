@@ -55,10 +55,6 @@ test("identity reveal, pairing QR/paste, relay validation, metadata toggle, them
   await page.locator("#scan-paste").fill(pairingPayload);
   await scanDialog.getByRole("button", { name: "Import pairing payload" }).click();
   await expect(scanDialog).toHaveCount(0);
-  const confirmReplace = page.getByRole("dialog", { name: "Replace identity?" });
-  await expect(confirmReplace).toBeVisible();
-  await confirmReplace.getByRole("button", { name: "Import identity", exact: true }).click();
-  await expect(confirmReplace).toHaveCount(0);
   await expect(identitySection).toContainText("Identity imported");
   await expect(page.locator("#relay-text")).toHaveValue(/wss:\/\/relay\.example\.com/);
   await expect(identitySection.getByTestId("settings-masked-secret")).toBeVisible();
@@ -247,13 +243,13 @@ test("auto-generates a key with a sample note, and Sign in QR scan replaces it w
   await expect(signInDialog).toContainText("secret key");
   await expect(signInDialog.getByLabel("Identity key or pairing payload")).toBeVisible();
   await signInDialog.getByRole("button", { name: "Start camera" }).click();
-  const confirm = page.getByRole("dialog", { name: "Replace identity?" });
-  await expect(confirm).toBeVisible({ timeout: 20000 });
-  await confirm.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 20000 });
   await expect(page.locator(".global-notice")).toContainText("Signed in.");
   const idb = await dumpIdb(page);
   expect(idb.secrets).toEqual([{ key: "identity_nsec", value: "11".repeat(32) }]);
+  // Only the example note existed, so it was silently dropped with the old identity.
+  expect(idb.notes).toHaveLength(0);
+  expect(idb.outbox).toHaveLength(0);
   await openSettings(page);
   await expect(page.locator("#relay-text")).toHaveValue(/wss:\/\/relay\.example\.com/);
 });
@@ -331,16 +327,95 @@ test("two-way Sign in or share account modal shows QR for another device and acc
       "true",
     );
     await dialogB.getByRole("button", { name: "Start camera" }).click();
-    const confirm = pageB.getByRole("dialog", { name: "Replace identity?" });
-    await expect(confirm).toBeVisible({ timeout: 20000 });
-    await expect(confirm).toContainText("local note");
-    await confirm.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(pageB.getByRole("dialog")).toHaveCount(0);
+    await expect(pageB.getByRole("dialog")).toHaveCount(0, { timeout: 20000 });
     await expect(pageB.locator(".global-notice")).toContainText("Signed in.", { timeout: 15000 });
-    const secretB = (await dumpIdb(pageB)).secrets.find((s) => s.key === "identity_nsec")?.value;
+    const dbB = await dumpIdb(pageB);
+    const secretB = dbB.secrets.find((s) => s.key === "identity_nsec")?.value;
     expect(secretB).toBe(secretA);
+    expect(dbB.notes).toHaveLength(0);
+    expect(dbB.outbox).toHaveLength(0);
   } finally {
     await contextA.close();
     await contextB.close();
   }
+});
+
+
+test("sign-in prompts to keep or drop local notes and can re-wrap kept notes for the new account", async ({
+  page,
+  staticServer,
+}) => {
+  await createIdentity(page, staticServer.url);
+  await createNote(page, "# Keep Me\n\nkeep canary body", "keep-tag");
+  const before = await dumpIdb(page);
+  expect(before.notes).toHaveLength(2);
+  const oldNote = before.notes.find((n) => String(n.body).includes("keep canary body"));
+  expect(oldNote).toBeTruthy();
+  const oldId = String(oldNote!.id);
+
+  const target = identityFromPrivHex("22".repeat(32));
+  const targetHex = "22".repeat(32);
+
+  // Paste a different identity: because a user note exists, ask whether to keep or drop it.
+  await page.locator(".sidebar").getByRole("button", { name: "Sign in", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Sign in or share account", exact: true });
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel("Identity key or pairing payload").fill(target.nsec);
+  await dialog.getByRole("button", { name: "Sign in", exact: true }).click();
+  let prompt = page.getByRole("dialog", { name: "Keep local notes?" });
+  await expect(prompt).toBeVisible();
+  await expect(prompt).toContainText("1 local note besides the example note");
+  await expect(prompt).toContainText("Keep notes: each note is saved as a new note");
+  await expect(prompt).toContainText("Drop notes: this note and its unsynced changes are removed");
+
+  // Cancel returns to the main dialog without touching anything.
+  await prompt.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(prompt).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  expect((await dumpIdb(page)).notes).toHaveLength(2);
+
+  // Keep: the note becomes a fresh note queued under the new identity; example note and old wraps are dropped.
+  await dialog.getByRole("button", { name: "Sign in", exact: true }).click();
+  prompt = page.getByRole("dialog", { name: "Keep local notes?" });
+  await prompt.getByRole("button", { name: "Keep notes and sign in" }).click();
+  await expect(prompt).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".global-notice")).toContainText("Signed in. Kept 1 local note");
+  await expect(page.locator(".sidebar .note-item", { hasText: "Keep Me" })).toBeVisible();
+
+  const kept = await dumpIdb(page);
+  expect(kept.secrets).toEqual([{ key: "identity_nsec", value: targetHex }]);
+  expect(kept.notes).toHaveLength(1);
+  const newNote = kept.notes[0];
+  expect(String(newNote.id)).not.toBe(oldId);
+  expect(String(newNote.title)).toBe("Keep Me");
+  expect(String(newNote.body)).toBe("# Keep Me\n\nkeep canary body");
+  expect(newNote.tags).toEqual(["keep-tag"]);
+  expect(kept.ops).toHaveLength(1);
+  expect(kept.outbox).toHaveLength(1);
+  const wrap = JSON.parse(String(kept.outbox[0].wrap_json)) as { tags?: string[][] };
+  expect(wrap.tags?.some((tag) => tag[0] === "p" && tag[1] === target.pubHex)).toBe(true);
+  expect(kept.settings.some((s) => s.key === "sample_note_id")).toBe(false);
+
+  // Drop: a second sign-in with local notes removes them and their pending wraps instead of keeping them.
+  await createNote(page, "# Drop Me\n\ndrop canary body");
+  const target2 = identityFromPrivHex("33".repeat(32));
+  await page.locator(".sidebar").getByRole("button", { name: "Sign in", exact: true }).click();
+  const dialog2 = page.getByRole("dialog", { name: "Sign in or share account", exact: true });
+  await dialog2.getByLabel("Identity key or pairing payload").fill(target2.nsec);
+  await dialog2.getByRole("button", { name: "Sign in", exact: true }).click();
+  const prompt2 = page.getByRole("dialog", { name: "Keep local notes?" });
+  await expect(prompt2).toContainText("2 local notes besides the example note");
+  await prompt2.getByRole("button", { name: "Drop notes and sign in" }).click();
+  await expect(prompt2).toHaveCount(0);
+  await expect(dialog2).toHaveCount(0);
+  await expect(page.locator(".global-notice")).toContainText("Signed in. Press Sync to load notes from relays.");
+  await expect(page.locator(".sidebar .note-item")).toHaveCount(0);
+
+  const dropped = await dumpIdb(page);
+  expect(dropped.secrets).toEqual([{ key: "identity_nsec", value: "33".repeat(32) }]);
+  expect(dropped.notes).toHaveLength(0);
+  expect(dropped.meta).toHaveLength(0);
+  expect(dropped.ops).toHaveLength(0);
+  expect(dropped.outbox).toHaveLength(0);
 });

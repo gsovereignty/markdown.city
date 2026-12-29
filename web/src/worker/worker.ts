@@ -89,8 +89,13 @@ async function dispatch(service: AppService, method: string, params: Record<stri
       return true;
     case "createIdentity":
       return service.createIdentity(optStr(params, "passphrase"));
-    case "importIdentity":
-      return service.importIdentity(str(params, "raw"), optStr(params, "passphrase"));
+    case "importIdentity": {
+      let keepLocalNotes: boolean | undefined;
+      if (params && params.keepLocalNotes !== undefined && params.keepLocalNotes !== null) {
+        keepLocalNotes = bool(params, "keepLocalNotes");
+      }
+      return service.importIdentity(str(params, "raw"), optStr(params, "passphrase"), keepLocalNotes);
+    }
     case "unlock":
       return service.unlock(str(params, "passphrase"));
     case "lock":

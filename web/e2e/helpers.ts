@@ -315,9 +315,6 @@ export async function signInWithQr(page: Page, baseUrl: string, raw: string): Pr
   const signInDialog = page.getByRole("dialog", { name: "Sign in" });
   await signInDialog.waitFor({ state: "visible", timeout: 15000 });
   await signInDialog.getByRole("button", { name: "Start camera" }).click();
-  const confirm = page.getByRole("dialog", { name: "Replace identity?" });
-  await confirm.waitFor({ state: "visible", timeout: 20000 });
-  await confirm.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 20000 });
   await expect(page.locator(".global-notice")).toContainText("Signed in.", { timeout: 15000 });
 }
@@ -470,6 +467,8 @@ export interface IdbDump {
   secrets: Array<{ key: string; value: string }>;
   notes: Array<Record<string, unknown>>;
   meta: Array<Record<string, unknown>>;
+  outbox: Array<Record<string, unknown>>;
+  ops: Array<Record<string, unknown>>;
 }
 
 export async function dumpIdb(page: Page): Promise<IdbDump> {
@@ -490,8 +489,10 @@ export async function dumpIdb(page: Page): Promise<IdbDump> {
     const secrets = (await readAll("secrets")) as unknown as Array<{ key: string; value: string }>;
     const notes = await readAll("notes");
     const meta = await readAll("note_meta");
+    const outbox = await readAll("outbox");
+    const ops = await readAll("ops");
     db.close();
-    return { settings, secrets, notes, meta };
+    return { settings, secrets, notes, meta, outbox, ops };
   });
 }
 

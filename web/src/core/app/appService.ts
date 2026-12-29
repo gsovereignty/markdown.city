@@ -115,12 +115,40 @@ export class AppService {
     await this.ensureSampleNote(generated);
   }
 
+  private async resolveSampleNoteId(): Promise<string | null> {
+    const saved = await this.store.getSetting("sample_note_id");
+    if (saved) return saved;
+    const expectedTitle = titleForSave(SAMPLE_NOTE_BODY, SAMPLE_NOTE_TITLE);
+    const notes = await this.store.listNotes();
+    const match = notes.find(
+      (note) =>
+        note.title === expectedTitle &&
+        note.body === SAMPLE_NOTE_BODY &&
+        note.tags.length === SAMPLE_NOTE_TAGS.length &&
+        SAMPLE_NOTE_TAGS.every((tag) => note.tags.includes(tag)),
+    );
+    if (match) {
+      await this.store.setSetting("sample_note_id", match.id);
+      return match.id;
+    }
+    return null;
+  }
+
   private async ensureSampleNote(generated: boolean): Promise<void> {
     if (!this.engine || this.locked) return;
-    if (await this.store.getSetting("sample_note_seeded")) return;
+    const seeded = await this.store.getSetting("sample_note_seeded");
+    if (seeded) {
+      if (!(await this.store.getSetting("sample_note_id"))) await this.resolveSampleNoteId();
+      return;
+    }
     const existingNotes = generated ? 0 : await this.store.noteCount();
     if (generated || existingNotes === 0) {
-      await this.engine.createNote(titleForSave(SAMPLE_NOTE_BODY, SAMPLE_NOTE_TITLE), SAMPLE_NOTE_BODY, [...SAMPLE_NOTE_TAGS]);
+      const note = await this.engine.createNote(
+        titleForSave(SAMPLE_NOTE_BODY, SAMPLE_NOTE_TITLE),
+        SAMPLE_NOTE_BODY,
+        [...SAMPLE_NOTE_TAGS],
+      );
+      await this.store.setSetting("sample_note_id", note.id);
     }
     await this.store.setSetting("sample_note_seeded", "1");
   }
@@ -179,12 +207,28 @@ export class AppService {
     return this.notify();
   }
 
-  async importIdentity(raw: string, passphrase?: string): Promise<AppSnapshot> {
+  async importIdentity(raw: string, passphrase?: string, keepLocalNotes?: boolean): Promise<AppSnapshot> {
     const parsed = parseIdentityInput(raw);
+    const sampleNoteId = await this.resolveSampleNoteId();
+    const liveNotes = await this.store.listNotes();
+    const keepable = liveNotes.filter((note) => note.id !== sampleNoteId);
+    if (keepable.length > 0 && keepLocalNotes === undefined) {
+      throw new Error("Choose whether to keep or drop local notes before signing in.");
+    }
+    const shouldKeep = keepLocalNotes === true && keepable.length > 0;
+    const notesToKeep = shouldKeep
+      ? keepable.map((note) => ({ title: note.title, body: note.body, tags: [...note.tags] }))
+      : [];
     await this.storeIdentitySecret(parsed.privKey, passphrase);
     await this.attachIdentity(parsed.privKey);
     if (parsed.relays && parsed.relays.length > 0) {
       await this.engine!.setRelayEntries(parsed.relays, true, false);
+    }
+    await this.store.clearContentData();
+    await this.store.deleteSetting("sample_note_id");
+    await this.store.deleteSetting("last_sync");
+    for (const note of notesToKeep) {
+      await this.engine!.createNote(note.title, note.body, note.tags);
     }
     return this.notify();
   }
@@ -477,6 +521,8 @@ export class AppService {
     }
     const lastSync = await this.store.loadLastSync();
     const metaSharingEnabled = (await this.store.getSetting("meta_sharing_enabled")) === "1";
+    const sampleNoteId = (await this.store.getSetting("sample_note_id")) || null;
+    const keepableNoteCount = sampleNoteId ? notes.filter((note) => note.id !== sampleNoteId).length : notes.length;
     this.seq += 1;
     return {
       ready: true,
@@ -490,6 +536,7 @@ export class AppService {
       metaByNote,
       pendingCount: pending.length,
       pendingPreviousIdentityCount: pendingPrevious,
+      keepableNoteCount,
       relayText: relayEntriesText(relayEntries),
       relayEntries,
       lastSync,
