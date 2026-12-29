@@ -13,6 +13,7 @@ public enum GiftWrap {
     public static let wrapKind = 1059
     public static let wireVersion = "mc1"
     public static let sidecarWireVersion = "mc2"
+    public static let clientStateWireVersion = "mc3"
     public static let zeroAux = [UInt8](repeating: 0, count: 32)
 
     /// Builds an unsigned NIP-78 rumor event + its canonical JSON for any mc version.
@@ -40,6 +41,16 @@ public enum GiftWrap {
             createdAt: sidecar.generatedAt / 1000,
             tags: [["d", "meta:" + sidecar.id], ["v", sidecarWireVersion]],
             content: sidecar.toJSONString()
+        )
+    }
+
+    /// mc3 client-state rumor: d-tag client:<device-id>, v-tag mc3, created_at floor(updated_at / 1000).
+    public static func makeClientStateRumor(state: ClientState, identityPubHex: String) -> (event: NostrEvent, json: String) {
+        makeUnsignedRumor(
+            pubkeyHex: identityPubHex,
+            createdAt: state.updatedAt / 1000,
+            tags: [["d", "client:" + state.device], ["v", clientStateWireVersion]],
+            content: state.toJSONString()
         )
     }
 
@@ -110,6 +121,23 @@ public enum GiftWrap {
         return try makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: randomCreatedAt(nowMs: nowMs), nonce: Hex.randomBytes(32))
     }
 
+    /// Deterministic mc3 client-state wrap (used for conformance tests).
+    public static func buildDeterministicClientStateWrap(state: ClientState, identityPriv: [UInt8], identityPubHex: String, wrapPriv: [UInt8], sealCreatedAt: Int64, wrapCreatedAt: Int64, sealNonce: [UInt8], wrapNonce: [UInt8]) throws -> (rumor: NostrEvent, seal: NostrEvent, wrap: NostrEvent) {
+        let (rumor, rumorJson) = makeClientStateRumor(state: state, identityPubHex: identityPubHex)
+        let seal = try makeSeal(rumorJson: rumorJson, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: sealCreatedAt, nonce: sealNonce)
+        let wrap = try makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: wrapCreatedAt, nonce: wrapNonce)
+        return (rumor, seal, wrap)
+    }
+
+    /// Production mc3 client-state wrap with fresh ephemeral key, nonces and randomized timestamps.
+    public static func createClientStateWrap(state: ClientState, identityPriv: [UInt8], identityPubHex: String, nowMs: Int64) throws -> NostrEvent {
+        var wrapPriv = Hex.randomBytes(32)
+        while !Secp256k1.isValidPrivateKey(wrapPriv) { wrapPriv = Hex.randomBytes(32) }
+        let (_, rumorJson) = makeClientStateRumor(state: state, identityPubHex: identityPubHex)
+        let seal = try makeSeal(rumorJson: rumorJson, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: randomCreatedAt(nowMs: nowMs), nonce: Hex.randomBytes(32))
+        return try makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: randomCreatedAt(nowMs: nowMs), nonce: Hex.randomBytes(32))
+    }
+
     /// Decrypts and authenticates a wrap addressed to the identity key, then dispatches on the rumour v-tag.
     /// NIP-59 authentication: wrap (ephemeral key) -> seal (signed by identity key, pubkey == identity) -> rumor (pubkey == identity).
     /// Unknown/missing v-tags return `.unsupported` so callers can defer them without poisoning processed_events.
@@ -150,6 +178,15 @@ public enum GiftWrap {
             }
             return .sidecar(sidecar: sidecar, rumorId: expectedId)
         }
+        if versionTags.contains(clientStateWireVersion) {
+            let state = try ClientState.parse(json: rumor.content)
+            guard rumor.tags.count == 2,
+                  rumor.tags[0] == ["d", "client:" + state.device],
+                  rumor.tags[1] == ["v", clientStateWireVersion] else {
+                throw WireError.invalid("rumor tags")
+            }
+            return .clientState(state: state, rumorId: expectedId)
+        }
         return .unsupported(version: versionTags.first)
     }
 }
@@ -158,5 +195,6 @@ public enum GiftWrap {
 public enum OpenedWrap: Equatable {
     case operation(op: Operation, rumorId: String)
     case sidecar(sidecar: Sidecar, rumorId: String)
+    case clientState(state: ClientState, rumorId: String)
     case unsupported(version: String?)
 }

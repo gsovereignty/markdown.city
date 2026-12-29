@@ -6,6 +6,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import city.markdown.core.AndroidSQLiteStore
 import city.markdown.core.AppUpdater
+import city.markdown.core.ClientGateResult
+import city.markdown.core.ClientStateRules
 import city.markdown.core.Note
 import city.markdown.core.NoteHistory
 import city.markdown.core.NoteVersion
@@ -103,6 +105,9 @@ class AppViewModel(
     /** Explicit publication gate for mc2 sidecars; default off (MC2_SIDECAR_SPEC §7.1). */
     var metaSharingEnabled by mutableStateOf(false)
         private set
+    /** Computed mc3 device roster + readiness/caught-up gate for mc2 (CLIENT_STATE_SPEC §3). */
+    var clientGate by mutableStateOf<ClientGateResult?>(null)
+        private set
     /** Update prompt shown at startup when a newer APK is published on GitHub Releases. */
     var updateState by mutableStateOf<UpdateUiState>(UpdateUiState.None)
         private set
@@ -155,6 +160,13 @@ class AppViewModel(
         pendingCount = try { store.outboxPendingCount() } catch (e: Exception) { pendingCount }
         reconcileSelection()
         refreshSelectedMeta()
+        refreshClientRoster()
+    }
+
+    /** Recomputes the mc3 roster/readiness/caught-up view and persisted sharing flag. */
+    private fun refreshClientRoster() {
+        clientGate = engine.evaluateGate("mc2")
+        metaSharingEnabled = engine.metaSharingEnabled
     }
 
     /** Reloads the displayed sidecar for the selected note (null when absent, stale, or tombstoned). */
@@ -505,19 +517,30 @@ class AppViewModel(
         }
     }
 
-    /** Toggles the mc2 sidecar publication gate (default off; update every syncing device first). */
+    /** Toggles the mc2 sidecar publication gate (default off; enabling requires the computed mc3 gate). */
     fun setMetaSharing(enabled: Boolean) {
         try {
             engine.setMetaSharing(enabled)
-            metaSharingEnabled = engine.metaSharingEnabled
             statusMessage = if (enabled) {
-                "AI metadata sharing enabled. Only use this after all syncing devices are updated."
+                "AI metadata sharing enabled. All known devices are ready and caught up."
             } else {
                 "AI metadata sharing disabled."
             }
         } catch (e: Exception) {
             statusMessage = "AI metadata setting failed: ${e.message}"
         }
+        refreshClientRoster()
+    }
+
+    /** Locally forgets/excludes a stale or legacy device from the mc2 gate (does not delete its record). */
+    fun forgetDevice(deviceId: String) {
+        try {
+            engine.forgetDevice(deviceId)
+            statusMessage = "Forgot device ${ClientStateRules.devicesLabel(deviceId)}. It is excluded locally from the mc2 gate."
+        } catch (e: Exception) {
+            statusMessage = "Forget failed: ${e.message}"
+        }
+        refreshClientRoster()
     }
 
     /** Clears the processed-wrap ledger and syncs to re-ingest relay history (idempotent). */

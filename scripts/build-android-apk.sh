@@ -21,8 +21,9 @@ fi
 if [ -n "${ANDROID_HOME:-}" ]; then
   export PATH="$ANDROID_HOME/platform-tools:$PATH"
 fi
+GIT_COMMIT="${MC_GIT_COMMIT:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
 cd "$ROOT/android"
-./gradlew assembleRelease --console=plain "$@"
+./gradlew assembleRelease --console=plain -PgitCommit="$GIT_COMMIT" "$@"
 OUT="$ROOT/dist/android"
 mkdir -p "$OUT"
 cp app/build/outputs/apk/release/app-release.apk "$OUT/markdown-city-release.apk"

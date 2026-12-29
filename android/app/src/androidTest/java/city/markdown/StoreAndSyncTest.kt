@@ -199,11 +199,13 @@ class StoreAndSyncTest {
         a.setRelays(listOf(url)); b.setRelays(listOf(url))
         val n = a.createNote("Emulator Note", "from Android **SQLite**", listOf("android", "relay"))
         val sumA = a.sync(client)
-        assertEquals(1, sumA.published)
+        assertEquals(2, sumA.published) // note wrap + own mc3 client-state record
         assertEquals(0, sumA.pendingRemaining)
         assertTrue(sumA.relays[0].fetchOk)
         val sumB = b.sync(client)
         assertTrue(sumB.appliedOps >= 1)
+        assertTrue(sumB.appliedClientStates >= 1)
+        assertEquals(1, sumB.published) // b publishes its own mc3 record
         val bn = sB.getNote(n.id)
         assertNotNull(bn)
         assertEquals("Emulator Note", bn!!.title)
@@ -222,12 +224,12 @@ class StoreAndSyncTest {
 
 
     @Test
-    fun sqliteNoteMetaMigrationAndSidecarRoundtrip() {
+    fun sqliteNoteMetaMigrationAndSidecarRoundtrip() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val name = "mc2-migration-test.db"
         context.deleteDatabase(name)
-        // Seed a v2 database, then downgrade its file to v1 by dropping note_meta so reopening
-        // exercises the real onUpgrade path to schema v2.
+        // Seed a latest-schema database, then downgrade its file to v1 by dropping note_meta so
+        // reopening exercises the real onUpgrade path to schema v3 (note_meta + client_states).
         val seed = AndroidSQLiteStore(context, name)
         assertEquals(0, seed.sidecarCount())
         seed.close()
@@ -239,17 +241,27 @@ class StoreAndSyncTest {
 
         val store = AndroidSQLiteStore(context, name)
         assertEquals(0, store.sidecarCount())
-        assertEquals("2", store.getSetting("schema_version"))
+        assertEquals("3", store.getSetting("schema_version"))
         val engine = SyncEngine(store, SyncEngine.newIdentity()) { 1_766_700_000_000L }
-        engine.setMetaSharing(true)
+        engine.setRelays(listOf("wss://relay.example"))
+        val events = ArrayList<String>()
+        val transport = object : city.markdown.core.RelayTransport {
+            override fun publish(eventJson: String, relayUrl: String, timeoutMs: Long): String {
+                events.add(eventJson)
+                return NostrEvent.parse(eventJson)?.id ?: "ok"
+            }
+            override fun fetch(filterJson: String, relayUrl: String, timeoutMs: Long): List<String> = events.toList()
+        }
         val note = engine.createNote("Groceries", "# List\n\n- milk", listOf("todo"))
+        engine.sync(transport) // fresh successful sync + own mc3 record opens the mc2 gate
+        engine.setMetaSharing(true)
         val s = engine.publishSidecar(note.id, "  sqlite summary  ", listOf("a", "a", " b "), "model#1")
         assertEquals("sqlite summary", s.summary)
         assertEquals(listOf("a", "b"), s.keywords)
         assertEquals(s, store.displaySidecar(note.id))
         assertEquals(1, store.sidecarCount())
         assertEquals(s.generatedAt, store.latestSidecarGeneratedAt(note.id, s.contentHash))
-        assertEquals(2, store.outboxPendingCount())
+        assertEquals(1, store.outboxPendingCount())
         store.markProcessed("poison", 1)
         assertTrue(store.isProcessed("poison"))
         store.clearProcessedEvents()

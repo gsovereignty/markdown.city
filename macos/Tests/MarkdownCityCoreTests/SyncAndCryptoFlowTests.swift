@@ -331,7 +331,7 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         let transport = FakeRelayTransport(failing: ["wss://bad.example"])
         let summary = await a.sync(client: transport)
 
-        XCTAssertEqual(summary.published, 1)
+        XCTAssertEqual(summary.published, 2)
         XCTAssertEqual(summary.pendingRemaining, 0)
         XCTAssertEqual(summary.reachableRelayCount, 1)
         XCTAssertFalse(summary.allRelaysFailed)
@@ -340,14 +340,14 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         let good = summary.relays[0]
         XCTAssertTrue(good.reachable)
         XCTAssertFalse(good.hasFailures)
-        XCTAssertEqual(good.publishAttempts, 1)
-        XCTAssertEqual(good.publishSuccesses, 1)
+        XCTAssertEqual(good.publishAttempts, 2)
+        XCTAssertEqual(good.publishSuccesses, 2)
         XCTAssertTrue(good.fetchOk)
 
         let bad = summary.relays[1]
         XCTAssertFalse(bad.reachable)
         XCTAssertTrue(bad.hasFailures)
-        XCTAssertEqual(bad.publishAttempts, 1)
+        XCTAssertEqual(bad.publishAttempts, 2)
         XCTAssertEqual(bad.publishSuccesses, 0)
         XCTAssertFalse(bad.publishErrors.isEmpty)
         XCTAssertTrue(bad.publishErrors[0].contains("unreachable"))
@@ -355,7 +355,7 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         XCTAssertFalse(bad.fetchOk)
         XCTAssertTrue(transport.published("wss://bad.example").isEmpty)
         let goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 1059 }
-        XCTAssertEqual(goodWraps.count, 1)
+        XCTAssertEqual(goodWraps.count, 2) // note wrap + own mc3 client-state record
         let goodLists = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 10002 }
         XCTAssertEqual(goodLists.count, 1)
 
@@ -397,14 +397,15 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         // still-unreachable relay is identified in the details.
         transport.setFailing(["wss://bad.example"])
         let retry = await a.sync(client: transport)
-        XCTAssertEqual(retry.published, 1)
+        XCTAssertEqual(retry.published, 2)
         XCTAssertEqual(retry.pendingRemaining, 0)
         XCTAssertEqual(retry.reachableRelayCount, 1)
         XCTAssertFalse(retry.allRelaysFailed)
         let goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 1059 }
-        XCTAssertEqual(goodWraps, [wrapJson])
+        XCTAssertEqual(goodWraps.count, 2)
+        XCTAssertTrue(goodWraps.contains(wrapJson))
         XCTAssertTrue(transport.published("wss://bad.example").isEmpty)
-        XCTAssertEqual(NostrEvent.parse(json: goodWraps[0])?.id, wrapId)
+        XCTAssertEqual(NostrEvent.parse(json: goodWraps.first { $0 == wrapJson }!)?.id, wrapId)
         let goodLists = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 10002 }
         XCTAssertEqual(goodLists.count, 1)
         XCTAssertEqual(retry.relays.first { $0.relay == "wss://bad.example" }?.reachable, false)
@@ -422,7 +423,7 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         XCTAssertEqual(clean.published, 0)
         XCTAssertEqual(clean.relays.first { $0.relay == "wss://good.example" }?.publishAttempts, 0)
         let allGood = transport.published("wss://good.example")
-        XCTAssertEqual(allGood.filter { NostrEvent.parse(json: $0)?.kind == 1059 }.count, 1)
+        XCTAssertEqual(allGood.filter { NostrEvent.parse(json: $0)?.kind == 1059 }.count, 2)
         XCTAssertEqual(allGood.filter { NostrEvent.parse(json: $0)?.kind == 10002 }.count, 1)
     }
 
@@ -448,10 +449,13 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         return try GiftWrap.makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: createdAt - 200, nonce: Hex.randomBytes(32))
     }
 
-    func testSidecarPublishGateNormalizationAndDisplay() throws {
+    func testSidecarPublishGateNormalizationAndDisplay() async throws {
         let identity = SyncEngine.newIdentity()
         let a = try makeEngine(try tmpDir("mc2-gate"), identity: identity)
+        try a.setRelays(["wss://relay.example"])
+        let transport = FakeRelayTransport()
         let note = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
+        _ = await a.sync(client: transport)
         XCTAssertFalse(a.metaSharingEnabled)
         XCTAssertEqual(try a.store.displaySidecar(noteId: note.id), nil)
         XCTAssertThrowsError(try a.publishSidecar(noteId: note.id, summary: "x", keywords: ["k"], model: "m"))
@@ -472,7 +476,7 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         XCTAssertEqual(Array(s.keywords.prefix(5)), ["todo", "milk", "linebreak", String(repeating: "k", count: 48), "extra0"])
         XCTAssertTrue(Sidecar.isValidKeyword(s.keywords[3]))
         XCTAssertEqual(try a.store.sidecarCount(), 1)
-        XCTAssertEqual(try a.store.outboxPendingCount(), 2)
+        XCTAssertEqual(try a.store.outboxPendingCount(), 1)
         let entry = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == s.opId })
         XCTAssertEqual(entry.noteId, note.id)
         XCTAssertEqual(try a.store.displaySidecar(noteId: note.id), s)
@@ -487,13 +491,18 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         XCTAssertThrowsError(try a.publishSidecar(noteId: note.id, summary: " \n\t ", keywords: [], model: "m"))
     }
 
-    func testSidecarIngestMergeStaleDeleteAndRestore() throws {
+    func testSidecarIngestMergeStaleDeleteAndRestore() async throws {
         let identity = SyncEngine.newIdentity()
         let a = try makeEngine(try tmpDir("mc2-merge-a"), identity: identity)
         let b = try makeEngine(try tmpDir("mc2-merge-b"), identity: identity)
+        try a.setRelays(["wss://relay.example"])
+        try b.setRelays(["wss://relay.example"])
+        let transport = FakeRelayTransport()
         let n = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
         let createWrap = try a.store.pendingOutbox()[0].wrapJson
-        guard case .applied = b.ingest(wrapJson: createWrap) else { return XCTFail("create ingest") }
+        _ = await a.sync(client: transport)
+        _ = await b.sync(client: transport)
+        XCTAssertEqual(try b.store.getNote(n.id)?.title, "Groceries")
         try a.setMetaSharing(true); try b.setMetaSharing(true)
 
         a.now = { 1_766_700_050_000 }
@@ -547,17 +556,20 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         let b = try makeEngine(try tmpDir("mc2-sync-b"), identity: identity)
         try a.setRelays(["wss://relay.example"])
         try b.setRelays(["wss://relay.example"])
-        try a.setMetaSharing(true)
-        let n = try a.createNote(title: "Groceries", body: "milk", tags: ["todo"])
-        let s = try a.publishSidecar(noteId: n.id, summary: "Sync summary", keywords: ["milk"], model: "test#1")
-        XCTAssertEqual(try a.store.outboxPendingCount(), 2)
         let transport = FakeRelayTransport()
+        let n = try a.createNote(title: "Groceries", body: "milk", tags: ["todo"])
+        let initial = await a.sync(client: transport)
+        XCTAssertEqual(initial.published, 2)
+        try a.setMetaSharing(true)
+        let s = try a.publishSidecar(noteId: n.id, summary: "Sync summary", keywords: ["milk"], model: "test#1")
+        XCTAssertEqual(try a.store.outboxPendingCount(), 1)
         let sumA = await a.sync(client: transport)
-        XCTAssertEqual(sumA.published, 2)
+        XCTAssertEqual(sumA.published, 1)
         let sumB = await b.sync(client: transport)
         XCTAssertEqual(sumB.appliedOps, 1)
         XCTAssertEqual(sumB.appliedMeta, 1)
-        XCTAssertEqual(sumB.published, 0)
+        XCTAssertEqual(sumB.appliedClientStates, 1)
+        XCTAssertEqual(sumB.published, 1)
         XCTAssertEqual(try b.store.getNote(n.id)!.title, "Groceries")
         XCTAssertEqual(try b.store.displaySidecar(noteId: n.id), s)
         XCTAssertEqual(b.loadLastSync(), sumB)
@@ -565,15 +577,20 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         let sumB2 = await b.sync(client: transport)
         XCTAssertEqual(sumB2.appliedOps, 0)
         XCTAssertEqual(sumB2.appliedMeta, 0)
-        XCTAssertEqual(sumB2.duplicates, 2)
+        XCTAssertEqual(sumB2.appliedClientStates, 0)
+        XCTAssertEqual(sumB2.published, 0)
+        XCTAssertEqual(sumB2.duplicates, 4)
     }
 
-    func testUnsupportedVersionDeferredAndRescanRepairsPoisonedSidecar() throws {
+    func testUnsupportedVersionDeferredAndRescanRepairsPoisonedSidecar() async throws {
         let identity = SyncEngine.newIdentity()
         let a = try makeEngine(try tmpDir("mc2-compat-a"), identity: identity)
-        try a.setMetaSharing(true)
+        try a.setRelays(["wss://relay.example"])
+        let transport = FakeRelayTransport()
         let n = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
         let createWrapJson = try a.store.pendingOutbox()[0].wrapJson
+        _ = await a.sync(client: transport)
+        try a.setMetaSharing(true)
         let s = try a.publishSidecar(noteId: n.id, summary: "Compat summary", keywords: ["compat"], model: "test#1")
         let sidecarWrapJson = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == s.opId }).wrapJson
         let sidecarWrap = NostrEvent.parse(json: sidecarWrapJson)!
@@ -627,15 +644,14 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         let identity = SyncEngine.newIdentity()
         let a = try makeEngine(try tmpDir("mc2-rescan-sync-a"), identity: identity)
         try a.setRelays(["wss://relay.example"])
-        try a.setMetaSharing(true)
+        let transport = FakeRelayTransport()
         let n = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
         let createWrap = try a.store.pendingOutbox()[0].wrapJson
+        _ = await a.sync(client: transport)
+        try a.setMetaSharing(true)
         let s = try a.publishSidecar(noteId: n.id, summary: "Rescan summary", keywords: ["rescan"], model: "test#1")
         let sidecarWrap = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == s.opId }).wrapJson
         let sidecarWrapId = NostrEvent.parse(json: sidecarWrap)!.id!
-
-        let transport = FakeRelayTransport()
-        _ = try await transport.publish(eventJson: createWrap, to: "wss://relay.example")
         _ = try await transport.publish(eventJson: sidecarWrap, to: "wss://relay.example")
 
         let b = try makeEngine(try tmpDir("mc2-rescan-sync-b"), identity: identity)
@@ -661,12 +677,15 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         return Sidecar(id: noteId, contentHash: hash, summary: summary, keywords: ["x"], model: "m#1", generatedAt: 1_766_700_000_000, device: "11111111-2222-4333-8444-555555555555", opId: "aabbccddeeff00112233445566778899").toJSONString()
     }
 
-    func testSidecarNoPlaintextLeakAndIsAdvisory() throws {
+    func testSidecarNoPlaintextLeakAndIsAdvisory() async throws {
         let identity = SyncEngine.newIdentity()
         let a = try makeEngine(try tmpDir("mc2-leak"), identity: identity)
-        try a.setMetaSharing(true)
+        try a.setRelays(["wss://relay.example"])
+        let transport = FakeRelayTransport()
         let secretTitle = "TITLE-LEAK-CANARY-mc2"
         let n = try a.createNote(title: secretTitle, body: "body", tags: ["usertag"])
+        _ = await a.sync(client: transport)
+        try a.setMetaSharing(true)
         let summaryCanary = "SUMMARY-CANARY-77a1"
         let keywordCanary = "KEYWORD-CANARY-88b2"
         let modelCanary = "MODEL-CANARY-99c3"

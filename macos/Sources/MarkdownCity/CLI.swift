@@ -134,6 +134,7 @@ enum CLI {
                 switch outcome {
                 case .applied(let noteId, let op, let resurrected): print("{\"outcome\":\"applied\",\"note_id\":\(JsonUtil.escape(noteId)),\"op\":\(JsonUtil.escape(op)),\"resurrected\":\(resurrected ? "true" : "false")}")
                 case .appliedMeta(let noteId, let opId): print("{\"outcome\":\"applied_meta\",\"note_id\":\(JsonUtil.escape(noteId)),\"op_id\":\(JsonUtil.escape(opId))}")
+                case .appliedClientState(let deviceId): print("{\"outcome\":\"applied_client_state\",\"device_id\":\(JsonUtil.escape(deviceId))}")
                 case .duplicate: print("{\"outcome\":\"duplicate\"}")
                 case .unsupported(let version):
                     let v = version.map { JsonUtil.escape($0) } ?? "null"

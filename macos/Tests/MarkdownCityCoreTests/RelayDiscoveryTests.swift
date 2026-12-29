@@ -196,10 +196,10 @@ final class RelayDiscoveryTests: XCTestCase {
         _ = try engine.createNote(title: "Roles", body: "body", tags: [])
         let net = TestRelayNetwork()
         let summary = await engine.sync(client: net)
-        XCTAssertEqual(summary.published, 1)
+        XCTAssertEqual(summary.published, 2) // note wrap + own mc3 client-state record
         XCTAssertEqual(net.published("wss://read.example", kind: 1059).count, 0)
-        XCTAssertEqual(net.published("wss://write.example", kind: 1059).count, 1)
-        XCTAssertEqual(net.published("wss://both.example", kind: 1059).count, 1)
+        XCTAssertEqual(net.published("wss://write.example", kind: 1059).count, 2)
+        XCTAssertEqual(net.published("wss://both.example", kind: 1059).count, 2)
         XCTAssertEqual(net.published("wss://read.example", kind: 10002).count, 0)
         XCTAssertEqual(net.published("wss://write.example", kind: 10002).count, 1)
         XCTAssertEqual(net.published("wss://both.example", kind: 10002).count, 1)

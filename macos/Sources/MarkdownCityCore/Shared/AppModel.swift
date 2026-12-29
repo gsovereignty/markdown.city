@@ -33,6 +33,16 @@ public final class AppModel: ObservableObject {
     @Published public var selectedMeta: Sidecar? = nil
     /// Explicit publication gate for mc2 sidecars; default off (MC2_SIDECAR_SPEC §7.1).
     @Published public var metaSharingEnabled: Bool = false
+    /// Computed mc3 device roster + readiness/caught-up gate for mc2 (CLIENT_STATE_SPEC §3).
+    @Published public var clientGate: ClientGateResult = ClientGateResult(
+        featureId: "mc2",
+        featureKnown: true,
+        requiredCapabilities: ["mc2"],
+        allowed: false,
+        freshSync: false,
+        blockers: [],
+        devices: []
+    )
 
     public var historyPreview: NoteVersion? {
         historyPreviewOpId.flatMap { id in historyVersions.first { $0.opId == id } }
@@ -81,6 +91,13 @@ public final class AppModel: ObservableObject {
         pendingCount = (try? store.outboxPendingCount()) ?? 0
         reconcileSelection()
         refreshSelectedMeta()
+        refreshClientRoster()
+    }
+
+    /// Recomputes the mc3 roster/readiness/caught-up view and persisted sharing flag.
+    public func refreshClientRoster() {
+        clientGate = engine.clientRoster(featureId: "mc2")
+        metaSharingEnabled = engine.metaSharingEnabled
     }
 
     /// Reloads the displayed sidecar for the selected note (null when absent, stale, or tombstoned).
@@ -348,7 +365,7 @@ public final class AppModel: ObservableObject {
         return " · relay replaced: \(shown)\(more)"
     }
 
-    public func syncNow() {
+    public func syncNow(client: RelayTransport? = nil) {
         guard !syncing else { return }
         syncing = true
         statusMessage = "Syncing with \(engine.relayURLs.count) relay(s)…"
@@ -356,7 +373,7 @@ public final class AppModel: ObservableObject {
         let openedBeforeSync = selectedId
         let relaysBeforeSync = engine.relayText
         Task {
-            let summary = await eng.sync()
+            let summary = await eng.sync(client: client ?? RelayClient())
             self.syncing = false
             self.lastSync = summary
             if self.relaysText == relaysBeforeSync {
@@ -382,19 +399,37 @@ public final class AppModel: ObservableObject {
         showSettings = true
     }
 
-    /// Toggles the mc2 sidecar publication gate (default off; update every syncing device first).
+    /// Toggles the mc2 sidecar publication gate (default off; enabling requires the computed mc3 gate).
     public func setMetaSharing(_ enabled: Bool) {
         do {
             try engine.setMetaSharing(enabled)
             metaSharingEnabled = engine.metaSharingEnabled
             let msg = enabled
-                ? "AI metadata sharing enabled. Only use this after all syncing devices are updated."
+                ? "AI metadata sharing enabled. All known devices are ready and caught up."
                 : "AI metadata sharing disabled."
             settingsMessage = msg
             statusMessage = msg
         } catch {
-            settingsMessage = "AI metadata setting failed: \(error.localizedDescription)"
+            let msg = "AI metadata setting failed: \(error.localizedDescription)"
+            settingsMessage = msg
+            statusMessage = msg
         }
+        refreshClientRoster()
+    }
+
+    /// Locally forgets/excludes a stale or legacy device from the mc2 gate (does not delete its record).
+    public func forgetDevice(_ deviceId: String) {
+        do {
+            try engine.forgetDevice(deviceId)
+            let msg = "Forgot device \(ClientStateRules.devicesLabel(deviceId)). It is excluded locally from the mc2 gate."
+            settingsMessage = msg
+            statusMessage = msg
+        } catch {
+            let msg = "Forget failed: \(error.localizedDescription)"
+            settingsMessage = msg
+            statusMessage = msg
+        }
+        refreshClientRoster()
     }
 
     /// Clears the processed-wrap ledger and syncs to re-ingest relay history (idempotent).

@@ -97,13 +97,28 @@ public final class SQLiteStore {
             device TEXT NOT NULL,
             PRIMARY KEY(note_id, op_id)
         );
+        CREATE TABLE IF NOT EXISTS client_states(
+            device_id TEXT PRIMARY KEY,
+            rumor_id TEXT NOT NULL UNIQUE,
+            platform TEXT NOT NULL,
+            version_name TEXT NOT NULL,
+            version_code INTEGER NOT NULL,
+            git_commit TEXT NOT NULL,
+            build_type TEXT NOT NULL,
+            capabilities_json TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            last_synced_at INTEGER NOT NULL,
+            state_json TEXT NOT NULL,
+            received_at INTEGER NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(deleted, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_processed ON processed_events(event_id);
         CREATE INDEX IF NOT EXISTS idx_note_meta_lookup ON note_meta(note_id, content_hash);
         """)
-        // Bump schema_version on first creation / migration to mc2 note_meta table
-        if (try getSetting("schema_version")) != "2" {
-            try setSetting("schema_version", "2")
+        // Bump schema_version on first creation / migration to mc2 note_meta + mc3 client_states
+        if (try getSetting("schema_version")) != "3" {
+            try setSetting("schema_version", "3")
         }
     }
 
@@ -392,6 +407,103 @@ public final class SQLiteStore {
     /// Clears the processed-wrap ledger (mc2 rescan / forward-compat repair). Safe: apply is idempotent.
     public func clearProcessedEvents() throws {
         try exec("DELETE FROM processed_events;")
+    }
+
+    // MARK: mc3 client-state records (client_states)
+
+    @discardableResult
+    public func applyClientState(_ state: ClientState, rumorId: String) throws -> Bool {
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let changed = try applyClientStateLocked(state, rumorId: rumorId, receivedAt: Int64(Date().timeIntervalSince1970 * 1000))
+            try exec("COMMIT;")
+            return changed
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func applyClientStateLocked(_ state: ClientState, rumorId: String, receivedAt: Int64) throws -> Bool {
+        let dup = try prepare("SELECT 1 FROM client_states WHERE rumor_id=?", [rumorId])
+        let dupRow = sqlite3_step(dup) == SQLITE_ROW
+        finalize(dup)
+        if dupRow { return false }
+        let existingStmt = try prepare("SELECT rumor_id, state_json FROM client_states WHERE device_id=?", [state.device])
+        var hasExisting = false
+        var existingRumor = ""
+        var existingState: ClientState? = nil
+        if sqlite3_step(existingStmt) == SQLITE_ROW {
+            hasExisting = true
+            existingRumor = columnText(existingStmt, 0)
+            existingState = try ClientState.parse(json: columnText(existingStmt, 1))
+        }
+        finalize(existingStmt)
+        if hasExisting, let existing = existingState,
+           ClientState.mergeCompare(state, aRumorId: rumorId, existing, bRumorId: existingRumor) <= 0 {
+            return false
+        }
+        let capsJson = JsonUtil.stringArray(state.capabilities)
+        let up = try prepare("INSERT INTO client_states(device_id,rumor_id,platform,version_name,version_code,git_commit,build_type,capabilities_json,seq,updated_at,last_synced_at,state_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET rumor_id=excluded.rumor_id,platform=excluded.platform,version_name=excluded.version_name,version_code=excluded.version_code,git_commit=excluded.git_commit,build_type=excluded.build_type,capabilities_json=excluded.capabilities_json,seq=excluded.seq,updated_at=excluded.updated_at,last_synced_at=excluded.last_synced_at,state_json=excluded.state_json,received_at=excluded.received_at", [state.device, rumorId, state.platform, state.build.versionName, state.build.versionCode, state.build.gitCommit, state.build.buildType, capsJson, state.seq, state.updatedAt, state.lastSyncedAt, state.toJSONString(), receivedAt])
+        defer { finalize(up) }
+        guard sqlite3_step(up) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
+        return true
+    }
+
+    public func clientState(forDevice deviceId: String) throws -> ClientState? {
+        let s = try prepare("SELECT state_json FROM client_states WHERE device_id=?", [deviceId])
+        defer { finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { return nil }
+        return try ClientState.parse(json: columnText(s, 0))
+    }
+
+    public func listClientStates() throws -> [ClientState] {
+        let s = try prepare("SELECT state_json FROM client_states ORDER BY device_id ASC", [])
+        defer { finalize(s) }
+        var out: [ClientState] = []
+        while sqlite3_step(s) == SQLITE_ROW {
+            if let state = try? ClientState.parse(json: columnText(s, 0)) { out.append(state) }
+        }
+        return out
+    }
+
+    public func frontierOps() throws -> [String: FrontierEntry] {
+        let s = try prepare("SELECT device, COUNT(*) FROM ops GROUP BY device", [])
+        var devices: [(String, Int64)] = []
+        while sqlite3_step(s) == SQLITE_ROW {
+            devices.append((columnText(s, 0), sqlite3_column_int64(s, 1)))
+        }
+        finalize(s)
+        var out: [String: FrontierEntry] = [:]
+        for (device, count) in devices {
+            let k = try prepare("SELECT ts, rank, device, op_id FROM ops WHERE device=? ORDER BY ts DESC, rank DESC, device DESC, op_id DESC LIMIT 1", [device])
+            if sqlite3_step(k) == SQLITE_ROW {
+                out[device] = FrontierEntry(count: count, latestKey: OperationKey(ts: sqlite3_column_int64(k, 0), rank: Int(sqlite3_column_int64(k, 1)), device: columnText(k, 2), opId: columnText(k, 3)))
+            }
+            finalize(k)
+        }
+        return out
+    }
+
+    public func sidecarOpExists(noteId: String, opId: String) throws -> Bool {
+        let s = try prepare("SELECT 1 FROM note_meta WHERE note_id=? AND op_id=?", [noteId, opId])
+        defer { finalize(s) }
+        return sqlite3_step(s) == SQLITE_ROW
+    }
+
+    /// Atomically stores own client-state record, its wrap outbox row, and marks the wrap processed.
+    public func storeLocalClientState(_ state: ClientState, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Int64) throws {
+        guard let wrapId = wrap.id else { throw StoreError.invalid("wrap without id") }
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            _ = try applyClientStateLocked(state, rumorId: rumorId, receivedAt: now)
+            try addOutbox(noteId: "client:" + state.device, opId: "client-state-\(state.seq)", wrapEventId: wrapId, wrapJson: wrapJson, createdAt: now)
+            try markProcessed(wrapId, at: now)
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
     }
 
     /// Atomically stores a locally generated sidecar, its wrap outbox row, and marks the wrap processed.

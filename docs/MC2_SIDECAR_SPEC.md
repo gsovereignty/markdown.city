@@ -243,8 +243,10 @@ LIMIT 1;
   - If rumor v-tag is `mc2`: run §3.3 validation; on success dedupe by rumor id and
     `(note_id, op_id)`, insert into `note_meta`, mark wrap processed, recompute displayed
     metadata; on failure reject only this event (do not insert, do not alter notes).
-  - If rumor v-tag is missing/unknown: reject only this event; in the upgraded client also do
-    **not** mark it processed, so a later client version can ingest it (see §7).
+  - If rumor v-tag is `mc3`: per-device client-state record (`docs/CLIENT_STATE_SPEC.md`),
+    validated/applied into `client_states`; never affects notes or sidecars.
+  - If rumor v-tag is missing/unknown: reject only this event and do **not** mark it processed
+    (`.unsupported`), so a later client version can ingest it (see §7).
 - Per-relay fetch status and note-sync success criteria are unchanged. Sidecar failures never
   fail note sync; sync summaries MAY report sidecar/metadata counts separately.
 
@@ -260,11 +262,11 @@ the old identity is not published under the new identity unless regenerated afte
   to publish and fetch notes exactly as before.
 - An mc1-only client that receives a sidecar wrap will decrypt it, fail its `v`/`d` tag checks,
   and reject the event without affecting any note ("any failure rejects only that event").
-- **Observed rollout hazard:** the current implementations mark every rejected wrap as processed
-  (`macos/Sources/MarkdownCityCore/Sync/SyncEngine.swift:271-272`,
-  `android/.../core/SyncEngine.kt:181`). An mc1-only device that receives an mc2 sidecar before
-  upgrading therefore poisons its own `processed_events` and will permanently skip that sidecar
-  after upgrading, while still showing notes normally.
+- **Rollout hazard (mitigated by §7.1):** older shipped builds marked every rejected wrap as
+  processed. An mc1-only device that receives an mc2 sidecar before upgrading therefore poisons
+  its own `processed_events` and would permanently skip that sidecar after upgrading, while still
+  showing notes normally. Current clients implement the `.unsupported` split and one-time repair
+  migration below.
 ### 7.1 Layered mitigation plan
 
 1. **Forward-compat patch in mc1 clients (ship first).** Split the single ingest `catch` that
@@ -281,14 +283,23 @@ the old identity is not published under the new identity unless regenerated afte
      repeat decryption while the build is unchanged.)
    Rule of thumb: poison only events that are impossible to interpret for *any* future version;
    never poison events that fail solely because the version is newer than this build.
-2. **Publication gate.** Because relay content is encrypted, devices cannot negotiate capability
-   over the wire. Enable sidecar publishing only behind an explicit local setting (default off,
-   e.g. "Share AI summaries across devices") whose UI states that all syncing devices must be
-   updated first. Publish only after every device holding the identity has the compat build
-   installed. Since sync is explicit and on-demand, the user controls the ordering.
+2. **Computed publication gate (mc3).** Because relay content is encrypted, devices cannot
+   negotiate capability over the wire. Sidecar publishing stays behind an explicit local setting
+   (default off, persisted as `share_meta`, e.g. "Share AI summaries across devices"), but
+   enabling it is **no longer a manual warning-only gate**: it requires the computed mc3
+   readiness/caught-up gate defined in `docs/CLIENT_STATE_SPEC.md` §7 — a fresh successful sync
+   after which every known non-forgotten device has a valid mc3 record advertising the `mc2`
+   capability and is caught up to the account frontier. Blockers list device id/label, platform,
+   build version + short git hash, last synced time, capabilities, and reason (missing record,
+   old capability, not caught up, stale). Enabling is refused with those blockers while the gate
+   is blocked; `publishSidecar` re-checks the gate immediately before generating a sidecar, and
+   the sync phase-1 publish path re-checks it and skips queued mc2 sidecar wraps whenever sharing
+   is off or the gate is blocked (for example when an old device record reappears). The Settings
+   UI shows the gate status and Devices roster with a confirmed Forget action for stale/legacy
+   devices (local exclusion only). Never publish mc2 sidecars while the gate is blocked.
 3. **One-time repair migration for already-poisoned devices.** On the first launch of an
-   mc2-capable build, if setting `mc2_rescan_v1` is unset, clear `processed_events` once and
-   set the flag; the next Sync re-fetches all wraps (the fetch already returns all kind 1059
+   mc2-capable build, if setting `mc2_rescan_v1` (and the mc3 companion `client_state_rescan_v1`)
+   is unset, clear `processed_events` once and set the flag; the next Sync re-fetches all wraps (the fetch already returns all kind 1059
    events addressed to the identity) and re-ingests them. This is safe because mc1 application is
    idempotent: `applyOperationLocked` uses `INSERT OR IGNORE INTO ops` and only recomputes the
    note projection, returns `inserted == true`, and reports resurrection when the row is new;

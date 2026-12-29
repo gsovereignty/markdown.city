@@ -18,6 +18,7 @@ fi
 PACKAGE_DERIVED="${DERIVED}-package"
 DEST="${MC_IOS_DESTINATION:-platform=iOS Simulator,name=iPhone 17}"
 RUN_UI="${RUN_UI_TESTS:-0}"
+export MC_GIT_COMMIT="${MC_GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
 set -o pipefail
 
 echo "==> Shared core tests on iOS Simulator (package scheme)"

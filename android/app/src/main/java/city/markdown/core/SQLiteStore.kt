@@ -43,10 +43,17 @@ interface NoteStore {
     fun latestSidecarGeneratedAt(noteId: String, contentHash: String): Long?
     fun clearProcessedEvents()
     fun storeLocalSidecar(sidecar: Sidecar, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long)
+    // mc3 client-state records (client_states)
+    fun applyClientState(state: ClientState, rumorId: String): Boolean
+    fun clientStateFor(deviceId: String): ClientState?
+    fun listClientStates(): List<ClientState>
+    fun frontierOps(): Map<String, FrontierEntry>
+    fun storeLocalClientState(state: ClientState, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long)
+    fun sidecarOpExists(noteId: String, opId: String): Boolean
     fun close()
 }
 
-class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(context, dbName, null, 2), NoteStore {
+class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(context, dbName, null, 3), NoteStore {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS notes(
@@ -100,8 +107,29 @@ class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(c
         """.trimIndent())
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(deleted, updated_at DESC)")
         createNoteMeta(db)
-        val sv = ContentValues().apply { put("key", "schema_version"); put("value", "2") }
+        createClientStates(db)
+        val sv = ContentValues().apply { put("key", "schema_version"); put("value", "3") }
         db.insertWithOnConflict("settings", null, sv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun createClientStates(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS client_states(
+                device_id TEXT PRIMARY KEY,
+                rumor_id TEXT NOT NULL UNIQUE,
+                platform TEXT NOT NULL,
+                version_name TEXT NOT NULL,
+                version_code INTEGER NOT NULL,
+                git_commit TEXT NOT NULL,
+                build_type TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_synced_at INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                received_at INTEGER NOT NULL
+            )
+        """.trimIndent())
     }
 
     private fun createNoteMeta(db: SQLiteDatabase) {
@@ -123,7 +151,10 @@ class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(c
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createNoteMeta(db)
-            val cv = ContentValues().apply { put("key", "schema_version"); put("value", "2") }
+        }
+        if (oldVersion < 3) {
+            createClientStates(db)
+            val cv = ContentValues().apply { put("key", "schema_version"); put("value", "3") }
             db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
     }
@@ -437,6 +468,122 @@ class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(c
     @Synchronized
     override fun clearProcessedEvents() {
         writableDatabase.delete("processed_events", null, null)
+    }
+
+    // MARK: mc3 client-state records (client_states)
+
+    @Synchronized
+    override fun applyClientState(state: ClientState, rumorId: String): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val changed = applyClientStateLocked(db, state, rumorId, System.currentTimeMillis())
+            db.setTransactionSuccessful()
+            return changed
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun applyClientStateLocked(db: SQLiteDatabase, state: ClientState, rumorId: String, receivedAt: Long): Boolean {
+        db.rawQuery("SELECT 1 FROM client_states WHERE rumor_id=?", arrayOf(rumorId)).use { c ->
+            if (c.moveToFirst()) return false
+        }
+        db.rawQuery("SELECT rumor_id, state_json FROM client_states WHERE device_id=?", arrayOf(state.device)).use { c ->
+            if (c.moveToFirst()) {
+                val existingRumor = c.getString(0)
+                val existing = ClientState.parse(c.getString(1))
+                if (ClientState.mergeCompare(state, rumorId, existing, existingRumor) <= 0) return false
+            }
+        }
+        val cv = ContentValues().apply {
+            put("device_id", state.device)
+            put("rumor_id", rumorId)
+            put("platform", state.platform)
+            put("version_name", state.build.versionName)
+            put("version_code", state.build.versionCode)
+            put("git_commit", state.build.gitCommit)
+            put("build_type", state.build.buildType)
+            put("capabilities_json", Json.stringArray(state.capabilities))
+            put("seq", state.seq)
+            put("updated_at", state.updatedAt)
+            put("last_synced_at", state.lastSyncedAt)
+            put("state_json", state.toJsonString())
+            put("received_at", receivedAt)
+        }
+        db.insertWithOnConflict("client_states", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        return true
+    }
+
+    @Synchronized
+    override fun clientStateFor(deviceId: String): ClientState? {
+        readableDatabase.rawQuery("SELECT state_json FROM client_states WHERE device_id=?", arrayOf(deviceId)).use { c ->
+            if (!c.moveToFirst()) return null
+            return ClientState.parse(c.getString(0))
+        }
+    }
+
+    @Synchronized
+    override fun listClientStates(): List<ClientState> {
+        val out = ArrayList<ClientState>()
+        readableDatabase.rawQuery("SELECT state_json FROM client_states ORDER BY device_id ASC", null).use { c ->
+            while (c.moveToNext()) {
+                try { out.add(ClientState.parse(c.getString(0))) } catch (e: Exception) { /* skip corrupt row */ }
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    override fun frontierOps(): Map<String, FrontierEntry> {
+        val out = LinkedHashMap<String, FrontierEntry>()
+        val devices = ArrayList<Pair<String, Long>>()
+        readableDatabase.rawQuery("SELECT device, COUNT(*) FROM ops GROUP BY device", null).use { c ->
+            while (c.moveToNext()) devices.add(Pair(c.getString(0), c.getLong(1)))
+        }
+        for ((device, count) in devices) {
+            readableDatabase.rawQuery(
+                "SELECT ts, rank, device, op_id FROM ops WHERE device=? ORDER BY ts DESC, rank DESC, device DESC, op_id DESC LIMIT 1",
+                arrayOf(device),
+            ).use { k ->
+                if (k.moveToFirst()) {
+                    out[device] = FrontierEntry(count, OperationKey(k.getLong(0), k.getInt(1), k.getString(2), k.getString(3)))
+                }
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    override fun sidecarOpExists(noteId: String, opId: String): Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM note_meta WHERE note_id=? AND op_id=?", arrayOf(noteId, opId)).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    /** Atomically stores own client-state record, its wrap outbox row, and marks the wrap processed. */
+    @Synchronized
+    override fun storeLocalClientState(state: ClientState, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long) {
+        val wrapId = wrap.id ?: throw IllegalArgumentException("wrap without id")
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            applyClientStateLocked(db, state, rumorId, now)
+            val cv = ContentValues().apply {
+                put("note_id", "client:" + state.device)
+                put("op_id", "client-state-" + state.seq)
+                put("wrap_event_id", wrapId)
+                put("wrap_json", wrapJson)
+                put("published", 0)
+                put("created_at", now)
+            }
+            db.insertWithOnConflict("outbox", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            val pe = ContentValues().apply { put("event_id", wrapId); put("received_at", now) }
+            db.insertWithOnConflict("processed_events", null, pe, SQLiteDatabase.CONFLICT_IGNORE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /** Atomically stores a locally generated sidecar, its wrap outbox row, and marks the wrap processed. */

@@ -67,6 +67,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import city.markdown.core.ClientBuildInfo
+import city.markdown.core.ClientGateResult
+import city.markdown.core.ClientStateRules
+import city.markdown.core.DeviceRosterEntry
 import city.markdown.core.IdentityQR
 import city.markdown.core.Note
 import city.markdown.core.NoteVersion
@@ -80,6 +84,100 @@ import kotlinx.coroutines.launch
 fun formatDate(ms: Long): String {
     val f = SimpleDateFormat("MMM d, HH:mm", Locale.US)
     return f.format(Date(ms))
+}
+
+/** Build label (app version + short git hash) for a device roster row (mc3 informational metadata). */
+fun clientBuildLabel(build: ClientBuildInfo?): String {
+    if (build == null) return "no build metadata"
+    return "${build.versionName} (${build.versionCode}) +${ClientStateRules.shortCommit(build.gitCommit)}"
+}
+
+/** mc2 gate status line derived from the computed mc3 roster/gate result. */
+fun clientGateStatusText(gate: ClientGateResult?): String {
+    if (gate == null) return "mc2 gate: checking…"
+    if (gate.allowed) return "mc2 gate: open — all known devices are ready and caught up"
+    val detail = ClientStateRules.blockerSummary(gate)
+    return if (detail.isEmpty()) "mc2 gate: blocked" else "mc2 gate: blocked — $detail"
+}
+
+/** Per-device readiness/caught-up/stale/blocked indicator summary. */
+fun deviceStatusLabel(entry: DeviceRosterEntry): String {
+    val parts = ArrayList<String>()
+    parts.add(if (!entry.hasRecord) "No record" else if (entry.ready) "Ready" else "Not ready")
+    parts.add(if (entry.caughtUp) "Caught up" else "Behind")
+    if (entry.stale) parts.add("Stale")
+    if (entry.forgotten) parts.add("Forgotten")
+    if (entry.blocked) parts.add("Blocked: " + entry.reasons.joinToString(", "))
+    return parts.joinToString(" · ")
+}
+
+@Composable
+fun DeviceRosterSection(vm: AppViewModel, onForget: (String) -> Unit) {
+    val gate = vm.clientGate
+    Column(Modifier.fillMaxWidth().testTag("devices-roster")) {
+        Text("Devices", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            clientGateStatusText(gate),
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("mc2-gate-status"),
+        )
+        if (gate == null) return@Column
+        Spacer(Modifier.height(6.dp))
+        for (entry in gate.devices) {
+            DeviceRosterRow(entry, onForget)
+            Spacer(Modifier.height(6.dp))
+        }
+        for (blocker in gate.blockers) {
+            Text(
+                "Blocker ${blocker.label}: ${blocker.reasons.joinToString(", ")} · ${blocker.platform ?: "unknown platform"} · " +
+                    (if (blocker.versionName != null) "${blocker.versionName} (${blocker.versionCode ?: 0}) +${ClientStateRules.shortCommit(blocker.gitCommit)}" else "no build metadata") +
+                    " · " + (blocker.lastSyncedAt?.let { formatDate(it) } ?: "never synced") +
+                    " · caps: " + (if (blocker.capabilities.isEmpty()) "none" else blocker.capabilities.joinToString(", ")),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.testTag("mc2-gate-blocker-${blocker.deviceId}"),
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun DeviceRosterRow(entry: DeviceRosterEntry, onForget: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().testTag("device-row-${entry.deviceId}")) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                entry.label + if (entry.isSelf) " (this device)" else "",
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.weight(1f),
+            )
+            if (!entry.isSelf && !entry.forgotten) {
+                TextButton(
+                    onClick = { onForget(entry.deviceId) },
+                    modifier = Modifier.testTag("device-forget-${entry.deviceId}"),
+                ) { Text("Forget") }
+            }
+        }
+        Text(
+            "${entry.platform ?: "unknown platform"} · ${clientBuildLabel(entry.build)}",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            "Caps: ${if (entry.capabilities.isEmpty()) "none" else entry.capabilities.joinToString(", ")} · Last synced: ${entry.lastSyncedAt?.let { formatDate(it) } ?: "never"}",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            deviceStatusLabel(entry),
+            fontSize = 11.sp,
+            color = if (entry.blocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }
 
 @Composable
@@ -762,6 +860,7 @@ fun SettingsScreen(vm: AppViewModel) {
     var showQR by remember { mutableStateOf(false) }
     var scanningQR by remember { mutableStateOf(false) }
     var pendingQR by remember { mutableStateOf<String?>(null) }
+    var pendingForget by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     fun copyText(label: String, value: String) {
@@ -899,7 +998,7 @@ fun SettingsScreen(vm: AppViewModel) {
                     Column(Modifier.weight(1f)) {
                         Text("Share AI summaries across devices", fontSize = 14.sp)
                         Text(
-                            "Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. Only enable after every device syncing this identity is updated to a build that supports mc2; older devices are unaffected but may not see the metadata.",
+                            "Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. It requires a fresh successful sync and every known device ready for mc2 and caught up to the account frontier; blocked devices are listed below.",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -911,6 +1010,10 @@ fun SettingsScreen(vm: AppViewModel) {
                         modifier = Modifier.testTag("meta-sharing-toggle"),
                     )
                 }
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
+                DeviceRosterSection(vm) { pendingForget = it }
                 Spacer(Modifier.height(12.dp))
                 Text("Device id: ${vm.engine.deviceId}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(12.dp))
@@ -988,6 +1091,29 @@ fun SettingsScreen(vm: AppViewModel) {
                         vm.statusMessage = "Identity import cancelled; current identity unchanged."
                     },
                     modifier = Modifier.testTag("qr-import-cancel"),
+                ) { Text("Cancel") }
+            },
+        )
+    }
+    val pendingForgetId = pendingForget
+    if (pendingForgetId != null) {
+        AlertDialog(
+            onDismissRequest = { pendingForget = null },
+            title = { Text("Forget device?") },
+            text = { Text("Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from the mc2 gate on this device.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingForget = null
+                        vm.forgetDevice(pendingForgetId)
+                    },
+                    modifier = Modifier.testTag("device-forget-confirm"),
+                ) { Text("Forget", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingForget = null },
+                    modifier = Modifier.testTag("device-forget-cancel"),
                 ) { Text("Cancel") }
             },
         )

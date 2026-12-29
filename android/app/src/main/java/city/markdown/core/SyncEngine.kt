@@ -49,6 +49,8 @@ data class SyncSummary(
     val replacedRelays: List<RelayReplacement>? = null,
     /** Newly applied mc2 sidecars (metadata only; never note ops). */
     val appliedMeta: Int = 0,
+    /** Newly stored/updated mc3 client-state records (never note ops). */
+    val appliedClientStates: Int = 0,
 ) {
     /** Number of relays that acknowledged a publish or completed a fetch during this sync. */
     val reachableRelayCount: Int get() = relays.count { it.reachable }
@@ -61,6 +63,8 @@ sealed class IngestOutcome {
     data class Applied(val noteId: String, val op: String, val resurrected: Boolean = false) : IngestOutcome()
     /** A valid mc2 sidecar was stored (advisory metadata only; notes unchanged). */
     data class AppliedMeta(val noteId: String, val opId: String) : IngestOutcome()
+    /** A valid mc3 client-state record was stored/updated in the device roster. */
+    data class AppliedClientState(val deviceId: String) : IngestOutcome()
     object Duplicate : IngestOutcome()
     /** A decrypted, authenticated rumor with a missing/unknown v-tag: deferred, NOT marked processed. */
     data class Unsupported(val version: String?) : IngestOutcome()
@@ -148,6 +152,13 @@ class SyncEngine(
         if (store.getSetting(rescanSettingKey) == null) {
             store.clearProcessedEvents()
             store.setSetting(rescanSettingKey, "1")
+        }
+
+        // mc3 upgrade repair: clear processed wraps once more so previously skipped mc3 records
+        // (poisoned processed rows from older builds) ingest on the next sync. Idempotent.
+        if (store.getSetting(clientStateRescanSettingKey) == null) {
+            store.clearProcessedEvents()
+            store.setSetting(clientStateRescanSettingKey, "1")
         }
     }
 
@@ -275,12 +286,88 @@ class SyncEngine(
     fun listNotes(): List<Note> = store.listNotes()
     fun searchNotes(q: String): List<Note> = store.searchNotes(q)
 
+    // MARK: mc3 client-state roster, readiness and gate
+
+    fun currentCapabilities(): List<String> = ClientState.CURRENT_CAPABILITIES
+
+    fun buildOwnClientState(
+        seq: Long,
+        updatedAt: Long = now(),
+        lastSyncedAt: Long = updatedAt,
+        frontier: ClientFrontier = localFrontier(),
+    ): ClientState = ClientState(
+        device = deviceId,
+        platform = BuildInfo.PLATFORM,
+        build = BuildInfo.current,
+        capabilities = currentCapabilities(),
+        seq = seq,
+        updatedAt = updatedAt,
+        lastSyncedAt = lastSyncedAt,
+        frontier = frontier,
+    )
+
+    /** Local applied-op frontier from the operation log (mc2 sidecars are never in ops). */
+    fun localFrontier(): ClientFrontier = ClientFrontier(store.frontierOps())
+
+    fun forgottenDevices(): Set<String> {
+        val raw = store.getSetting(forgottenDevicesKey) ?: return emptySet()
+        return parseStringArray(raw).filter { it.isNotEmpty() }.toSet()
+    }
+
+    private fun persistForgotten(devices: Set<String>) {
+        store.setSetting(forgottenDevicesKey, Json.stringArray(devices.sorted()))
+    }
+
+    /** Local exclusion of a stale/old device (does not delete its record or touch notes). */
+    fun forgetDevice(deviceId: String) {
+        if (deviceId == this.deviceId) throw IllegalArgumentException("the current device cannot be forgotten")
+        val next = forgottenDevices() + deviceId
+        persistForgotten(next)
+    }
+
+    fun unforgetDevice(deviceId: String) {
+        val next = forgottenDevices() - deviceId
+        persistForgotten(next)
+    }
+
+    /** Ingests/merges a validated client-state record into the local roster. */
+    fun mergeClientState(state: ClientState, rumorId: String): Boolean = store.applyClientState(state, rumorId)
+
+    /**
+     * Evaluates the readiness/caught-up gate for a feature id. Fail-closed: requires a fresh
+     * successful sync, and every known non-forgotten device ready and caught up.
+     */
+    fun evaluateGate(featureId: String): ClientGateResult {
+        val summary = loadLastSync()
+        val freshSync = summary != null && summary.relays.any { it.fetchOk }
+        val local = localFrontier()
+        val records = store.listClientStates()
+        return ClientStateRules.evaluate(
+            featureId = featureId,
+            ownDeviceId = deviceId,
+            nowMs = now(),
+            freshSync = freshSync,
+            localFrontier = local,
+            records = records,
+            authorDevices = local.ops.keys,
+            forgotten = forgottenDevices(),
+        )
+    }
+
+    fun clientRoster(featureId: String = "mc2"): ClientGateResult = evaluateGate(featureId)
+
     // MARK: mc2 sidecar publishing gate and local generation
 
-    /** Publication gate (MC2_SIDECAR_SPEC §7.1): default off; enabled only after all devices update. */
+    /** Publication gate (MC2_SIDECAR_SPEC §7.1, CLIENT_STATE_SPEC §3): default off; enabling requires the computed gate. */
     val metaSharingEnabled: Boolean get() = store.getSetting(metaSharingSettingKey) == "1"
 
     fun setMetaSharing(enabled: Boolean) {
+        if (enabled) {
+            val gate = evaluateGate("mc2")
+            if (!gate.allowed) {
+                throw IllegalArgumentException("Cannot enable mc2 sharing: " + ClientStateRules.blockerSummary(gate))
+            }
+        }
         store.setSetting(metaSharingSettingKey, if (enabled) "1" else "0")
     }
 
@@ -290,7 +377,11 @@ class SyncEngine(
      */
     fun publishSidecar(noteId: String, summary: String, keywords: List<String>, model: String, generatedAt: Long? = null): Sidecar {
         if (!metaSharingEnabled) {
-            throw IllegalArgumentException("Sharing AI summaries is off. Enable it in Settings only after all syncing devices are updated to a build that supports mc2.")
+            throw IllegalArgumentException("Sharing AI summaries is off. Enable it in Settings once the mc2 device gate passes.")
+        }
+        val gate = evaluateGate("mc2")
+        if (!gate.allowed) {
+            throw IllegalArgumentException("AI metadata sharing is blocked: " + ClientStateRules.blockerSummary(gate))
         }
         val note = store.getNote(noteId)?.takeIf { !it.deleted } ?: throw IllegalArgumentException("note not found: $noteId")
         val normSummary = Sidecar.normalizeSummary(summary)
@@ -322,6 +413,7 @@ class SyncEngine(
     fun rescanHistory() {
         store.clearProcessedEvents()
         store.setSetting(rescanSettingKey, "1")
+        store.setSetting(clientStateRescanSettingKey, "1")
     }
 
     fun ingest(wrap: NostrEvent): IngestOutcome {
@@ -349,6 +441,12 @@ class SyncEngine(
                     val inserted = store.applySidecar(sidecar, opened.rumorId)
                     store.markProcessed(wid, now())
                     if (inserted) IngestOutcome.AppliedMeta(sidecar.id, sidecar.opId) else IngestOutcome.Duplicate
+                }
+                is OpenedWrap.OpenedClientState -> {
+                    val state = opened.state
+                    val changed = store.applyClientState(state, opened.rumorId)
+                    store.markProcessed(wid, now())
+                    if (changed) IngestOutcome.AppliedClientState(state.device) else IngestOutcome.Duplicate
                 }
             }
         } catch (e: Exception) {
@@ -683,13 +781,17 @@ class SyncEngine(
         var duplicates = 0
         var applied = 0
         var appliedMeta = 0
+        var appliedClientStates = 0
         var invalid = 0
         val resurrectedTitles = ArrayList<String>()
 
         // Phase 1: publish pending wraps to the write/outbox relays.
         val writeRelays = entriesSnapshot.filter { it.write }.map { it.url }
         val pending = store.pendingOutbox()
+        // Never publish mc2 sidecars while the computed gate is blocked (or sharing is off).
+        val sidecarGateAllowed by lazy { metaSharingEnabled && evaluateGate("mc2").allowed }
         for (entry in pending) {
+            if (store.sidecarOpExists(entry.noteId, entry.opId) && !sidecarGateAllowed) continue
             var acked = false
             for (relay in writeRelays) {
                 val cur = statusMap[relay] ?: continue
@@ -740,10 +842,18 @@ class SyncEngine(
                     }
                 }
                 is IngestOutcome.AppliedMeta -> appliedMeta += 1
+                is IngestOutcome.AppliedClientState -> appliedClientStates += 1
                 is IngestOutcome.Duplicate -> duplicates += 1
                 is IngestOutcome.Unsupported -> {}
                 is IngestOutcome.Invalid -> invalid += 1
             }
+        }
+
+        // Successful sync: at least one relay completed the fetch phase. Publish our own mc3
+        // record (per cadence) only after that success; never after a failed sync.
+        val fetchSucceeded = statusMap.values.any { it.fetchOk }
+        if (fetchSucceeded) {
+            published += maybePublishOwnClientState(client, writeRelays, statusMap)
         }
 
         // Update per-relay health with hysteresis, then discover replacements only for confirmed-unusable relays.
@@ -768,9 +878,84 @@ class SyncEngine(
             relays = statuses,
             replacedRelays = if (replaced.isEmpty()) null else replaced,
             appliedMeta = appliedMeta,
+            appliedClientStates = appliedClientStates,
         )
         saveLastSync(summary)
         summary
+    }
+
+    private fun frontierAdvanced(prev: ClientFrontier, next: ClientFrontier): Boolean {
+        for ((author, entry) in next.ops) {
+            val p = prev.ops[author] ?: return true
+            if (entry.count > p.count) return true
+            if (OperationKey.compare(entry.latestKey, p.latestKey) > 0) return true
+        }
+        return false
+    }
+
+    private fun cadenceShouldPublish(nowMs: Long, frontier: ClientFrontier, build: ClientBuildInfo, capabilities: List<String>): Boolean {
+        val last = store.clientStateFor(deviceId) ?: return true
+        if (last.build != build) return true
+        if (last.capabilities != capabilities) return true
+        if (frontierAdvanced(last.frontier, frontier)) return true
+        if (nowMs - last.updatedAt > ClientState.HEARTBEAT_INTERVAL_MS) return true
+        return false
+    }
+
+    /**
+     * Publishes this device's mc3 record after a successful sync when the cadence rule fires
+     * (first publish, build/capability change, frontier advanced, or >24h heartbeat).
+     * Returns the number of wraps published in this sync.
+     */
+    private suspend fun maybePublishOwnClientState(
+        client: RelayTransport,
+        writeRelays: List<String>,
+        statusMap: LinkedHashMap<String, RelayStatus>,
+    ): Int {
+        val nowMs = now()
+        val frontier = localFrontier()
+        val build = BuildInfo.current
+        val caps = currentCapabilities()
+        if (!cadenceShouldPublish(nowMs, frontier, build, caps)) return 0
+        val last = store.clientStateFor(deviceId)
+        val seq = maxOf(settingLong("client_state_seq") + 1, (last?.seq ?: 0L) + 1)
+        val state = ClientState(
+            device = deviceId,
+            platform = BuildInfo.PLATFORM,
+            build = build,
+            capabilities = caps,
+            seq = seq,
+            updatedAt = nowMs,
+            lastSyncedAt = nowMs,
+            frontier = frontier,
+        )
+        val (rumor, _) = GiftWrap.makeClientStateRumor(state, identityPubHex)
+        val rumorId = rumor.id ?: return 0
+        val wrap = GiftWrap.createClientStateWrap(state, identityPriv, identityPubHex, nowMs)
+        val wrapId = wrap.id ?: return 0
+        store.storeLocalClientState(state, rumorId, wrap, wrap.signedJson(), nowMs)
+        store.setSetting(clientStateSeqKey, seq.toString())
+        val wrapJson = wrap.signedJson()
+        var acked = false
+        for (relay in writeRelays) {
+            val cur = statusMap[relay] ?: continue
+            statusMap[relay] = cur.copy(publishAttempts = cur.publishAttempts + 1)
+            try {
+                client.publish(wrapJson, relay)
+                val c2 = statusMap[relay]!!
+                statusMap[relay] = c2.copy(publishSuccesses = c2.publishSuccesses + 1)
+                acked = true
+            } catch (e: Exception) {
+                val c2 = statusMap[relay]!!
+                val err = "${wrapId.take(12)}…: ${e.message ?: e.javaClass.simpleName}"
+                if (c2.publishErrors.size < 5) statusMap[relay] = c2.copy(publishErrors = c2.publishErrors + err)
+            }
+        }
+        if (acked) {
+            store.markPublished(wrapId)
+            return 1
+        }
+        return 0
     }
 
     companion object {
@@ -791,6 +976,15 @@ class SyncEngine(
 
         /** One-time mc2 upgrade repair marker (clears processed_events once). */
         const val rescanSettingKey = "mc2_rescan_v1"
+
+        /** One-time mc3 client-state repair marker (clears processed_events once). */
+        const val clientStateRescanSettingKey = "client_state_rescan_v1"
+
+        /** Local exclusion list of forgotten device ids (JSON array, settings key). */
+        const val forgottenDevicesKey = "forgotten_devices"
+
+        /** Persisted queued mc3 sequence number (settings key). */
+        const val clientStateSeqKey = "client_state_seq"
 
         /** A relay URL must be a ws:// or wss:// URL with a non-empty host and no whitespace. */
         fun isValidRelayUrl(raw: String): Boolean = RelayDirectory.isValidRelayURL(raw)

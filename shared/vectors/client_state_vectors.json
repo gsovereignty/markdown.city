@@ -1,0 +1,279 @@
+{
+ "meta": {
+  "spec": "docs/CLIENT_STATE_SPEC.md",
+  "wire_version": "mc3",
+  "description": "Deterministic cross-platform client-state vectors consumed unmodified by Kotlin and Swift tests."
+ },
+ "canonical": [
+  {
+   "name": "basic_multi_author",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "ios_debug_empty_frontier",
+   "json": "{\"v\":1,\"device\":\"dev-1\",\"platform\":\"ios\",\"build\":{\"version_name\":\"1.0.0\",\"version_code\":1,\"git_commit\":\"unknown\",\"build_type\":\"debug\"},\"capabilities\":[\"client-state-1\",\"mc1\"],\"seq\":3,\"updated_at\":1000,\"last_synced_at\":1000,\"frontier\":{\"ops\":{}}}"
+  }
+ ],
+ "invalid": [
+  {
+   "name": "v2",
+   "json": "{\"v\":2,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "extra_field",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}},\"extra\":true}"
+  },
+  {
+   "name": "missing_platform",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "bad_platform",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"linux\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "unsorted_capabilities",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"mc2\",\"mc1\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "duplicate_capabilities",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"mc1\",\"mc1\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "bad_capability_token",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"MC1\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "empty_version_name",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "bad_git_commit",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"abc123\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "bad_build_type",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"beta\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "seq_zero",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":0,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "updated_at_zero",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":0,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "last_synced_at_zero",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":0,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "frontier_missing_ops",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{}}"
+  },
+  {
+   "name": "frontier_extra_key",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}},\"extra\":{}}}"
+  },
+  {
+   "name": "entry_extra_field",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\"extra\":1},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "latest_key_short",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1,0,\"dev-a\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "count_negative",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":-1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "rank_two",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,2,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "bad_op_id",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"abcd\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "empty_device",
+   "json": "{\"v\":1,\"device\":\"\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "v_string",
+   "json": "{\"v\":\"1\",\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "build_extra_field",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\",\"extra\":1},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":{\"count\":1,\"latest_key\":[1766700001000,0,\"dev-a\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]},\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  },
+  {
+   "name": "frontier_entry_not_object",
+   "json": "{\"v\":1,\"device\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"platform\":\"android\",\"build\":{\"version_name\":\"0.2.0\",\"version_code\":20000,\"git_commit\":\"0123456789abcdef0123456789abcdef01234567\",\"build_type\":\"release\"},\"capabilities\":[\"client-state-1\",\"mc1\",\"mc2\"],\"seq\":1,\"updated_at\":1766700000000,\"last_synced_at\":1766700001000,\"frontier\":{\"ops\":{\"dev-a\":5,\"dev-b\":{\"count\":2,\"latest_key\":[1766700002000,1,\"dev-b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}}}"
+  }
+ ],
+ "merge_order": [
+  {
+   "name": "higher_seq_wins",
+   "a": {
+    "rumor_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "state": {
+     "v": 1,
+     "device": "dev-a",
+     "platform": "android",
+     "build": {
+      "version_name": "0.2.0",
+      "version_code": 20000,
+      "git_commit": "0123456789abcdef0123456789abcdef01234567",
+      "build_type": "release"
+     },
+     "capabilities": [
+      "client-state-1",
+      "mc1",
+      "mc2"
+     ],
+     "seq": 5,
+     "updated_at": 1000,
+     "last_synced_at": 1000,
+     "frontier": {
+      "ops": {}
+     }
+    }
+   },
+   "b": {
+    "rumor_id": "0000000000000000000000000000000000000000000000000000000000000000",
+    "state": {
+     "v": 1,
+     "device": "dev-a",
+     "platform": "android",
+     "build": {
+      "version_name": "0.2.0",
+      "version_code": 20000,
+      "git_commit": "0123456789abcdef0123456789abcdef01234567",
+      "build_type": "release"
+     },
+     "capabilities": [
+      "client-state-1",
+      "mc1",
+      "mc2"
+     ],
+     "seq": 4,
+     "updated_at": 9999,
+     "last_synced_at": 9999,
+     "frontier": {
+      "ops": {}
+     }
+    }
+   },
+   "winner": "A"
+  },
+  {
+   "name": "updated_at_breaks_seq_tie",
+   "a": {
+    "rumor_id": "0000000000000000000000000000000000000000000000000000000000000000",
+    "state": {
+     "v": 1,
+     "device": "dev-a",
+     "platform": "android",
+     "build": {
+      "version_name": "0.2.0",
+      "version_code": 20000,
+      "git_commit": "0123456789abcdef0123456789abcdef01234567",
+      "build_type": "release"
+     },
+     "capabilities": [
+      "client-state-1",
+      "mc1",
+      "mc2"
+     ],
+     "seq": 5,
+     "updated_at": 2000,
+     "last_synced_at": 2000,
+     "frontier": {
+      "ops": {}
+     }
+    }
+   },
+   "b": {
+    "rumor_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "state": {
+     "v": 1,
+     "device": "dev-a",
+     "platform": "android",
+     "build": {
+      "version_name": "0.2.0",
+      "version_code": 20000,
+      "git_commit": "0123456789abcdef0123456789abcdef01234567",
+      "build_type": "release"
+     },
+     "capabilities": [
+      "client-state-1",
+      "mc1",
+      "mc2"
+     ],
+     "seq": 5,
+     "updated_at": 1001,
+     "last_synced_at": 1001,
+     "frontier": {
+      "ops": {}
+     }
+    }
+   },
+   "winner": "A"
+  },
+  {
+   "name": "rumor_id_breaks_updated_at_tie",
+   "a": {
+    "rumor_id": "0000000000000000000000000000000000000000000000000000000000000000",
+    "state": {
+     "v": 1,
+     "device": "dev-a",
+     "platform": "android",
+     "build": {
+      "version_name": "0.2.0",
+      "version_code": 20000,
+      "git_commit": "0123456789abcdef0123456789abcdef01234567",
+      "build_type": "release"
+     },
+     "capabilities": [
+      "client-state-1",
+      "mc1",
+      "mc2"
+     ],
+     "seq": 5,
+     "updated_at": 2000,
+     "last_synced_at": 2000,
+     "frontier": {
+      "ops": {}
+     }
+    }
+   },
+   "b": {
+    "rumor_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "state": {
+     "v": 1,
+     "device": "dev-a",
+     "platform": "android",
+     "build": {
+      "version_name": "0.2.0",
+      "version_code": 20000,
+      "git_commit": "0123456789abcdef0123456789abcdef01234567",
+      "build_type": "release"
+     },
+     "capabilities": [
+      "client-state-1",
+      "mc1",
+      "mc2"
+     ],
+     "seq": 5,
+     "updated_at": 2000,
+     "last_synced_at": 2000,
+     "frontier": {
+      "ops": {}
+     }
+    }
+   },
+   "winner": "B"
+  }
+ ]
+}

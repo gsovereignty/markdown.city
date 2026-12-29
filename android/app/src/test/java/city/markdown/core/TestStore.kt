@@ -9,6 +9,7 @@ class TestStore : NoteStore {
     private val outbox = ArrayList<OutboxEntry>()
     private val processed = HashSet<String>()
     private val sidecars = ArrayList<Pair<Sidecar, String>>() // (sidecar, rumorId)
+    private val clientStates = LinkedHashMap<String, Pair<ClientState, String>>() // deviceId -> (state, rumorId)
     private var seq = 0L
 
     override fun getSetting(key: String): String? = settings[key]
@@ -103,6 +104,39 @@ class TestStore : NoteStore {
         applySidecar(sidecar, rumorId)
         val wid = wrap.id!!
         outbox.add(OutboxEntry(seq++, sidecar.id, sidecar.opId, wid, wrapJson, false, now))
+        processed.add(wid)
+    }
+
+    override fun applyClientState(state: ClientState, rumorId: String): Boolean {
+        if (clientStates.values.any { it.second == rumorId }) return false
+        val existing = clientStates[state.device]
+        if (existing != null && ClientState.mergeCompare(state, rumorId, existing.first, existing.second) <= 0) return false
+        clientStates[state.device] = Pair(state, rumorId)
+        return true
+    }
+
+    override fun clientStateFor(deviceId: String): ClientState? = clientStates[deviceId]?.first
+
+    override fun listClientStates(): List<ClientState> =
+        clientStates.values.map { it.first }.sortedBy { it.device }
+
+    override fun frontierOps(): Map<String, FrontierEntry> {
+        val out = LinkedHashMap<String, FrontierEntry>()
+        val byDevice = ops.values.groupBy { it.device }
+        for ((device, list) in byDevice) {
+            val latest = list.maxWithOrNull { a, b -> Operation.compare(a, b) } ?: continue
+            out[device] = FrontierEntry(list.size.toLong(), OperationKey.of(latest))
+        }
+        return out
+    }
+
+    override fun sidecarOpExists(noteId: String, opId: String): Boolean =
+        sidecars.any { it.first.id == noteId && it.first.opId == opId }
+
+    override fun storeLocalClientState(state: ClientState, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long) {
+        applyClientState(state, rumorId)
+        val wid = wrap.id!!
+        outbox.add(OutboxEntry(seq++, "client:" + state.device, "client-state-" + state.seq, wid, wrapJson, false, now))
         processed.add(wid)
     }
 

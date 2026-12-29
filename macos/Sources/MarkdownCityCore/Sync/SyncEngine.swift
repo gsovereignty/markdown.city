@@ -50,6 +50,8 @@ public struct SyncSummary: Equatable, Codable {
     public var invalid: Int
     /// Newly applied mc2 sidecars (metadata only; never note ops).
     public var appliedMeta: Int
+    /// Newly stored/updated mc3 client-state records (never note ops).
+    public var appliedClientStates: Int
     public var relays: [RelayStatus]
     /// Relays replaced by NIP-66 discovery during this sync (old -> new); absent when none.
     public var replacedRelays: [RelayReplacement]? = nil
@@ -65,6 +67,7 @@ public struct SyncSummary: Equatable, Codable {
         duplicates: Int,
         invalid: Int,
         appliedMeta: Int = 0,
+        appliedClientStates: Int = 0,
         relays: [RelayStatus],
         replacedRelays: [RelayReplacement]? = nil
     ) {
@@ -78,13 +81,14 @@ public struct SyncSummary: Equatable, Codable {
         self.duplicates = duplicates
         self.invalid = invalid
         self.appliedMeta = appliedMeta
+        self.appliedClientStates = appliedClientStates
         self.relays = relays
         self.replacedRelays = replacedRelays
     }
 
     private enum CodingKeys: String, CodingKey {
         case startedAt, finishedAt, published, pendingRemaining, fetchedEvents, appliedOps
-        case resurrectedTitles, duplicates, invalid, appliedMeta, relays, replacedRelays
+        case resurrectedTitles, duplicates, invalid, appliedMeta, appliedClientStates, relays, replacedRelays
     }
 
     /// Backward compatible with pre-mc2 persisted summaries where appliedMeta is absent.
@@ -100,6 +104,7 @@ public struct SyncSummary: Equatable, Codable {
         duplicates = try c.decode(Int.self, forKey: .duplicates)
         invalid = try c.decode(Int.self, forKey: .invalid)
         appliedMeta = try c.decodeIfPresent(Int.self, forKey: .appliedMeta) ?? 0
+        appliedClientStates = try c.decodeIfPresent(Int.self, forKey: .appliedClientStates) ?? 0
         relays = try c.decode([RelayStatus].self, forKey: .relays)
         replacedRelays = try c.decodeIfPresent([RelayReplacement].self, forKey: .replacedRelays)
     }
@@ -116,6 +121,7 @@ public struct SyncSummary: Equatable, Codable {
         try c.encode(duplicates, forKey: .duplicates)
         try c.encode(invalid, forKey: .invalid)
         try c.encode(appliedMeta, forKey: .appliedMeta)
+        try c.encode(appliedClientStates, forKey: .appliedClientStates)
         try c.encode(relays, forKey: .relays)
         try c.encodeIfPresent(replacedRelays, forKey: .replacedRelays)
     }
@@ -131,6 +137,8 @@ public enum IngestOutcome: Equatable {
     case applied(noteId: String, op: String, resurrected: Bool)
     /// A valid mc2 sidecar was stored (advisory metadata only; notes unchanged).
     case appliedMeta(noteId: String, opId: String)
+    /// A valid mc3 client-state record was stored/updated in the device roster.
+    case appliedClientState(deviceId: String)
     case duplicate
     /// A decrypted, authenticated rumor with a missing/unknown v-tag: deferred, NOT marked processed.
     case unsupported(String?)
@@ -153,6 +161,12 @@ public final class SyncEngine {
     public static let metaSharingSettingKey = "share_meta"
     /// One-time mc2 upgrade repair marker (clears processed_events once).
     public static let rescanSettingKey = "mc2_rescan_v1"
+    /// One-time mc3 client-state repair marker (clears processed_events once).
+    public static let clientStateRescanSettingKey = "client_state_rescan_v1"
+    /// Local exclusion list of forgotten device ids (JSON array, settings key).
+    public static let forgottenDevicesKey = "forgotten_devices"
+    /// Persisted queued mc3 sequence number (settings key).
+    public static let clientStateSeqKey = "client_state_seq"
 
     public let store: SQLiteStore
     public private(set) var identityPriv: [UInt8]
@@ -249,6 +263,13 @@ public final class SyncEngine {
         if try store.getSetting(SyncEngine.rescanSettingKey) == nil {
             try store.clearProcessedEvents()
             try store.setSetting(SyncEngine.rescanSettingKey, "1")
+        }
+
+        // mc3 upgrade repair: clear processed wraps once more so previously skipped mc3 records
+        // (poisoned processed rows from older builds) ingest on the next sync. Idempotent.
+        if try store.getSetting(SyncEngine.clientStateRescanSettingKey) == nil {
+            try store.clearProcessedEvents()
+            try store.setSetting(SyncEngine.clientStateRescanSettingKey, "1")
         }
     }
 
@@ -510,14 +531,98 @@ public final class SyncEngine {
     public func listNotes() throws -> [Note] { try store.listNotes() }
     public func searchNotes(_ q: String) throws -> [Note] { try store.searchNotes(q) }
 
+    // MARK: mc3 client-state roster, readiness and gate
+
+    public func currentCapabilities() -> [String] { ClientState.currentCapabilities }
+
+    public func buildOwnClientState(seq: Int64, updatedAt: Int64? = nil, lastSyncedAt: Int64? = nil, frontier: ClientFrontier? = nil) -> ClientState {
+        let stamp = updatedAt ?? now()
+        return ClientState(
+            device: deviceId,
+            platform: BuildInfo.platform,
+            build: BuildInfo.current,
+            capabilities: currentCapabilities(),
+            seq: seq,
+            updatedAt: stamp,
+            lastSyncedAt: lastSyncedAt ?? stamp,
+            frontier: frontier ?? localFrontier()
+        )
+    }
+
+    /// Local applied-op frontier from the operation log (mc2 sidecars are never in ops).
+    public func localFrontier() -> ClientFrontier {
+        ClientFrontier(ops: (try? store.frontierOps()) ?? [:])
+    }
+
+    public func forgottenDevices() -> Set<String> {
+        guard let raw = settingString(SyncEngine.forgottenDevicesKey),
+              let data = raw.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return [] }
+        return Set(arr.filter { !$0.isEmpty })
+    }
+
+    private func persistForgotten(_ devices: Set<String>) {
+        let sorted = devices.sorted { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
+        try? store.setSetting(SyncEngine.forgottenDevicesKey, JsonUtil.stringArray(sorted))
+    }
+
+    /// Local exclusion of a stale/old device (does not delete its record or touch notes).
+    public func forgetDevice(_ deviceId: String) throws {
+        if deviceId == self.deviceId { throw StoreError.invalid("the current device cannot be forgotten") }
+        var next = forgottenDevices()
+        next.insert(deviceId)
+        persistForgotten(next)
+    }
+
+    public func unforgetDevice(_ deviceId: String) {
+        var next = forgottenDevices()
+        next.remove(deviceId)
+        persistForgotten(next)
+    }
+
+    /// Ingests/merges a validated client-state record into the local roster.
+    @discardableResult
+    public func mergeClientState(_ state: ClientState, rumorId: String) throws -> Bool {
+        try store.applyClientState(state, rumorId: rumorId)
+    }
+
+    /// Evaluates the readiness/caught-up gate for a feature id. Fail-closed: requires a fresh
+    /// successful sync, and every known non-forgotten device ready and caught up.
+    public func evaluateGate(_ featureId: String) -> ClientGateResult {
+        let summary = loadLastSync()
+        let freshSync = summary?.relays.contains { $0.fetchOk } ?? false
+        let local = localFrontier()
+        let records = (try? store.listClientStates()) ?? []
+        return ClientStateRules.evaluate(
+            featureId: featureId,
+            ownDeviceId: deviceId,
+            nowMs: now(),
+            freshSync: freshSync,
+            localFrontier: local,
+            records: records,
+            authorDevices: Set(local.ops.keys),
+            forgotten: forgottenDevices()
+        )
+    }
+
+    public func clientRoster(featureId: String = "mc2") -> ClientGateResult {
+        evaluateGate(featureId)
+    }
+
     // MARK: mc2 sidecar publishing gate and local generation
 
-    /// Publication gate (MC2_SIDECAR_SPEC §7.1): default off; enabled only after all devices update.
+    /// Publication gate (MC2_SIDECAR_SPEC §7.1, CLIENT_STATE_SPEC §3): default off; enabling requires the computed gate.
     public var metaSharingEnabled: Bool {
         (try? store.getSetting(SyncEngine.metaSharingSettingKey)) == "1"
     }
 
     public func setMetaSharing(_ enabled: Bool) throws {
+        if enabled {
+            let gate = evaluateGate("mc2")
+            if !gate.allowed {
+                throw StoreError.invalid("Cannot enable mc2 sharing: " + ClientStateRules.blockerSummary(gate))
+            }
+        }
         try store.setSetting(SyncEngine.metaSharingSettingKey, enabled ? "1" : "0")
     }
 
@@ -526,7 +631,11 @@ public final class SyncEngine {
     @discardableResult
     public func publishSidecar(noteId: String, summary: String, keywords: [String], model: String, generatedAt: Int64? = nil) throws -> Sidecar {
         guard metaSharingEnabled else {
-            throw StoreError.invalid("Sharing AI summaries is off. Enable it in Settings only after all syncing devices are updated to a build that supports mc2.")
+            throw StoreError.invalid("Sharing AI summaries is off. Enable it in Settings once the mc2 device gate passes.")
+        }
+        let gate = evaluateGate("mc2")
+        guard gate.allowed else {
+            throw StoreError.invalid("AI metadata sharing is blocked: " + ClientStateRules.blockerSummary(gate))
         }
         guard let note = try store.getNote(noteId), !note.deleted else {
             throw StoreError.invalid("note not found: \(noteId)")
@@ -561,6 +670,7 @@ public final class SyncEngine {
     public func rescanHistory() throws {
         try store.clearProcessedEvents()
         try store.setSetting(SyncEngine.rescanSettingKey, "1")
+        try store.setSetting(SyncEngine.clientStateRescanSettingKey, "1")
     }
 
     // MARK: ingest
@@ -591,6 +701,13 @@ public final class SyncEngine {
                 try? store.markProcessed(wid, at: now())
                 if inserted {
                     return .appliedMeta(noteId: sidecar.id, opId: sidecar.opId)
+                }
+                return .duplicate
+            case .clientState(let state, let rumorId):
+                let changed = try store.applyClientState(state, rumorId: rumorId)
+                try? store.markProcessed(wid, at: now())
+                if changed {
+                    return .appliedClientState(deviceId: state.device)
                 }
                 return .duplicate
             }
@@ -820,6 +937,76 @@ public final class SyncEngine {
         }
     }
 
+    private func frontierAdvanced(prev: ClientFrontier, next: ClientFrontier) -> Bool {
+        for (author, entry) in next.ops {
+            guard let p = prev.ops[author] else { return true }
+            if entry.count > p.count { return true }
+            if OperationKey.compare(entry.latestKey, p.latestKey) > 0 { return true }
+        }
+        return false
+    }
+
+    private func cadenceShouldPublish(nowMs: Int64, frontier: ClientFrontier, build: ClientBuildInfo, capabilities: [String]) -> Bool {
+        guard let last = try? store.clientState(forDevice: deviceId) else { return true }
+        if last.build != build { return true }
+        if last.capabilities != capabilities { return true }
+        if frontierAdvanced(prev: last.frontier, next: frontier) { return true }
+        if nowMs - last.updatedAt > ClientState.heartbeatIntervalMs { return true }
+        return false
+    }
+
+    /// Publishes this device's mc3 record after a successful sync when the cadence rule fires
+    /// (first publish, build/capability change, frontier advanced, or >24h heartbeat).
+    private func maybePublishOwnClientState(client: RelayTransport, writeRelays: [String], statuses: inout [RelayStatus], statusIndex: [String: Int]) async -> Int {
+        let nowMs = now()
+        let frontier = localFrontier()
+        let build = BuildInfo.current
+        let caps = currentCapabilities()
+        guard cadenceShouldPublish(nowMs: nowMs, frontier: frontier, build: build, capabilities: caps) else { return 0 }
+        let last = try? store.clientState(forDevice: deviceId)
+        let seq = max(settingInt(SyncEngine.clientStateSeqKey) + 1, (last?.seq ?? 0) + 1)
+        let state = ClientState(
+            device: deviceId,
+            platform: BuildInfo.platform,
+            build: build,
+            capabilities: caps,
+            seq: seq,
+            updatedAt: nowMs,
+            lastSyncedAt: nowMs,
+            frontier: frontier
+        )
+        let (rumor, _) = GiftWrap.makeClientStateRumor(state: state, identityPubHex: identityPubHex)
+        guard let rumorId = rumor.id else { return 0 }
+        guard let wrap = try? GiftWrap.createClientStateWrap(state: state, identityPriv: identityPriv, identityPubHex: identityPubHex, nowMs: nowMs),
+              let wrapId = wrap.id else { return 0 }
+        let wrapJson = wrap.signedJSON()
+        do {
+            try store.storeLocalClientState(state, rumorId: rumorId, wrap: wrap, wrapJson: wrapJson, now: nowMs)
+            try store.setSetting(SyncEngine.clientStateSeqKey, "\(seq)")
+        } catch {
+            return 0
+        }
+        var acked = false
+        for relay in writeRelays {
+            guard let idx = statusIndex[relay] else { continue }
+            statuses[idx].publishAttempts += 1
+            do {
+                _ = try await client.publish(eventJson: wrapJson, to: relay)
+                statuses[idx].publishSuccesses += 1
+                acked = true
+            } catch {
+                if statuses[idx].publishErrors.count < 5 {
+                    statuses[idx].publishErrors.append("\(wrapId.prefix(12))…: \(error.localizedDescription)")
+                }
+            }
+        }
+        if acked {
+            try? store.markPublished(wrapEventId: wrapId)
+            return 1
+        }
+        return 0
+    }
+
     public func sync(client: RelayTransport = RelayClient()) async -> SyncSummary {
         let started = now()
         let entriesSnapshot = relayEntries
@@ -831,6 +1018,7 @@ public final class SyncEngine {
         var duplicates = 0
         var applied = 0
         var appliedMeta = 0
+        var appliedClientStates = 0
         var invalid = 0
         var fetchedTotal = 0
         var resurrectedTitles: [String] = []
@@ -838,7 +1026,10 @@ public final class SyncEngine {
         // Phase 1: publish pending wraps to the write/outbox relays.
         let writeRelays = entriesSnapshot.filter { $0.write }.map { $0.url }
         let pending = (try? store.pendingOutbox()) ?? []
+        // Never publish mc2 sidecars while the computed gate is blocked (or sharing is off).
+        let sidecarGateAllowed = metaSharingEnabled && evaluateGate("mc2").allowed
         for entry in pending {
+            if (try? store.sidecarOpExists(noteId: entry.noteId, opId: entry.opId)) == true && !sidecarGateAllowed { continue }
             var acked = false
             for relay in writeRelays {
                 guard let idx = statusIndex[relay] else { continue }
@@ -899,12 +1090,21 @@ public final class SyncEngine {
                 }
             case .appliedMeta:
                 appliedMeta += 1
+            case .appliedClientState:
+                appliedClientStates += 1
             case .duplicate: duplicates += 1
             case .unsupported: break
             case .invalid: invalid += 1
             }
         }
         fetchedTotal = seen.count
+
+        // Successful sync: at least one relay completed the fetch phase. Publish our own mc3
+        // record (per cadence) only after that success; never after a failed sync.
+        let fetchSucceeded = statuses.contains { $0.fetchOk }
+        if fetchSucceeded {
+            published += await maybePublishOwnClientState(client: client, writeRelays: writeRelays, statuses: &statuses, statusIndex: statusIndex)
+        }
 
         // Update per-relay health with hysteresis, then discover replacements only for confirmed-unusable relays.
         let healthNow = now()
@@ -926,6 +1126,7 @@ public final class SyncEngine {
             duplicates: duplicates,
             invalid: invalid,
             appliedMeta: appliedMeta,
+            appliedClientStates: appliedClientStates,
             relays: statuses,
             replacedRelays: replaced.isEmpty ? nil : replaced
         )

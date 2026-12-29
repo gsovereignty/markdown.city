@@ -320,14 +320,36 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
-    func testSidecarDisplayMetaSharingToggleAndRescan() throws {
+    func testSidecarDisplayMetaSharingToggleAndRescan() async throws {
         let model = try makeModel("sidecar")
+        try model.engine.setRelays(["wss://relay.example"])
         model.requestNewNote()
         model.draftBody = "# Groceries\n\n- milk"
         model.saveDraft()
         let noteId = try XCTUnwrap(model.selectedId)
         XCTAssertFalse(model.metaSharingEnabled)
         XCTAssertNil(model.selectedMeta)
+        XCTAssertFalse(model.clientGate.allowed)
+
+        // Before a fresh successful sync the computed mc3 gate blocks enabling sharing with blockers.
+        model.setMetaSharing(true)
+        XCTAssertFalse(model.metaSharingEnabled)
+        XCTAssertTrue(model.settingsMessage.contains("Cannot enable mc2 sharing"))
+        XCTAssertTrue(model.settingsMessage.contains("successful sync"))
+        XCTAssertEqual(model.clientGate.blockers.map { $0.deviceId }, [model.engine.deviceId])
+
+        // A successful sync publishes the own mc3 record and opens the gate.
+        let transport = FakeRelayTransport()
+        model.syncNow(client: transport)
+        for _ in 0..<400 where model.syncing {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(model.syncing)
+        XCTAssertTrue(model.clientGate.allowed)
+        XCTAssertTrue(model.clientGate.freshSync)
+        XCTAssertEqual(model.clientGate.devices.map { $0.deviceId }, [model.engine.deviceId])
+        XCTAssertTrue(model.clientGate.devices.first?.ready == true)
+        XCTAssertTrue(model.clientGate.devices.first?.caughtUp == true)
 
         model.setMetaSharing(true)
         XCTAssertTrue(model.metaSharingEnabled)

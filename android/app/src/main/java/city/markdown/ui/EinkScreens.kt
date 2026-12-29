@@ -61,6 +61,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import city.markdown.core.ClientStateRules
+import city.markdown.core.DeviceRosterEntry
 import city.markdown.core.IdentityQR
 import city.markdown.core.Note
 import city.markdown.core.NoteVersion
@@ -762,6 +764,7 @@ fun EinkSettingsScreen(vm: AppViewModel) {
     var showQR by remember { mutableStateOf(false) }
     var scanningQR by remember { mutableStateOf(false) }
     var pendingQR by remember { mutableStateOf<String?>(null) }
+    var pendingForget by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     fun copyText(label: String, value: String) {
@@ -847,6 +850,28 @@ fun EinkSettingsScreen(vm: AppViewModel) {
                     },
                     primary = true,
                     testTag = "import-confirm",
+                ),
+            ),
+        )
+        return
+    }
+    val pendingForgetId = pendingForget
+    if (pendingForgetId != null) {
+        val cancelForget = { pendingForget = null }
+        EinkDialogScreen(
+            title = "Forget device?",
+            message = "Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from the mc2 gate on this device.",
+            onBack = cancelForget,
+            actions = listOf(
+                EinkDialogAction(label = "Cancel", onClick = cancelForget, testTag = "eink-device-forget-cancel"),
+                EinkDialogAction(
+                    label = "Forget",
+                    onClick = {
+                        pendingForget = null
+                        vm.forgetDevice(pendingForgetId)
+                    },
+                    primary = true,
+                    testTag = "eink-device-forget-confirm",
                 ),
             ),
         )
@@ -1022,7 +1047,7 @@ fun EinkSettingsScreen(vm: AppViewModel) {
             Text("AI summaries & metadata", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. Only enable after every device syncing this identity is updated to a build that supports mc2; older devices are unaffected but may not see the metadata.",
+                "Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. It requires a fresh successful sync and every known device ready for mc2 and caught up to the account frontier; blocked devices are listed below.",
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 fontWeight = FontWeight.Medium,
@@ -1036,6 +1061,10 @@ fun EinkSettingsScreen(vm: AppViewModel) {
                 modifier = Modifier.testTag("meta-sharing-toggle"),
             )
             Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = Color.Black, thickness = 1.dp)
+            Spacer(Modifier.height(12.dp))
+            EinkDeviceRosterSection(vm, onForget = { pendingForget = it })
+            Spacer(Modifier.height(16.dp))
             Text(
                 "Device id: " + wrapLongToken(vm.engine.deviceId),
                 fontSize = 14.sp,
@@ -1045,6 +1074,88 @@ fun EinkSettingsScreen(vm: AppViewModel) {
             )
             Spacer(Modifier.height(12.dp))
         }
+    }
+}
+
+@Composable
+private fun EinkDeviceRosterSection(vm: AppViewModel, onForget: (String) -> Unit) {
+    val gate = vm.clientGate
+    Column(Modifier.fillMaxWidth().testTag("devices-roster")) {
+        Text("Devices", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            clientGateStatusText(gate),
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+            modifier = Modifier.testTag("mc2-gate-status"),
+        )
+        if (gate == null) return@Column
+        Spacer(Modifier.height(8.dp))
+        for (entry in gate.devices) {
+            EinkDeviceRow(entry, onForget)
+            Spacer(Modifier.height(8.dp))
+        }
+        for (blocker in gate.blockers) {
+            Text(
+                "Blocker ${blocker.label}: ${blocker.reasons.joinToString(", ")} · ${blocker.platform ?: "unknown platform"} · " +
+                    (if (blocker.versionName != null) "${blocker.versionName} (${blocker.versionCode ?: 0}) +${ClientStateRules.shortCommit(blocker.gitCommit)}" else "no build metadata") +
+                    " · " + (blocker.lastSyncedAt?.let { formatDate(it) } ?: "never synced") +
+                    " · caps: " + (if (blocker.capabilities.isEmpty()) "none" else blocker.capabilities.joinToString(", ")),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.Black,
+                modifier = Modifier.testTag("mc2-gate-blocker-${blocker.deviceId}"),
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun EinkDeviceRow(entry: DeviceRosterEntry, onForget: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().testTag("device-row-${entry.deviceId}")) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                entry.label + if (entry.isSelf) " (this device)" else "",
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                lineHeight = 21.sp,
+                fontFamily = FontFamily.Monospace,
+                color = Color.Black,
+                modifier = Modifier.weight(1f),
+            )
+            if (!entry.isSelf && !entry.forgotten) {
+                EinkButton(
+                    text = "Forget",
+                    onClick = { onForget(entry.deviceId) },
+                    modifier = Modifier.testTag("device-forget-${entry.deviceId}"),
+                )
+            }
+        }
+        Text(
+            "${entry.platform ?: "unknown platform"} · ${clientBuildLabel(entry.build)}",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+        )
+        Text(
+            "Caps: ${if (entry.capabilities.isEmpty()) "none" else entry.capabilities.joinToString(", ")} · Last synced: ${entry.lastSyncedAt?.let { formatDate(it) } ?: "never"}",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+        )
+        Text(
+            deviceStatusLabel(entry),
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = if (entry.blocked) FontWeight.Bold else FontWeight.Medium,
+            color = Color.Black,
+        )
     }
 }
 

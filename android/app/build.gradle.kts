@@ -15,6 +15,28 @@ fun versionCodeFor(name: String): Int {
 val appVersionName = providers.gradleProperty("versionName").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.2.0"
 val appVersionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: versionCodeFor(appVersionName)
 
+fun gitCommitHash(): String {
+    val hex40 = Regex("^[0-9a-f]{40}$")
+    val provided = listOf(
+        providers.gradleProperty("gitCommit").orNull,
+        System.getenv("MC_GIT_COMMIT"),
+    ).mapNotNull { it?.trim() }.firstOrNull { it.isNotEmpty() }
+    if (provided != null) return if (hex40.matches(provided)) provided else "unknown"
+    val fromGit = try {
+        val pb = ProcessBuilder("git", "rev-parse", "HEAD").directory(rootDir)
+        pb.redirectErrorStream(true)
+        val p = pb.start()
+        val out = p.inputStream.bufferedReader().readText().trim()
+        p.waitFor()
+        out
+    } catch (e: Exception) {
+        null
+    }
+    return if (fromGit != null && hex40.matches(fromGit)) fromGit else "unknown"
+}
+
+val gitCommit = gitCommitHash()
+
 android {
     namespace = "city.markdown"
     compileSdk = 36
@@ -25,6 +47,7 @@ android {
         targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
+        buildConfigField("String", "GIT_COMMIT", "\"$gitCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -56,6 +79,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     packaging {
         resources {

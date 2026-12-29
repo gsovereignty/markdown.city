@@ -64,12 +64,16 @@ class Mc2SidecarTest {
         ).toJsonString()
     }
 
-    @Test fun sidecarPublishGateNormalizationAndDisplay() {
+    @Test fun sidecarPublishGateNormalizationAndDisplay() = runBlocking {
         val identity = SyncEngine.newIdentity()
         val a = makeEngine(TestStore(), identity)
+        a.setRelays(listOf("wss://relay.example"))
+        val transport = Mc2TestTransport()
         val note = a.createNote("Groceries", "# List\n\n- milk", listOf("todo"))
+        a.sync(transport)
         assertFalse(a.metaSharingEnabled)
         assertNull(a.store.displaySidecar(note.id))
+        // Sharing off (and gate not yet enabled) must reject before the fresh sync gate passes.
         try {
             a.publishSidecar(note.id, "x", listOf("k"), "m")
             fail("gate must reject")
@@ -94,7 +98,7 @@ class Mc2SidecarTest {
         assertEquals(listOf("todo", "milk", "linebreak", "k".repeat(48), "extra0"), s.keywords.take(5))
         assertTrue(Sidecar.isValidKeyword(s.keywords[3]))
         assertEquals(1, a.store.sidecarCount())
-        assertEquals(2, a.store.outboxPendingCount())
+        assertEquals(1, a.store.outboxPendingCount())
         val entry = a.store.pendingOutbox().first { it.opId == s.opId }
         assertEquals(note.id, entry.noteId)
         assertEquals(s, a.store.displaySidecar(note.id))
@@ -114,13 +118,18 @@ class Mc2SidecarTest {
         }
     }
 
-    @Test fun sidecarIngestMergeStaleDeleteAndRestore() {
+    @Test fun sidecarIngestMergeStaleDeleteAndRestore() = runBlocking {
         val identity = SyncEngine.newIdentity()
         val a = makeEngine(TestStore(), identity)
         val b = makeEngine(TestStore(), identity)
+        a.setRelays(listOf("wss://relay.example"))
+        b.setRelays(listOf("wss://relay.example"))
+        val transport = Mc2TestTransport()
         val n = a.createNote("Groceries", "# List\n\n- milk", listOf("todo"))
         val createWrap = a.store.pendingOutbox()[0].wrapJson
-        assertTrue(b.ingest(createWrap) is IngestOutcome.Applied)
+        a.sync(transport)
+        b.sync(transport)
+        assertEquals("Groceries", b.store.getNote(n.id)!!.title)
         a.setMetaSharing(true)
         b.setMetaSharing(true)
 
@@ -187,17 +196,20 @@ class Mc2SidecarTest {
         val b = makeEngine(TestStore(), identity)
         a.setRelays(listOf("wss://relay.example"))
         b.setRelays(listOf("wss://relay.example"))
-        a.setMetaSharing(true)
-        val n = a.createNote("Groceries", "milk", listOf("todo"))
-        val s = a.publishSidecar(n.id, "Sync summary", listOf("milk"), "test#1")
-        assertEquals(2, a.store.outboxPendingCount())
         val transport = Mc2TestTransport()
+        val n = a.createNote("Groceries", "milk", listOf("todo"))
+        val initial = a.sync(transport)
+        assertEquals(2, initial.published) // note wrap + own mc3 record
+        a.setMetaSharing(true)
+        val s = a.publishSidecar(n.id, "Sync summary", listOf("milk"), "test#1")
+        assertEquals(1, a.store.outboxPendingCount())
         val sumA = a.sync(transport)
-        assertEquals(2, sumA.published)
+        assertEquals(1, sumA.published) // sidecar wrap
         val sumB = b.sync(transport)
         assertEquals(1, sumB.appliedOps)
         assertEquals(1, sumB.appliedMeta)
-        assertEquals(0, sumB.published)
+        assertEquals(1, sumB.appliedClientStates)
+        assertEquals(1, sumB.published) // b publishes its own mc3 record
         assertEquals("Groceries", b.store.getNote(n.id)!!.title)
         assertEquals(s, b.store.displaySidecar(n.id))
         assertEquals(sumB, b.loadLastSync())
@@ -205,15 +217,20 @@ class Mc2SidecarTest {
         val sumB2 = b.sync(transport)
         assertEquals(0, sumB2.appliedOps)
         assertEquals(0, sumB2.appliedMeta)
-        assertEquals(2, sumB2.duplicates)
+        assertEquals(0, sumB2.appliedClientStates)
+        assertEquals(0, sumB2.published)
+        assertEquals(4, sumB2.duplicates)
     }
 
-    @Test fun unsupportedVersionDeferredAndRescanRepairsPoisonedSidecar() {
+    @Test fun unsupportedVersionDeferredAndRescanRepairsPoisonedSidecar() = runBlocking {
         val identity = SyncEngine.newIdentity()
         val a = makeEngine(TestStore(), identity)
-        a.setMetaSharing(true)
+        a.setRelays(listOf("wss://relay.example"))
+        val transport = Mc2TestTransport()
         val n = a.createNote("Groceries", "# List\n\n- milk", listOf("todo"))
         val createWrapJson = a.store.pendingOutbox()[0].wrapJson
+        a.sync(transport)
+        a.setMetaSharing(true)
         val s = a.publishSidecar(n.id, "Compat summary", listOf("compat"), "test#1")
         val sidecarWrapJson = a.store.pendingOutbox().first { it.opId == s.opId }.wrapJson
         val sidecarWrapId = NostrEvent.parse(sidecarWrapJson)!!.id!!
@@ -269,12 +286,15 @@ class Mc2SidecarTest {
         assertEquals("Compat summary", d.store.displaySidecar(n.id)?.summary)
     }
 
-    @Test fun sidecarNoPlaintextLeakAndIsAdvisory() {
+    @Test fun sidecarNoPlaintextLeakAndIsAdvisory() = runBlocking {
         val identity = SyncEngine.newIdentity()
         val a = makeEngine(TestStore(), identity)
-        a.setMetaSharing(true)
+        a.setRelays(listOf("wss://relay.example"))
+        val transport = Mc2TestTransport()
         val secretTitle = "TITLE-LEAK-CANARY-mc2"
         val n = a.createNote(secretTitle, "body", listOf("usertag"))
+        a.sync(transport)
+        a.setMetaSharing(true)
         val summaryCanary = "SUMMARY-CANARY-77a1"
         val keywordCanary = "KEYWORD-CANARY-88b2"
         val modelCanary = "MODEL-CANARY-99c3"
@@ -302,15 +322,14 @@ class Mc2SidecarTest {
         val identity = SyncEngine.newIdentity()
         val a = makeEngine(TestStore(), identity)
         a.setRelays(listOf("wss://relay.example"))
-        a.setMetaSharing(true)
+        val transport = Mc2TestTransport()
         val n = a.createNote("Groceries", "# List\n\n- milk", listOf("todo"))
         val createWrapJson = a.store.pendingOutbox()[0].wrapJson
+        a.sync(transport)
+        a.setMetaSharing(true)
         val s = a.publishSidecar(n.id, "Rescan summary", listOf("rescan"), "test#1")
         val sidecarWrapJson = a.store.pendingOutbox().first { it.opId == s.opId }.wrapJson
         val sidecarWrapId = NostrEvent.parse(sidecarWrapJson)!!.id!!
-
-        val transport = Mc2TestTransport()
-        transport.publish(createWrapJson, "wss://relay.example", 1000)
         transport.publish(sidecarWrapJson, "wss://relay.example", 1000)
 
         val b = makeEngine(TestStore(), identity)

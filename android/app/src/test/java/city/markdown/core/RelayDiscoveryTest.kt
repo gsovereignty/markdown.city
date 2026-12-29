@@ -201,10 +201,10 @@ class RelayDiscoveryTest {
         engine.createNote("Roles", "body", emptyList())
         val net = RelayDiscoveryTransport()
         val summary = engine.sync(net)
-        assertEquals(1, summary.published)
+        assertEquals(2, summary.published) // note wrap + own mc3 client-state record
         assertEquals(0, net.published("wss://read.example", 1059).size)
-        assertEquals(1, net.published("wss://write.example", 1059).size)
-        assertEquals(1, net.published("wss://both.example", 1059).size)
+        assertEquals(2, net.published("wss://write.example", 1059).size)
+        assertEquals(2, net.published("wss://both.example", 1059).size)
         assertEquals(0, net.published("wss://read.example", 10002).size)
         assertEquals(1, net.published("wss://write.example", 10002).size)
         assertEquals(1, net.published("wss://both.example", 10002).size)

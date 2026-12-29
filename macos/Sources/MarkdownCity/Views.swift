@@ -363,6 +363,136 @@ struct MarkdownPreviewView: View {
     }
 }
 
+/// Computed mc3 Devices roster and mc2 readiness gate (CLIENT_STATE_SPEC §3/§4).
+struct DevicesRosterView: View {
+    @EnvironmentObject var model: AppModel
+    @Binding var pendingForget: String?
+
+    private var gateStatusText: String {
+        if model.clientGate.allowed {
+            return "mc2 gate: open — all known devices are ready and caught up"
+        }
+        let detail = ClientStateRules.blockerSummary(model.clientGate)
+        return detail.isEmpty ? "mc2 gate: blocked" : "mc2 gate: blocked — \(detail)"
+    }
+
+    private func blockerText(_ b: GateBlocker) -> String {
+        let build = b.versionName != nil
+            ? "\(b.versionName!)(\(b.versionCode ?? 0))+\(ClientStateRules.shortCommit(b.gitCommit))"
+            : "no build metadata"
+        let last = b.lastSyncedAt.map { formatDate($0) } ?? "never synced"
+        let caps = b.capabilities.isEmpty ? "none" : b.capabilities.joined(separator: ", ")
+        return "Blocker \(b.label): \(b.reasons.joined(separator: ", ")) · \(b.platform ?? "unknown platform") · \(build) · \(last) · caps: \(caps)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(gateStatusText)
+                .font(.caption)
+                .foregroundColor(model.clientGate.allowed ? .secondary : .primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("mc2-gate-status")
+            if model.clientGate.devices.isEmpty {
+                Text("No devices recorded yet. Sync to publish this device's client-state record.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(model.clientGate.devices) { entry in
+                            DeviceRosterRowMac(entry: entry) {
+                                pendingForget = entry.deviceId
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 170)
+                .accessibilityIdentifier("devices-roster")
+            }
+            ForEach(model.clientGate.blockers, id: \.deviceId) { b in
+                Text(blockerText(b))
+                    .font(.caption2)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("mc2-gate-blocker-\(b.deviceId)")
+            }
+        }
+        .alert(
+            "Forget device?",
+            isPresented: Binding(
+                get: { pendingForget != nil },
+                set: { if !$0 { pendingForget = nil } }
+            )
+        ) {
+            Button("Forget", role: .destructive) {
+                if let id = pendingForget { model.forgetDevice(id) }
+                pendingForget = nil
+            }
+            Button("Cancel", role: .cancel) { pendingForget = nil }
+        } message: {
+            Text("Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from the mc2 gate on this device.")
+        }
+    }
+}
+
+struct DeviceRosterRowMac: View {
+    let entry: DeviceRosterEntry
+    let onForget: () -> Void
+
+    private var buildText: String {
+        guard let b = entry.build else { return "no build metadata" }
+        return "\(b.versionName) (\(b.versionCode)) +\(ClientStateRules.shortCommit(b.gitCommit))"
+    }
+
+    private var capsText: String {
+        entry.capabilities.isEmpty ? "none" : entry.capabilities.joined(separator: ", ")
+    }
+
+    private var lastSyncedText: String {
+        entry.lastSyncedAt.map { formatDate($0) } ?? "never"
+    }
+
+    private var statusText: String {
+        var parts: [String] = []
+        parts.append(entry.hasRecord ? (entry.ready ? "Ready" : "Not ready") : "No record")
+        parts.append(entry.caughtUp ? "Caught up" : "Behind")
+        if entry.stale { parts.append("Stale") }
+        if entry.forgotten { parts.append("Forgotten") }
+        if entry.blocked { parts.append("Blocked: " + entry.reasons.joined(separator: ", ")) }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(entry.label + (entry.isSelf ? " (this device)" : ""))
+                    .font(.system(.caption, design: .monospaced))
+                    .fontWeight(.bold)
+                Spacer()
+                if !entry.isSelf && !entry.forgotten {
+                    Button("Forget", action: onForget)
+                        .font(.caption)
+                        .accessibilityIdentifier("device-forget-\(entry.deviceId)")
+                }
+            }
+            Text("\(entry.platform ?? "unknown platform") · \(buildText)")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text("Caps: \(capsText) · Last synced: \(lastSyncedText)")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(statusText)
+                .font(.caption2)
+                .foregroundColor(entry.blocked ? .red : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("device-row-\(entry.deviceId)")
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) var dismiss
@@ -370,6 +500,7 @@ struct SettingsView: View {
     @State private var pendingImportText: String?
     @State private var pendingImportIsQR = false
     @State private var pairingSheet: PairingSheet?
+    @State private var pendingForgetDeviceId: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -441,12 +572,16 @@ struct SettingsView: View {
                         set: { model.setMetaSharing($0) }
                     ))
                     .accessibilityIdentifier("meta-sharing-toggle")
-                    Text("Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. Only enable after every device syncing this identity is updated to a build that supports mc2; older devices are unaffected but may not see the metadata.")
+                    Text("Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. It requires a fresh successful sync and every known device ready for mc2 and caught up to the account frontier; blocked devices are listed below.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(6)
+            }
+            GroupBox(label: Text("Devices")) {
+                DevicesRosterView(pendingForget: $pendingForgetDeviceId)
+                    .padding(6)
             }
             if !model.settingsMessage.isEmpty {
                 Text(model.settingsMessage)
@@ -462,7 +597,7 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 600, height: 660)
+        .frame(width: 640, height: 800)
         .alert(
             "Import new identity?",
             isPresented: Binding(get: { pendingImportText != nil }, set: { if !$0 { pendingImportText = nil; pendingImportIsQR = false } })

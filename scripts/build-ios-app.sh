@@ -12,6 +12,7 @@ fi
 DEST="${MC_IOS_DESTINATION:-platform=iOS Simulator,name=iPhone 17}"
 cd "$ROOT"
 mkdir -p "$DERIVED"
+export MC_GIT_COMMIT="${MC_GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
 set -o pipefail
 xcodebuild \
   -project ios/MarkdownCity.xcodeproj \

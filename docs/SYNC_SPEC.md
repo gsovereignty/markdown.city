@@ -1,6 +1,9 @@
-# Markdown City Sync Specification (v1, wire id "mc1")
+# Markdown City Sync Specification (v1, wire id "mc1"; companion wire ids "mc2" and "mc3")
 
 Status: normative for both the Android (Kotlin) and macOS (Swift) implementations.
+The same NIP-59 carrier and inner rumor (kind 30078, v-tag schema dispatch) also carry companion
+schemas: `mc2` AI sidecars (`docs/MC2_SIDECAR_SPEC.md`) and `mc3` per-device client-state records
+(`docs/CLIENT_STATE_SPEC.md`).
 Reference implementation used to generate vectors: nostr-tools 2.27.0 (@noble/curves, @noble/hashes, @noble/ciphers, @scure/base).
 
 ## 1. Goals
@@ -60,6 +63,18 @@ Only the outer event is ever sent to a relay. Three nested events:
 
 The wrap is signed and encrypted to the user's own identity key, so both devices sharing the same nsec can read it. All random values come from a CSPRNG. The only other event clients publish is the public NIP-65 relay-list metadata described in §6.2 (kind 10002, signed by the identity key, empty content, `r` tags only); it never carries note content.
 
+### 3.4 Inner version dispatch and mc3 client-state records
+
+The rumor `v` tag selects the inner schema; all schemas share the same kind-30078 rumor, seal and gift wrap layers and strict payload validation (`d` tag = scope + id matching the payload):
+
+- `mc1`: note operation (§4), tags `[["d","note:<note-id>"],["v","mc1"]]`.
+- `mc2`: AI sidecar (`docs/MC2_SIDECAR_SPEC.md`), tags `[["d","meta:<note-id>"],["v","mc2"]]`, stored in `note_meta`.
+- `mc3`: per-device client-state record (`docs/CLIENT_STATE_SPEC.md`), tags exactly `[["d","client:<device-id>"],["v","mc3"]]`, stored in `client_states` (never in notes/ops/note_meta).
+
+Ingest split after full wrap/seal decryption and authentication: a known schema that is invalid (bad payload, wrong d-tag for its version) is rejected and its wrap is marked processed; a decrypted, authenticated rumor with an unknown/missing `v` tag returns `.unsupported`, is not inserted into `processed_events`, reports no error, leaves notes/roster/sync status untouched, and is retried on the next sync. Because older shipped builds marked unknown wraps processed, first launch of this build runs a one-time idempotent repair migration (`client_state_rescan_v1` flag) that clears `processed_events` once (alongside `mc2_rescan_v1`), so previously skipped mc3/mc2 wraps can be ingested; note/sidecar/client-state application remains idempotent.
+
+The device's own mc3 record is published only after a successful sync and per the cadence rules (first publish, build/capability change, own frontier advanced, or >24h heartbeat) defined in `docs/CLIENT_STATE_SPEC.md` §5. It is one more ordinary kind-1059 wrap in the outbox/publish path; its frontier counts applied operations only (mc2 sidecars are excluded). MC2 sidecar publication is gated by the computed mc3 readiness/caught-up gate, and the publish path re-checks and skips pending sidecar wraps while blocked.
+
 ## 4. Operation object (inner schema v1)
 
 Compact JSON object (no whitespace), fields emitted in this fixed order (put: v, op, id, title, body, tags, created_at, updated_at, device, op_id; delete: v, op, id, deleted_at, device, op_id). Strings use standard JSON escaping: quote, backslash, \b \f \n \r \t, and \u00xx for other control characters; all other Unicode is emitted as UTF-8 (no unnecessary escaping, no escaping of /). Fields:
@@ -113,8 +128,8 @@ Transport is NIP-01 over WebSocket (JSON arrays).
 - Publish: ["EVENT", <wrap event>] to every configured write/outbox relay. Accept when a relay replies ["OK", <event id>, true, ""]. Treat ["OK", id, false, "duplicate: ..."] as success. Each pending wrap is attempted once per configured relay per sync; the same signed wrap (same wrap event id) is retried on the next sync for every relay that has not acknowledged it. A wrap is marked published once at least one relay acknowledged it; otherwise it stays pending in the outbox and is republished unchanged on the next sync. Clients report failed relays per relay in the sync status. This outbox-republish-on-next-sync behavior is the intended retry model: no timed in-sync retries are required (amended 2026-12-26 from the earlier 2-retry/1 s-backoff requirement).
 - Fetch: subscribe with ["REQ", <sub id>, {"kinds":[1059],"#p":[identity_pub],"limit":5000}] on every configured relay (read/inbox entries plus the device's own write entries, §6.2). Collect events until ["EOSE", <sub id>] or a per-relay timeout, then send ["CLOSE", <sub id>]. No since filter is used because outer created_at is randomized; dedupe is done locally by outer event id. A relay may return a bounded number of events (relay policy); the fetch limit is configurable client-side only if needed and defaults to no limit.
 - Local outbox events are recorded as already processed so echoed copies are ignored.
-- For each received wrap: verify event id and Schnorr signature against its pubkey (reject bad); skip if event id already in processed_events; check wrap tags == [["p", identity_pub]]; decrypt content with conversation key (identity_priv, wrap_pubkey); parse seal JSON; verify seal id, signature, kind == 13, tags == [], and seal.pubkey == identity_pub (NIP-59 authentication); decrypt seal content with conversation key (identity_priv, identity_pub); parse rumor and require rumor.pubkey == identity_pub; validate section 4; compute rumor id; insert operation if new; recompute note state with section 5; mark wrap event processed. Any failure rejects only that event.
-- Relay failures are per-relay (connect timeout 10 s, publish ack timeout 10 s, overall fetch timeout 20 s). A sync succeeds if at least one relay was reachable for each phase; status reports per-relay errors. Local reads/edits never depend on the network.
+- For each received wrap: verify event id and Schnorr signature against its pubkey (reject bad); skip if event id already in processed_events; check wrap tags == [["p", identity_pub]]; decrypt content with conversation key (identity_priv, wrap_pubkey); parse seal JSON; verify seal id, signature, kind == 13, tags == [], and seal.pubkey == identity_pub (NIP-59 authentication); decrypt seal content with conversation key (identity_priv, identity_pub); parse rumor and require rumor.pubkey == identity_pub; dispatch on the rumor `v` tag (§3.4): validate and apply mc1 operations (§4-5), mc2 sidecars (`docs/MC2_SIDECAR_SPEC.md`), or mc3 client-state records (`docs/CLIENT_STATE_SPEC.md`), then mark the wrap processed; known-invalid events are rejected and marked processed, while unknown/missing v-tags remain `.unsupported` and unprocessed. Any failure rejects only that event without affecting notes or other events.
+- Relay failures are per-relay (connect timeout 10 s, publish ack timeout 10 s, overall fetch timeout 20 s). A sync succeeds for fetching when at least one relay completed the fetch phase (`fetchOk`); this fresh-successful-sync condition is required for mc3 record publication and for the readiness gate. Status reports per-relay errors. Local reads/edits never depend on the network.
 
 ### 6.1 Visible metadata
 
@@ -152,9 +167,20 @@ Each configured relay is a `RelayEntry { url, read, write }`. A plain URL in the
            wrap_event_id TEXT NOT NULL UNIQUE, wrap_json TEXT NOT NULL,
            published INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)
     processed_events(event_id TEXT PRIMARY KEY, received_at INTEGER NOT NULL)
+    note_meta(note_id TEXT NOT NULL, op_id TEXT NOT NULL, rumor_id TEXT NOT NULL UNIQUE,
+              content_hash TEXT NOT NULL, sidecar_json TEXT NOT NULL,
+              generated_at INTEGER NOT NULL, device TEXT NOT NULL,
+              PRIMARY KEY(note_id, op_id))
+    client_states(device_id TEXT PRIMARY KEY, rumor_id TEXT NOT NULL UNIQUE, platform TEXT NOT NULL,
+                  version_name TEXT NOT NULL, version_code INTEGER NOT NULL, git_commit TEXT NOT NULL,
+                  build_type TEXT NOT NULL, capabilities_json TEXT NOT NULL, seq INTEGER NOT NULL,
+                  updated_at INTEGER NOT NULL, last_synced_at INTEGER NOT NULL,
+                  state_json TEXT NOT NULL, received_at INTEGER NOT NULL)
     settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)
 
-Settings keys: device_id (UUID), identity_nsec (hex 32-byte private key; stored separately from settings on macOS key file is allowed, with the same semantic), relays (JSON array of relay URLs), relay_entries (JSON array of canonical role specs such as `wss://relay.example`, `wss://relay.example read`, `wss://relay.example write`), relay_list_dirty (`0`/`1`), relay_list_updated_at (ms), relay_list_pending_event (signed kind-10002 JSON), relay_list_last_published_at (s), relay_list_last_seen_at (s), relay_list_last_seen_id (hex), relay_health (JSON array of per-relay failure/success records), relay_discovery_last_at (ms cooldown marker), last_sync (persisted SyncSummary JSON). Default relays: ["wss://nostr.middling.mydns.jp","wss://relay.ditto.pub","wss://relay.coinos.io","wss://nostr.data.haus","wss://relay.satlantis.io","wss://relay.ru.ac.th","wss://relay.carlismo.mx","wss://nostr.hifish.org","wss://relay.grunq.com","wss://relay.notoshi.win"]. See evidence/relays/SELECTION.md for the multi-round reliability test that selected them.
+SQLite schema version is `3` (`schema_version` setting; `note_meta` added in v2, `client_states` in v3).
+
+Settings keys: device_id (UUID), identity_nsec (hex 32-byte private key; stored separately from settings on macOS key file is allowed, with the same semantic), relays (JSON array of relay URLs), relay_entries (JSON array of canonical role specs such as `wss://relay.example`, `wss://relay.example read`, `wss://relay.example write`), relay_list_dirty (`0`/`1`), relay_list_updated_at (ms), relay_list_pending_event (signed kind-10002 JSON), relay_list_last_published_at (s), relay_list_last_seen_at (s), relay_list_last_seen_id (hex), relay_health (JSON array of per-relay failure/success records), relay_discovery_last_at (ms cooldown marker), last_sync (persisted SyncSummary JSON), share_meta (`0`/`1`, default off), mc2_rescan_v1, client_state_rescan_v1, forgotten_devices (JSON array of device ids), client_state_seq (last published own record seq). Default relays: ["wss://nostr.middling.mydns.jp","wss://relay.ditto.pub","wss://relay.coinos.io","wss://nostr.data.haus","wss://relay.satlantis.io","wss://relay.ru.ac.th","wss://relay.carlismo.mx","wss://nostr.hifish.org","wss://relay.grunq.com","wss://relay.notoshi.win"]. See evidence/relays/SELECTION.md for the multi-round reliability test that selected them.
 
 Relay list validation (both clients and CLI): each line/entry is trimmed; it must use the ws:// or wss:// scheme, contain no whitespace and have a non-empty host, optionally followed by the whitespace-separated role token `read` or `write` (a plain URL means both roles). Invalid entries or role tokens are rejected with an error naming them and the saved list is left unchanged; duplicates are normalized and merged preserving order; an empty list or a list with no write/outbox relay is rejected. On load, legacy persisted relay lists are sanitized (invalid entries dropped; defaults used and persisted if none remain). The local ws:// scheme is allowed for local relay testing.
 
@@ -172,6 +198,10 @@ Deletion publishes a "delete" operation (a tombstone) through the same gift-wrap
 - Event id hashing always uses the NIP-01 array serialization [0,pubkey,created_at,kind,tags,content] regardless of the JSON field order above.
 
 ## 10. Test vectors
+
+`shared/vectors/client_state_vectors.json` contains the mc3 client-state canonical JSON, invalid
+case list and merge-order vectors consumed by both Kotlin and Swift tests (see
+`docs/CLIENT_STATE_SPEC.md` §9).
 
 shared/vectors/vectors.json contains vectors generated by the reference implementation (nostr-tools 2.27.0):
 

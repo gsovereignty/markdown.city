@@ -6,6 +6,7 @@ class WireException(message: String) : Exception(message)
 sealed class OpenedWrap {
     data class OpenedOperation(val op: Operation, val rumorId: String) : OpenedWrap()
     data class OpenedSidecar(val sidecar: Sidecar, val rumorId: String) : OpenedWrap()
+    data class OpenedClientState(val state: ClientState, val rumorId: String) : OpenedWrap()
     data class Unsupported(val version: String?) : OpenedWrap()
 }
 
@@ -15,6 +16,7 @@ object GiftWrap {
     const val WRAP_KIND = 1059
     const val WIRE_VERSION = "mc1"
     const val SIDECAR_WIRE_VERSION = "mc2"
+    const val CLIENT_STATE_WIRE_VERSION = "mc3"
     val ZERO_AUX = ByteArray(32)
 
     /** Builds an unsigned NIP-78 rumor event + its canonical JSON for any mc version. */
@@ -36,6 +38,15 @@ object GiftWrap {
             sidecar.generatedAt / 1000,
             listOf(listOf("d", "meta:" + sidecar.id), listOf("v", SIDECAR_WIRE_VERSION)),
             sidecar.toJsonString(),
+        )
+
+    /** mc3 client-state rumor: d-tag client:<device-id>, v-tag mc3, created_at floor(updated_at / 1000). */
+    fun makeClientStateRumor(state: ClientState, identityPubHex: String): Pair<NostrEvent, String> =
+        makeUnsignedRumor(
+            identityPubHex,
+            state.updatedAt / 1000,
+            listOf(listOf("d", "client:" + state.device), listOf("v", CLIENT_STATE_WIRE_VERSION)),
+            state.toJsonString(),
         )
 
     /**
@@ -126,6 +137,32 @@ object GiftWrap {
         return makeWrap(seal.signedJson(), identityPubHex, wrapPriv, randomCreatedAt(nowMs), Hex.randomBytes(32))
     }
 
+    /** Deterministic mc3 client-state wrap (used for conformance tests). */
+    fun buildDeterministicClientStateWrap(
+        state: ClientState,
+        identityPriv: ByteArray,
+        identityPubHex: String,
+        wrapPriv: ByteArray,
+        sealCreatedAt: Long,
+        wrapCreatedAt: Long,
+        sealNonce: ByteArray,
+        wrapNonce: ByteArray,
+    ): DeterministicWrap {
+        val (rumor, rumorJson) = makeClientStateRumor(state, identityPubHex)
+        val seal = makeSeal(rumorJson, identityPriv, identityPubHex, sealCreatedAt, sealNonce)
+        val wrap = makeWrap(seal.signedJson(), identityPubHex, wrapPriv, wrapCreatedAt, wrapNonce)
+        return DeterministicWrap(rumor, seal, wrap)
+    }
+
+    /** Production mc3 client-state wrap with fresh ephemeral key, nonces and randomized timestamps. */
+    fun createClientStateWrap(state: ClientState, identityPriv: ByteArray, identityPubHex: String, nowMs: Long): NostrEvent {
+        var wrapPriv = Hex.randomBytes(32)
+        while (!Crypto.isValidPrivateKey(wrapPriv)) wrapPriv = Hex.randomBytes(32)
+        val (_, rumorJson) = makeClientStateRumor(state, identityPubHex)
+        val seal = makeSeal(rumorJson, identityPriv, identityPubHex, randomCreatedAt(nowMs), Hex.randomBytes(32))
+        return makeWrap(seal.signedJson(), identityPubHex, wrapPriv, randomCreatedAt(nowMs), Hex.randomBytes(32))
+    }
+
     /**
      * Decrypts and validates a wrap addressed to the identity key.
      * NIP-59 authentication: wrap (ephemeral key) -> seal (signed by identity key, pubkey == identity) -> rumor (pubkey == identity).
@@ -177,6 +214,20 @@ object GiftWrap {
                 throw WireException("rumor tags")
             }
             return OpenedWrap.OpenedSidecar(sidecar, expectedId)
+        }
+        if (versionTags.contains(CLIENT_STATE_WIRE_VERSION)) {
+            val state = try {
+                ClientState.parse(rumor.content)
+            } catch (e: Exception) {
+                throw WireException("client-state: ${e.message}")
+            }
+            if (rumor.tags.size != 2 ||
+                rumor.tags[0] != listOf("d", "client:" + state.device) ||
+                rumor.tags[1] != listOf("v", CLIENT_STATE_WIRE_VERSION)
+            ) {
+                throw WireException("rumor tags")
+            }
+            return OpenedWrap.OpenedClientState(state, expectedId)
         }
         return OpenedWrap.Unsupported(versionTags.firstOrNull())
     }

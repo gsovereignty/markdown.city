@@ -11,6 +11,7 @@ else
   SCRATCH="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/markdown-city-macos"
 fi
 mkdir -p "$SCRATCH"
+export MC_GIT_COMMIT="${MC_GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
 swift build -c release --package-path macos --scratch-path "$SCRATCH" --product MarkdownCity
 BIN="$SCRATCH/release/MarkdownCity"
 APP="$ROOT/dist/macos/MarkdownCity.app"

@@ -66,7 +66,7 @@ class SyncTransparencyTest {
         val transport = FakeRelayTransport(setOf("wss://bad.example"))
         val summary = a.sync(transport)
 
-        assertEquals(1, summary.published)
+        assertEquals(2, summary.published)
         assertEquals(0, summary.pendingRemaining)
         assertEquals(1, summary.reachableRelayCount)
         assertFalse(summary.allRelaysFailed)
@@ -75,14 +75,14 @@ class SyncTransparencyTest {
         val good = summary.relays[0]
         assertTrue(good.reachable)
         assertFalse(good.hasFailures)
-        assertEquals(1, good.publishAttempts)
-        assertEquals(1, good.publishSuccesses)
+        assertEquals(2, good.publishAttempts)
+        assertEquals(2, good.publishSuccesses)
         assertTrue(good.fetchOk)
 
         val bad = summary.relays[1]
         assertFalse(bad.reachable)
         assertTrue(bad.hasFailures)
-        assertEquals(1, bad.publishAttempts)
+        assertEquals(2, bad.publishAttempts)
         assertEquals(0, bad.publishSuccesses)
         assertTrue(bad.publishErrors.isNotEmpty())
         assertTrue(bad.publishErrors[0].contains("unreachable"))
@@ -90,7 +90,7 @@ class SyncTransparencyTest {
         assertFalse(bad.fetchOk)
         assertTrue(transport.published("wss://bad.example").isEmpty())
         val goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(it)?.kind == 1059 }
-        assertEquals(1, goodWraps.size)
+        assertEquals(2, goodWraps.size) // note wrap + mc3 client-state wrap
         val goodLists = transport.published("wss://good.example").filter { NostrEvent.parse(it)?.kind == 10002 }
         assertEquals(1, goodLists.size)
 
@@ -133,14 +133,15 @@ class SyncTransparencyTest {
         // Retry once one relay is reachable: identical signed wrap republished, bad relay still identified.
         transport.setFailing(setOf("wss://bad.example"))
         val retry = a.sync(transport)
-        assertEquals(1, retry.published)
+        assertEquals(2, retry.published) // pending note wrap + own mc3 record
         assertEquals(0, retry.pendingRemaining)
         assertEquals(1, retry.reachableRelayCount)
         assertFalse(retry.allRelaysFailed)
         val goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(it)?.kind == 1059 }
-        assertEquals(listOf(wrapJson), goodWraps)
+        assertEquals(2, goodWraps.size)
+        assertTrue(goodWraps.contains(wrapJson))
         assertTrue(transport.published("wss://bad.example").isEmpty())
-        assertEquals(wrapId, NostrEvent.parse(goodWraps[0])?.id)
+        assertEquals(wrapId, NostrEvent.parse(goodWraps.first { it == wrapJson })?.id)
         assertFalse(retry.relays.first { it.relay == "wss://bad.example" }.reachable)
         assertTrue(retry.relays.first { it.relay == "wss://bad.example" }.hasFailures)
         assertEquals(0, store.outboxPendingCount())
@@ -156,7 +157,7 @@ class SyncTransparencyTest {
         assertEquals(0, clean.published)
         assertEquals(0, clean.relays.first { it.relay == "wss://good.example" }.publishAttempts)
         val allGood = transport.published("wss://good.example")
-        assertEquals(1, allGood.count { NostrEvent.parse(it)?.kind == 1059 })
+        assertEquals(2, allGood.count { NostrEvent.parse(it)?.kind == 1059 })
         assertEquals(1, allGood.count { NostrEvent.parse(it)?.kind == 10002 })
     }
 
