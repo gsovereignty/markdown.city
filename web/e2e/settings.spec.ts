@@ -257,3 +257,90 @@ test("auto-generates a key with a sample note, and Sign in QR scan replaces it w
   await openSettings(page);
   await expect(page.locator("#relay-text")).toHaveValue(/wss:\/\/relay\.example\.com/);
 });
+
+
+test("two-way Sign in or share account modal shows QR for another device and accepts that payload there", async ({
+  browser,
+  staticServer,
+}) => {
+  const contextA = await browser.newContext();
+  const contextB = await browser.newContext();
+  const pageA = await contextA.newPage();
+  const pageB = await contextB.newPage();
+  try {
+    const { nsec } = await createIdentity(pageA, staticServer.url, { reveal: true });
+    expect(nsec).toMatch(/^nsec1/);
+    const secretA = (await dumpIdb(pageA)).secrets.find((s) => s.key === "identity_nsec")?.value;
+    expect(secretA).toMatch(/^[0-9a-f]{64}$/);
+
+    // Sidebar Sign in opens the two-way modal, defaulting to receiving an account.
+    await pageA.locator(".sidebar").getByRole("button", { name: "Sign in", exact: true }).click();
+    const dialogA = pageA.getByRole("dialog", { name: "Sign in or share account", exact: true });
+    await expect(dialogA).toBeVisible();
+    const receiveTab = dialogA.getByRole("tab", { name: "Sign in on this device" });
+    const shareTab = dialogA.getByRole("tab", { name: "Share this account" });
+    await expect(receiveTab).toHaveAttribute("aria-selected", "true");
+    await expect(shareTab).toHaveAttribute("aria-selected", "false");
+    await expect(dialogA.getByLabel("Identity key or pairing payload")).toBeVisible();
+    await expect(dialogA.getByRole("button", { name: "Start camera" })).toBeVisible();
+
+    // Sharing needs an explicit gesture and unmounts the scanner when its tab is selected.
+    await shareTab.click();
+    await expect(shareTab).toHaveAttribute("aria-selected", "true");
+    await expect(receiveTab).toHaveAttribute("aria-selected", "false");
+    await expect(dialogA.getByRole("button", { name: "Start camera" })).toHaveCount(0);
+    await expect(dialogA.locator("img.qr-image")).toHaveCount(0);
+    await dialogA.getByRole("button", { name: "Show pairing QR" }).click();
+    const qrImg = dialogA.locator("img.qr-image");
+    await expect(qrImg).toBeVisible({ timeout: 15000 });
+    await expect(qrImg).toHaveAttribute("src", /^data:image\/png/);
+    await expect(dialogA.getByTestId("pairing-npub")).toHaveText(/^npub1/);
+
+    // Manual fallback payload is available and contains the account key.
+    await dialogA.getByRole("button", { name: "Show pairing payload text" }).click();
+    const payload = await dialogA.getByLabel("Pairing payload").inputValue();
+    expect(payload).toMatch(/^markdowncity:\/\/pair\/v1\?/);
+    expect(payload).toContain(nsec!);
+    await dialogA.getByRole("button", { name: "Copy pairing payload" }).click();
+    await expect(dialogA.locator('[role="status"], [role="alert"]').first()).toContainText(
+      /copied|Could not copy/,
+    );
+
+    // Hide QR returns focus to the trigger; changing tabs also clears the shared payload.
+    await dialogA.getByRole("button", { name: "Hide QR" }).click();
+    await expect(dialogA.locator("img.qr-image")).toHaveCount(0);
+    await expect(dialogA.getByRole("button", { name: "Show pairing QR" })).toBeVisible();
+    await expect(dialogA.getByRole("button", { name: "Show pairing QR" })).toBeFocused();
+    await dialogA.getByRole("button", { name: "Show pairing QR" }).click();
+    await expect(dialogA.locator("img.qr-image")).toBeVisible({ timeout: 15000 });
+    await receiveTab.click();
+    await shareTab.click();
+    await expect(dialogA.locator("img.qr-image")).toHaveCount(0);
+    await expect(dialogA.getByRole("button", { name: "Show pairing QR" })).toBeVisible();
+    await dialogA.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(dialogA).toHaveCount(0);
+
+    // A second isolated browser signs in by scanning the payload shared from the first.
+    await installSyntheticQrCamera(pageB, payload);
+    await pageB.goto(staticServer.url);
+    await pageB.locator(".sidebar .brand").waitFor({ timeout: 15000 });
+    await pageB.locator(".sidebar").getByRole("button", { name: "Sign in", exact: true }).click();
+    const dialogB = pageB.getByRole("dialog", { name: "Sign in or share account", exact: true });
+    await expect(dialogB.getByRole("tab", { name: "Sign in on this device" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await dialogB.getByRole("button", { name: "Start camera" }).click();
+    const confirm = pageB.getByRole("dialog", { name: "Replace identity?" });
+    await expect(confirm).toBeVisible({ timeout: 20000 });
+    await expect(confirm).toContainText("local note");
+    await confirm.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(pageB.getByRole("dialog")).toHaveCount(0);
+    await expect(pageB.locator(".global-notice")).toContainText("Signed in.", { timeout: 15000 });
+    const secretB = (await dumpIdb(pageB)).secrets.find((s) => s.key === "identity_nsec")?.value;
+    expect(secretB).toBe(secretA);
+  } finally {
+    await contextA.close();
+    await contextB.close();
+  }
+});

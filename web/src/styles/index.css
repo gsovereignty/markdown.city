@@ -946,6 +946,45 @@ input[type="file"] {
   gap: 8px;
 }
 
+.signin-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.signin-tab {
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.signin-tab:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.signin-tab[aria-selected="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 600;
+}
+
+.signin-tab:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.signin-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .signin-block {
   display: flex;
   flex-direction: column;

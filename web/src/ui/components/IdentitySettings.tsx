@@ -5,7 +5,7 @@ import { maskSecret } from "../format";
 import type { WorkerClient } from "../../worker/client";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { Modal } from "./Modal";
-import { QrCode } from "./QrCode";
+import { PairingSharePanel } from "./PairingSharePanel";
 import { QrScanner } from "./QrScanner";
 
 interface IdentitySettingsProps {
@@ -271,7 +271,7 @@ export function IdentitySettings({ client, snapshot, onStatus }: IdentitySetting
             This QR code and payload contain your secret key. Anyone who scans or copies it can read and sync your
             notes. Show it only to your own other device or browser, then close this dialog.
           </p>
-          {qrPayload && <QrCode value={qrPayload} />}
+          {qrPayload && <PairingSharePanel payload={qrPayload} npub={snapshot.npub} />}
           <div className="button-row modal-actions">
             <button
               type="button"
