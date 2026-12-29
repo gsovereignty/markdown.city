@@ -15,6 +15,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import city.markdown.core.AndroidSQLiteStore
+import city.markdown.core.AppUpdater
 import city.markdown.ui.AppRoot
 import city.markdown.ui.AppViewModel
 import city.markdown.ui.DisplayPrefs
@@ -64,6 +65,7 @@ class MainActivity : ComponentActivity() {
                 return AppViewModel(
                     AndroidSQLiteStore(applicationContext, "markdowncity.sqlite"),
                     DisplayPrefs(applicationContext),
+                    AppUpdater(applicationContext),
                 ) as T
             }
         }
@@ -83,5 +85,10 @@ class MainActivity : ComponentActivity() {
                 AppRoot(vm)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.onAppResumed()
     }
 }

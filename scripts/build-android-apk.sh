@@ -22,7 +22,7 @@ if [ -n "${ANDROID_HOME:-}" ]; then
   export PATH="$ANDROID_HOME/platform-tools:$PATH"
 fi
 cd "$ROOT/android"
-./gradlew assembleRelease --console=plain
+./gradlew assembleRelease --console=plain "$@"
 OUT="$ROOT/dist/android"
 mkdir -p "$OUT"
 cp app/build/outputs/apk/release/app-release.apk "$OUT/markdown-city-release.apk"

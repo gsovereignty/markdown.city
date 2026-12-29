@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import city.markdown.core.AndroidSQLiteStore
+import city.markdown.core.AppUpdater
 import city.markdown.core.Note
 import city.markdown.core.NoteHistory
 import city.markdown.core.NoteVersion
@@ -13,14 +14,30 @@ import city.markdown.core.Sidecar
 import city.markdown.core.SyncEngine
 import city.markdown.core.SyncSettings
 import city.markdown.core.SyncSummary
+import city.markdown.core.UpdateRelease
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Startup update prompt state; [None] hides the dialog. */
+sealed interface UpdateUiState {
+    object None : UpdateUiState
+    data class Available(val release: UpdateRelease) : UpdateUiState
+    data class Downloading(val release: UpdateRelease, val progressPercent: Int?) : UpdateUiState
+    data class NeedsPermission(val release: UpdateRelease) : UpdateUiState
+    data class Failed(val release: UpdateRelease, val message: String) : UpdateUiState
+}
 
 class AppViewModel(
     private val store: AndroidSQLiteStore,
     private val prefs: DisplayPrefs,
+    private val updater: AppUpdater,
     private val einkDetected: Boolean = EinkDetector.autoDetect(),
 ) : ViewModel() {
     val engine: SyncEngine
@@ -86,6 +103,11 @@ class AppViewModel(
     /** Explicit publication gate for mc2 sidecars; default off (MC2_SIDECAR_SPEC §7.1). */
     var metaSharingEnabled by mutableStateOf(false)
         private set
+    /** Update prompt shown at startup when a newer APK is published on GitHub Releases. */
+    var updateState by mutableStateOf<UpdateUiState>(UpdateUiState.None)
+        private set
+    private var updateJob: Job? = null
+    private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private sealed class PendingAction {
         object Back : PendingAction()
@@ -108,9 +130,11 @@ class AppViewModel(
         lastSummary = engine.loadLastSync()
         lastSummary?.let { statusMessage = summaryMessage(it) }
         refresh()
+        checkForUpdate()
     }
 
     override fun onCleared() {
+        updateScope.cancel()
         store.close()
     }
 
@@ -567,6 +591,104 @@ class AppViewModel(
             statusMessage = "Import failed: ${e.message}"
             false
         }
+    }
+
+    /** Checks GitHub Releases once per app start; offline or malformed responses stay silent. */
+    fun checkForUpdate() {
+        if (updateState !is UpdateUiState.None) return
+        updateScope.launch {
+            val release = withContext(Dispatchers.IO) {
+                runCatching { updater.fetchLatestRelease() }.getOrNull()
+            } ?: return@launch
+            val available = withContext(Dispatchers.IO) {
+                runCatching { updater.isUpdateAvailable(release) }.getOrDefault(false)
+            }
+            if (available && updateState is UpdateUiState.None) {
+                updateState = UpdateUiState.Available(release)
+            }
+        }
+    }
+
+    /** Downloads the offered release APK and opens the system installer when allowed. */
+    fun downloadUpdate() {
+        val release = when (val state = updateState) {
+            is UpdateUiState.Available -> state.release
+            is UpdateUiState.Failed -> state.release
+            else -> return
+        }
+        updateJob?.cancel()
+        updateState = UpdateUiState.Downloading(release, null)
+        updateJob = updateScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val checkActive: () -> Boolean = { isActive }
+                    updater.downloadApk(
+                        apkUrl = release.apkUrl,
+                        shouldContinue = checkActive,
+                        onProgress = { percent ->
+                            updateScope.launch {
+                                val current = updateState
+                                if (current is UpdateUiState.Downloading &&
+                                    current.release == release &&
+                                    (current.progressPercent == null || percent > current.progressPercent)
+                                ) {
+                                    updateState = current.copy(progressPercent = percent)
+                                }
+                            }
+                        },
+                    )
+                }
+                val canInstall = withContext(Dispatchers.IO) { updater.canInstallPackages() }
+                if (canInstall) {
+                    openInstaller(release)
+                } else {
+                    updateState = UpdateUiState.NeedsPermission(release)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateState = UpdateUiState.Failed(release, e.message ?: "Update failed")
+            }
+        }
+    }
+
+    private suspend fun openInstaller(release: UpdateRelease) {
+        val result = withContext(Dispatchers.IO) { runCatching { updater.launchInstaller() } }
+        result.fold(
+            onSuccess = { updateState = UpdateUiState.None },
+            onFailure = { updateState = UpdateUiState.Failed(release, it.message ?: "Could not open installer") },
+        )
+    }
+
+    /** Opens the system "install unknown apps" screen for this app. */
+    fun openInstallPermissionSettings() {
+        val release = (updateState as? UpdateUiState.NeedsPermission)?.release ?: return
+        try {
+            updater.openInstallPermissionSettings()
+        } catch (e: Exception) {
+            updateState = UpdateUiState.Failed(release, e.message ?: "Could not open settings")
+        }
+    }
+
+    /** Retries installer launch when returning from the install-permission settings screen. */
+    fun onAppResumed() {
+        val state = updateState as? UpdateUiState.NeedsPermission ?: return
+        if (!updater.canInstallPackages()) return
+        updateJob?.cancel()
+        updateJob = updateScope.launch {
+            try {
+                openInstaller(state.release)
+            } catch (e: Exception) {
+                updateState = UpdateUiState.Failed(state.release, e.message ?: "Could not open installer")
+            }
+        }
+    }
+
+    /** Hides the update prompt and cancels an in-flight download. */
+    fun dismissUpdate() {
+        updateState = UpdateUiState.None
+        updateJob?.cancel()
+        updateJob = null
     }
 
     fun relaySummary(): String {

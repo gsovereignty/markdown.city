@@ -34,6 +34,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
@@ -86,12 +87,13 @@ fun AppRoot(vm: AppViewModel) {
     val scope = rememberCoroutineScope()
     val eink = LocalEinkMode.current
     // System Back navigates within the app instead of finishing the activity and losing state.
-    BackHandler(enabled = vm.screen != "list" && !(eink && vm.showUnsavedDialog)) { vm.handleSystemBack() }
+    val einkDialogOpen = eink && (vm.showUnsavedDialog || vm.updateState !is UpdateUiState.None)
+    BackHandler(enabled = vm.screen != "list" && !einkDialogOpen) { vm.handleSystemBack() }
     if (eink) {
-        if (vm.showUnsavedDialog) {
-            EinkUnsavedDialog(vm)
-        } else {
-            when (vm.screen) {
+        when {
+            vm.showUnsavedDialog -> EinkUnsavedDialog(vm)
+            vm.updateState !is UpdateUiState.None -> EinkUpdateDialog(vm)
+            else -> when (vm.screen) {
                 "editor" -> EinkEditorScreen(vm, scope)
                 "history" -> EinkHistoryScreen(vm)
                 "settings" -> EinkSettingsScreen(vm)
@@ -121,7 +123,81 @@ fun AppRoot(vm: AppViewModel) {
                 }
             },
         )
+    } else if (vm.updateState !is UpdateUiState.None) {
+        UpdateDialog(vm)
     }
+}
+
+fun apkSizeSuffix(bytes: Long): String {
+    if (bytes <= 0) return ""
+    return " (%.1f MB)".format(Locale.US, bytes / 1048576.0)
+}
+
+@Composable
+fun UpdateDialog(vm: AppViewModel) {
+    val state = vm.updateState
+    if (state is UpdateUiState.None) return
+    val release = when (state) {
+        is UpdateUiState.Available -> state.release
+        is UpdateUiState.Downloading -> state.release
+        is UpdateUiState.NeedsPermission -> state.release
+        is UpdateUiState.Failed -> state.release
+        UpdateUiState.None -> return
+    }
+    val dismissible = state !is UpdateUiState.Downloading
+    AlertDialog(
+        onDismissRequest = { if (dismissible) vm.dismissUpdate() },
+        modifier = Modifier.testTag("update-dialog"),
+        title = {
+            Text(
+                when (state) {
+                    is UpdateUiState.Available -> "Update available"
+                    is UpdateUiState.Downloading -> "Downloading update"
+                    is UpdateUiState.NeedsPermission -> "Allow app installs"
+                    is UpdateUiState.Failed -> "Update failed"
+                    UpdateUiState.None -> ""
+                }
+            )
+        },
+        text = {
+            Column {
+                when (state) {
+                    is UpdateUiState.Available -> {
+                        Text("Markdown City ${release.tag} is available${apkSizeSuffix(release.apkSizeBytes)}. Download and install the new APK?")
+                    }
+                    is UpdateUiState.Downloading -> {
+                        val pct = state.progressPercent
+                        Text(if (pct == null) "Preparing download of ${release.tag}…" else "Downloading ${release.tag}… $pct%")
+                        if (pct != null) {
+                            Spacer(Modifier.height(12.dp))
+                            LinearProgressIndicator(progress = { pct / 100f }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    is UpdateUiState.NeedsPermission -> {
+                        Text("Android needs permission to install updates from Markdown City. Open Settings, enable \"Install unknown apps\" for Markdown City, then return to the app.")
+                    }
+                    is UpdateUiState.Failed -> {
+                        Text("Could not install ${release.tag}: ${state.message}")
+                    }
+                    UpdateUiState.None -> {}
+                }
+            }
+        },
+        confirmButton = {
+            when (state) {
+                is UpdateUiState.Available -> TextButton(onClick = { vm.downloadUpdate() }, modifier = Modifier.testTag("update-download")) { Text("Download & install") }
+                is UpdateUiState.Downloading -> TextButton(onClick = { vm.dismissUpdate() }, modifier = Modifier.testTag("update-cancel")) { Text("Cancel") }
+                is UpdateUiState.NeedsPermission -> TextButton(onClick = { vm.openInstallPermissionSettings() }, modifier = Modifier.testTag("update-settings")) { Text("Open settings") }
+                is UpdateUiState.Failed -> TextButton(onClick = { vm.downloadUpdate() }, modifier = Modifier.testTag("update-retry")) { Text("Retry") }
+                UpdateUiState.None -> {}
+            }
+        },
+        dismissButton = {
+            if (state is UpdateUiState.Available || state is UpdateUiState.NeedsPermission || state is UpdateUiState.Failed) {
+                TextButton(onClick = { vm.dismissUpdate() }, modifier = Modifier.testTag("update-later")) { Text("Later") }
+            }
+        },
+    )
 }
 
 @Composable

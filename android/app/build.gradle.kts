@@ -4,6 +4,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+fun versionCodeFor(name: String): Int {
+    val match = Regex("""^(\d+)\.(\d+)(?:\.(\d+))?""").find(name.trim().removePrefix("v")) ?: return 1
+    val major = match.groupValues[1].toInt()
+    val minor = match.groupValues[2].toInt()
+    val patch = match.groupValues[3].toIntOrNull() ?: 0
+    return major * 1_000_000 + minor * 10_000 + patch * 100
+}
+
+val appVersionName = providers.gradleProperty("versionName").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.2.0"
+val appVersionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: versionCodeFor(appVersionName)
+
 android {
     namespace = "city.markdown"
     compileSdk = 36
@@ -12,8 +23,8 @@ android {
         applicationId = "city.markdown"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = appVersionCode
+        versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

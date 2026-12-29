@@ -1145,6 +1145,64 @@ fun DisplayModeSectionStandard(vm: AppViewModel) {
     }
 }
 
+/** Full-screen static prompt for a downloadable GitHub Release APK in e-ink mode. */
+@Composable
+fun EinkUpdateDialog(vm: AppViewModel) {
+    val state = vm.updateState
+    if (state is UpdateUiState.None) return
+    val release = when (state) {
+        is UpdateUiState.Available -> state.release
+        is UpdateUiState.Downloading -> state.release
+        is UpdateUiState.NeedsPermission -> state.release
+        is UpdateUiState.Failed -> state.release
+        UpdateUiState.None -> return
+    }
+    val title: String
+    val message: String
+    val actions: List<EinkDialogAction>
+    when (state) {
+        is UpdateUiState.Available -> {
+            title = "Update available"
+            message = "Markdown City ${release.tag} is available${apkSizeSuffix(release.apkSizeBytes)}. Download and install the new APK?"
+            actions = listOf(
+                EinkDialogAction(label = "Download & install", onClick = { vm.downloadUpdate() }, primary = true, testTag = "update-download"),
+                EinkDialogAction(label = "Later", onClick = { vm.dismissUpdate() }, testTag = "update-later"),
+            )
+        }
+        is UpdateUiState.Downloading -> {
+            title = "Downloading update"
+            val pct = state.progressPercent
+            message = if (pct == null) "Preparing download of ${release.tag}…" else "Downloading ${release.tag}… $pct%"
+            actions = listOf(
+                EinkDialogAction(label = "Cancel", onClick = { vm.dismissUpdate() }, testTag = "update-cancel"),
+            )
+        }
+        is UpdateUiState.NeedsPermission -> {
+            title = "Allow app installs"
+            message = "Android needs permission to install updates from Markdown City. Open Settings, enable \"Install unknown apps\" for Markdown City, then return to the app."
+            actions = listOf(
+                EinkDialogAction(label = "Open settings", onClick = { vm.openInstallPermissionSettings() }, primary = true, testTag = "update-settings"),
+                EinkDialogAction(label = "Later", onClick = { vm.dismissUpdate() }, testTag = "update-later"),
+            )
+        }
+        is UpdateUiState.Failed -> {
+            title = "Update failed"
+            message = "Could not install ${release.tag}: ${state.message}"
+            actions = listOf(
+                EinkDialogAction(label = "Retry", onClick = { vm.downloadUpdate() }, primary = true, testTag = "update-retry"),
+                EinkDialogAction(label = "Later", onClick = { vm.dismissUpdate() }, testTag = "update-later"),
+            )
+        }
+        UpdateUiState.None -> return
+    }
+    EinkDialogScreen(
+        title = title,
+        message = message,
+        onBack = { vm.dismissUpdate() },
+        actions = actions,
+    )
+}
+
 /** Full-screen static confirmation dialog for unsaved changes in e-ink mode. */
 @Composable
 fun EinkUnsavedDialog(vm: AppViewModel) {
