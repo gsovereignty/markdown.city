@@ -113,6 +113,50 @@ jobs:
           MC_IOS_DERIVED_DATA: ${{ runner.temp }}/markdown-city-ios
         run: ./scripts/test-ios.sh
 
+  web:
+    name: Web tests, PWA build, and static audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium firefox webkit
+
+      - name: Build E2E PWA and run browser E2E
+        run: |
+          npm run build:e2e
+          npx playwright test
+
+      - name: Build production PWA and audit dist
+        run: |
+          npm run build
+          npm run check:dist
+
+      - name: Upload static web build
+        uses: actions/upload-artifact@v4
+        with:
+          name: markdown-city-web
+          path: web/dist
+          if-no-files-found: error
+
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')

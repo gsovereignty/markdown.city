@@ -1,0 +1,39 @@
+import type { Note, RelayEntry, Sidecar, SyncSummary } from "../types";
+
+export interface AppSnapshot {
+  ready: boolean;
+  seq: number;
+  hasIdentity: boolean;
+  locked: boolean;
+  vaultEnabled: boolean;
+  npub: string;
+  pubkeyHex: string;
+  notes: Note[];
+  metaByNote: Record<string, Sidecar | null>;
+  pendingCount: number;
+  pendingPreviousIdentityCount: number;
+  relayText: string;
+  relayEntries: RelayEntry[];
+  lastSync: SyncSummary | null;
+  metaSharingEnabled: boolean;
+}
+
+export function emptySnapshot(): AppSnapshot {
+  return {
+    ready: false,
+    seq: 0,
+    hasIdentity: false,
+    locked: false,
+    vaultEnabled: false,
+    npub: "",
+    pubkeyHex: "",
+    notes: [],
+    metaByNote: {},
+    pendingCount: 0,
+    pendingPreviousIdentityCount: 0,
+    relayText: "",
+    relayEntries: [],
+    lastSync: null,
+    metaSharingEnabled: false,
+  };
+}
