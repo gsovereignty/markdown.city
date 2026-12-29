@@ -87,12 +87,23 @@ public final class SQLiteStore {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS note_meta(
+            note_id TEXT NOT NULL,
+            op_id TEXT NOT NULL,
+            rumor_id TEXT NOT NULL UNIQUE,
+            content_hash TEXT NOT NULL,
+            sidecar_json TEXT NOT NULL,
+            generated_at INTEGER NOT NULL,
+            device TEXT NOT NULL,
+            PRIMARY KEY(note_id, op_id)
+        );
         CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(deleted, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_processed ON processed_events(event_id);
+        CREATE INDEX IF NOT EXISTS idx_note_meta_lookup ON note_meta(note_id, content_hash);
         """)
-        // Bump schema_version on first creation
-        if try getSetting("schema_version") == nil {
-            try setSetting("schema_version", "1")
+        // Bump schema_version on first creation / migration to mc2 note_meta table
+        if (try getSetting("schema_version")) != "2" {
+            try setSetting("schema_version", "2")
         }
     }
 
@@ -323,6 +334,73 @@ public final class SQLiteStore {
         do {
             _ = try applyOperationLocked(op, rumorId: rumorId)
             try addOutbox(noteId: op.id, opId: op.opId, wrapEventId: wrapId, wrapJson: wrapJson, createdAt: now)
+            try markProcessed(wrapId, at: now)
+            try exec("COMMIT;")
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
+    // MARK: mc2 sidecars (note_meta)
+
+    /// Appends a validated sidecar (idempotent). Returns true if newly inserted. Never touches notes/ops.
+    @discardableResult
+    public func applySidecar(_ sidecar: Sidecar, rumorId: String) throws -> Bool {
+        let ins = try prepare("INSERT OR IGNORE INTO note_meta(note_id,op_id,rumor_id,content_hash,sidecar_json,generated_at,device) VALUES(?,?,?,?,?,?,?)", [sidecar.id, sidecar.opId, rumorId, sidecar.contentHash, sidecar.toJSONString(), sidecar.generatedAt, sidecar.device])
+        defer { finalize(ins) }
+        guard sqlite3_step(ins) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
+        return sqlite3_changes(db) > 0
+    }
+
+    /// Deterministic LWW winner among stored sidecars matching a note's exact content revision.
+    public func sidecar(for noteId: String, contentHash: String) throws -> Sidecar? {
+        let s = try prepare("SELECT sidecar_json FROM note_meta WHERE note_id=? AND content_hash=? ORDER BY generated_at DESC, device DESC, op_id DESC LIMIT 1", [noteId, contentHash])
+        defer { finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { return nil }
+        return try Sidecar.parse(json: columnText(s, 0))
+    }
+
+    /// Sidecar displayed for the current stored note revision (§4.2): none when absent/tombstoned.
+    public func displaySidecar(noteId: String) throws -> Sidecar? {
+        guard let note = try getNote(noteId), !note.deleted else { return nil }
+        return try sidecar(for: noteId, contentHash: Sidecar.contentHash(for: note))
+    }
+
+    public func allSidecars(noteId: String) throws -> [Sidecar] {
+        let s = try prepare("SELECT sidecar_json FROM note_meta WHERE note_id=? ORDER BY generated_at ASC, device ASC, op_id ASC", [noteId])
+        defer { finalize(s) }
+        var out: [Sidecar] = []
+        while sqlite3_step(s) == SQLITE_ROW { out.append(try Sidecar.parse(json: columnText(s, 0))) }
+        return out
+    }
+
+    public func sidecarCount() throws -> Int {
+        let s = try prepare("SELECT COUNT(*) FROM note_meta", [])
+        defer { finalize(s) }
+        if sqlite3_step(s) == SQLITE_ROW { return Int(sqlite3_column_int64(s, 0)) }
+        return 0
+    }
+
+    public func latestSidecarGeneratedAt(noteId: String, contentHash: String) throws -> Int64? {
+        let s = try prepare("SELECT MAX(generated_at) FROM note_meta WHERE note_id=? AND content_hash=?", [noteId, contentHash])
+        defer { finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW, sqlite3_column_type(s, 0) != SQLITE_NULL else { return nil }
+        return sqlite3_column_int64(s, 0)
+    }
+
+    /// Clears the processed-wrap ledger (mc2 rescan / forward-compat repair). Safe: apply is idempotent.
+    public func clearProcessedEvents() throws {
+        try exec("DELETE FROM processed_events;")
+    }
+
+    /// Atomically stores a locally generated sidecar, its wrap outbox row, and marks the wrap processed.
+    public func storeLocalSidecar(sidecar: Sidecar, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Int64) throws {
+        guard let wrapId = wrap.id else { throw StoreError.invalid("wrap without id") }
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            _ = try applySidecar(sidecar, rumorId: rumorId)
+            try addOutbox(noteId: sidecar.id, opId: sidecar.opId, wrapEventId: wrapId, wrapJson: wrapJson, createdAt: now)
             try markProcessed(wrapId, at: now)
             try exec("COMMIT;")
         } catch {

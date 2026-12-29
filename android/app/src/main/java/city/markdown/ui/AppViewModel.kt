@@ -9,6 +9,7 @@ import city.markdown.core.Note
 import city.markdown.core.NoteHistory
 import city.markdown.core.NoteVersion
 import city.markdown.core.RelayStatus
+import city.markdown.core.Sidecar
 import city.markdown.core.SyncEngine
 import city.markdown.core.SyncSettings
 import city.markdown.core.SyncSummary
@@ -79,6 +80,12 @@ class AppViewModel(
         private set
     var importedRelays by mutableStateOf<List<String>>(emptyList())
         private set
+    /** Winning mc2 sidecar (AI summary/keywords) for the selected note's current saved revision. */
+    var selectedMeta by mutableStateOf<Sidecar?>(null)
+        private set
+    /** Explicit publication gate for mc2 sidecars; default off (MC2_SIDECAR_SPEC §7.1). */
+    var metaSharingEnabled by mutableStateOf(false)
+        private set
 
     private sealed class PendingAction {
         object Back : PendingAction()
@@ -97,6 +104,7 @@ class AppViewModel(
         engine = SyncEngine(store, priv)
         relaysText = engine.relayText
         identityNsec = engine.nsec
+        metaSharingEnabled = engine.metaSharingEnabled
         lastSummary = engine.loadLastSync()
         lastSummary?.let { statusMessage = summaryMessage(it) }
         refresh()
@@ -122,6 +130,13 @@ class AppViewModel(
         }
         pendingCount = try { store.outboxPendingCount() } catch (e: Exception) { pendingCount }
         reconcileSelection()
+        refreshSelectedMeta()
+    }
+
+    /** Reloads the displayed sidecar for the selected note (null when absent, stale, or tombstoned). */
+    private fun refreshSelectedMeta() {
+        val id = selectedId
+        selectedMeta = if (id == null) null else try { store.displaySidecar(id) } catch (e: Exception) { null }
     }
 
     /**
@@ -192,6 +207,7 @@ class AppViewModel(
             draftTitle = n.title; draftBody = n.body; draftTags = n.tags.joinToString(", ")
             loadedTitle = draftTitle; loadedBody = draftBody; loadedTags = draftTags
         }
+        refreshSelectedMeta()
     }
 
     fun parsedTags(): List<String> = draftTags.split(",").map { it.trim() }.filter { it.isNotEmpty() }
@@ -406,11 +422,12 @@ class AppViewModel(
     /** One-line summary of a sync result (kept in the status line). */
     fun summaryBase(s: SyncSummary): String {
         val okRelays = s.relays.count { it.reachable }
-        return if (s.published == 0 && okRelays == 0 && s.fetchedEvents == 0) {
-            "Sync failed: no relay reachable. Local notes unaffected."
-        } else {
-            "Synced: published ${s.published}, fetched ${s.fetchedEvents}, applied ${s.appliedOps}, relays $okRelays/${s.relays.size}, pending ${s.pendingRemaining}"
+        if (s.published == 0 && okRelays == 0 && s.fetchedEvents == 0) {
+            return "Sync failed: no relay reachable. Local notes unaffected."
         }
+        var msg = "Synced: published ${s.published}, fetched ${s.fetchedEvents}, applied ${s.appliedOps}, relays $okRelays/${s.relays.size}, pending ${s.pendingRemaining}"
+        if (s.appliedMeta > 0) msg += ", metadata ${s.appliedMeta}"
+        return msg
     }
 
     fun summaryMessage(s: SyncSummary): String {
@@ -462,6 +479,33 @@ class AppViewModel(
                 syncing = false
             }
         }
+    }
+
+    /** Toggles the mc2 sidecar publication gate (default off; update every syncing device first). */
+    fun setMetaSharing(enabled: Boolean) {
+        try {
+            engine.setMetaSharing(enabled)
+            metaSharingEnabled = engine.metaSharingEnabled
+            statusMessage = if (enabled) {
+                "AI metadata sharing enabled. Only use this after all syncing devices are updated."
+            } else {
+                "AI metadata sharing disabled."
+            }
+        } catch (e: Exception) {
+            statusMessage = "AI metadata setting failed: ${e.message}"
+        }
+    }
+
+    /** Clears the processed-wrap ledger and syncs to re-ingest relay history (idempotent). */
+    fun rescanRelayHistory(scope: CoroutineScope) {
+        if (syncing) return
+        try {
+            engine.rescanHistory()
+        } catch (e: Exception) {
+            statusMessage = "Rescan failed: ${e.message}"
+            return
+        }
+        syncNow(scope)
     }
 
     fun saveRelays() {

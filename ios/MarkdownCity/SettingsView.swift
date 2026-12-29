@@ -21,6 +21,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     identityCard
                     relaysCard
+                    metaCard
                     if !model.settingsMessage.isEmpty {
                         Text(model.settingsMessage)
                             .font(.caption)
@@ -203,6 +204,25 @@ struct SettingsView: View {
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
+        }
+        .padding(12)
+        .background(Color(uiColor: .secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var metaCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("AI summaries & metadata")
+                .font(.headline)
+            Toggle("Share AI summaries across devices", isOn: Binding(
+                get: { model.metaSharingEnabled },
+                set: { model.setMetaSharing($0) }
+            ))
+            .accessibilityIdentifier("meta-sharing-toggle")
+            Text("Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. Only enable after every device syncing this identity is updated to a build that supports mc2; older devices are unaffected but may not see the metadata.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
         .background(Color(uiColor: .secondarySystemBackground))

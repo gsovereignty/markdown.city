@@ -29,6 +29,10 @@ public final class AppModel: ObservableObject {
     @Published public var historyVersions: [NoteVersion] = []
     @Published public var historyPreviewOpId: String? = nil
     @Published public var showUnsavedDialog: Bool = false
+    /// Winning mc2 sidecar (AI summary/keywords) for the selected note's current saved revision.
+    @Published public var selectedMeta: Sidecar? = nil
+    /// Explicit publication gate for mc2 sidecars; default off (MC2_SIDECAR_SPEC §7.1).
+    @Published public var metaSharingEnabled: Bool = false
 
     public var historyPreview: NoteVersion? {
         historyPreviewOpId.flatMap { id in historyVersions.first { $0.opId == id } }
@@ -52,6 +56,7 @@ public final class AppModel: ObservableObject {
         engine = try SyncEngine(store: store, identityPriv: priv)
         relaysText = engine.relayText
         identityNsec = engine.nsec
+        metaSharingEnabled = engine.metaSharingEnabled
         lastSync = engine.loadLastSync()
         if let persisted = lastSync { statusMessage = summaryMessage(persisted) }
         refresh()
@@ -75,6 +80,16 @@ public final class AppModel: ObservableObject {
         }
         pendingCount = (try? store.outboxPendingCount()) ?? 0
         reconcileSelection()
+        refreshSelectedMeta()
+    }
+
+    /// Reloads the displayed sidecar for the selected note (null when absent, stale, or tombstoned).
+    private func refreshSelectedMeta() {
+        guard let id = selectedId else {
+            selectedMeta = nil
+            return
+        }
+        selectedMeta = (try? store.displaySidecar(noteId: id)) ?? nil
     }
 
     /// Keeps the editor consistent with the store after refresh/sync: clears the selection if the
@@ -104,6 +119,7 @@ public final class AppModel: ObservableObject {
             loadedTitle = ""
             loadedBody = ""
             loadedTags = ""
+            refreshSelectedMeta()
             return
         }
         draftTitle = n.title
@@ -112,6 +128,7 @@ public final class AppModel: ObservableObject {
         loadedTitle = draftTitle
         loadedBody = draftBody
         loadedTags = draftTags
+        refreshSelectedMeta()
     }
 
     public func selectionChanged() {
@@ -307,7 +324,9 @@ public final class AppModel: ObservableObject {
         if s.published == 0 && okRelays == 0 && s.fetchedEvents == 0 {
             return "Sync failed: no relay reachable. Local notes unaffected."
         }
-        return "Synced: published \(s.published), fetched \(s.fetchedEvents), applied \(s.appliedOps), relays \(okRelays)/\(s.relays.count), pending \(s.pendingRemaining)"
+        var msg = "Synced: published \(s.published), fetched \(s.fetchedEvents), applied \(s.appliedOps), relays \(okRelays)/\(s.relays.count), pending \(s.pendingRemaining)"
+        if s.appliedMeta > 0 { msg += ", metadata \(s.appliedMeta)" }
+        return msg
     }
 
     public func summaryMessage(_ s: SyncSummary) -> String {
@@ -361,6 +380,33 @@ public final class AppModel: ObservableObject {
     public func openSettings() {
         settingsMessage = ""
         showSettings = true
+    }
+
+    /// Toggles the mc2 sidecar publication gate (default off; update every syncing device first).
+    public func setMetaSharing(_ enabled: Bool) {
+        do {
+            try engine.setMetaSharing(enabled)
+            metaSharingEnabled = engine.metaSharingEnabled
+            let msg = enabled
+                ? "AI metadata sharing enabled. Only use this after all syncing devices are updated."
+                : "AI metadata sharing disabled."
+            settingsMessage = msg
+            statusMessage = msg
+        } catch {
+            settingsMessage = "AI metadata setting failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Clears the processed-wrap ledger and syncs to re-ingest relay history (idempotent).
+    public func rescanRelayHistory() {
+        guard !syncing else { return }
+        do {
+            try engine.rescanHistory()
+        } catch {
+            statusMessage = "Rescan failed: \(error.localizedDescription)"
+            return
+        }
+        syncNow()
     }
 
     public func saveRelays() {

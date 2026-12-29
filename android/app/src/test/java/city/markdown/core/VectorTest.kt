@@ -192,11 +192,96 @@ class VectorTest {
 
         // Open the reference wrap produced by nostr-tools
         val refWrap = NostrEvent.parse(wrapRef.toString())!!
-        val opened = GiftWrap.open(refWrap, identityPriv)
+        val opened = GiftWrap.open(refWrap, identityPriv) as OpenedWrap.OpenedOperation
         assertEquals("put", opened.op.op)
         assertEquals("Reference Note", opened.op.title)
         assertEquals(op.id, opened.op.id)
         assertEquals(str(rumorRef, "id"), opened.rumorId)
+    }
+
+    @Test fun mc2ContentHashVectors() {
+        val mc2 = obj(vectors["mc2"]!!)
+        for (pair in arr(mc2, "content_hash")) {
+            val p = pair.jsonArray
+            val triple = p[0].jsonArray
+            val title = triple[0].jsonPrimitive.content
+            val body = triple[1].jsonPrimitive.content
+            val tags = triple[2].jsonArray.map { it.jsonPrimitive.content }
+            assertEquals(p[1].jsonPrimitive.content, Sidecar.contentHash(title, body, tags))
+        }
+    }
+
+    @Test fun mc2ReferenceSidecarWrapMatchesExactly() {
+        val mc2 = obj(vectors["mc2"]!!)
+        val ref = obj(mc2["sidecar_reference"]!!)
+        val sidecar = Sidecar.parse(obj(ref["sidecar"]!!).toString())
+        val identityPriv = Hex.decode(str(ref, "identity_priv_hex"))!!
+        val identityPub = str(ref, "identity_pub_hex")
+        val rumorRef = obj(ref["rumor"]!!)
+        val sealRef = obj(ref["seal"]!!)
+        val wrapRef = obj(ref["wrap"]!!)
+        val built = GiftWrap.buildDeterministicSidecarWrap(
+            sidecar = sidecar,
+            identityPriv = identityPriv,
+            identityPubHex = identityPub,
+            wrapPriv = Hex.decode(str(ref, "wrap_priv_hex"))!!,
+            sealCreatedAt = lng(sealRef, "created_at"),
+            wrapCreatedAt = lng(wrapRef, "created_at"),
+            sealNonce = Hex.decode(str(ref, "seal_nonce_hex"))!!,
+            wrapNonce = Hex.decode(str(ref, "wrap_nonce_hex"))!!,
+        )
+        assertEquals(sidecar.toJsonString(), str(rumorRef, "content"))
+        assertEquals(sidecar.toJsonString(), built.rumor.content)
+        assertEquals(str(rumorRef, "id"), built.rumor.id)
+        assertEquals(identityPub, built.seal.pubkey)
+        assertEquals(str(sealRef, "id"), built.seal.id)
+        assertEquals(str(sealRef, "content"), built.seal.content)
+        assertEquals(str(sealRef, "sig"), built.seal.sig)
+        assertEquals(str(wrapRef, "id"), built.wrap.id)
+        assertEquals(str(wrapRef, "content"), built.wrap.content)
+        assertEquals(str(wrapRef, "sig"), built.wrap.sig)
+        assertEquals(wrapRef.toString(), built.wrap.signedJson().let { NostrEvent.parse(it)!!.signedJson() })
+        val opened = GiftWrap.open(NostrEvent.parse(wrapRef.toString())!!, identityPriv)
+        assertTrue(opened is OpenedWrap.OpenedSidecar)
+        val os = opened as OpenedWrap.OpenedSidecar
+        assertEquals(sidecar, os.sidecar)
+        assertEquals(str(rumorRef, "id"), os.rumorId)
+    }
+
+    @Test fun mc2MergeOrderVectors() {
+        val mc2 = obj(vectors["mc2"]!!)
+        fun key(o: JsonObject): Sidecar = Sidecar(
+            id = "0b6f0c0e-7a1e-4f1a-9a57-0e7a9f1e2b10",
+            contentHash = "0".repeat(64),
+            summary = "s",
+            keywords = emptyList(),
+            model = "m",
+            generatedAt = lng(o, "generated_at"),
+            device = str(o, "device"),
+            opId = str(o, "op_id"),
+        )
+        for (mEl in arr(mc2, "merge_order")) {
+            val m = obj(mEl)
+            val a = key(obj(m["a"]!!))
+            val b = key(obj(m["b"]!!))
+            val winner = if (Sidecar.compare(a, b) >= 0) "A" else "B"
+            assertEquals(str(m, "name"), str(m, "winner"), winner)
+        }
+    }
+
+    @Test fun mc2ValidationVectors() {
+        val mc2 = obj(vectors["mc2"]!!)
+        for (vEl in arr(mc2, "validation")) {
+            val v = obj(vEl)
+            val valid = (v["valid"] as JsonPrimitive).booleanOrNull
+            val ok = try {
+                Sidecar.parse(str(v, "sidecar_json"))
+                true
+            } catch (e: Exception) {
+                false
+            }
+            assertEquals(str(v, "name"), valid, ok)
+        }
     }
 
     private fun sha256Hex(s: String): String = Hex.encode(Crypto.sha256(s.toByteArray()))
@@ -439,7 +524,7 @@ class VectorTest {
             assertFalse(decodedText.contains(secretTitle))
         }
         // wraps decrypt back to original operations
-        val opens = wraps.map { GiftWrap.open(NostrEvent.parse(it.wrapJson)!!, identity).op }
+        val opens = wraps.map { (GiftWrap.open(NostrEvent.parse(it.wrapJson)!!, identity) as OpenedWrap.OpenedOperation).op }
         assertEquals(secretTitle, opens[0].title)
         assertEquals("$secretBody more", opens[1].body)
         assertEquals("delete", opens[2].op)

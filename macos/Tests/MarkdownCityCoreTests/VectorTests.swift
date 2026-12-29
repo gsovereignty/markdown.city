@@ -165,9 +165,112 @@ final class VectorTests: XCTestCase {
         let refWrapJson = String(data: try JSONSerialization.data(withJSONObject: wrapRef, options: []), encoding: .utf8)!
         let refWrap = NostrEvent.parse(json: refWrapJson)!
         let opened = try GiftWrap.open(wrap: refWrap, identityPriv: identityPriv)
-        XCTAssertEqual(opened.op.op, "put")
-        XCTAssertEqual(opened.op.title, "Reference Note")
-        XCTAssertEqual(opened.op.id, op.id)
-        XCTAssertEqual(opened.rumorId, rumorRef["id"] as! String)
+        guard case .operation(let openedOp, let rumorId) = opened else { return XCTFail("expected mc1 operation, got \(opened)") }
+        XCTAssertEqual(openedOp.op, "put")
+        XCTAssertEqual(openedOp.title, "Reference Note")
+        XCTAssertEqual(openedOp.id, op.id)
+        XCTAssertEqual(rumorId, rumorRef["id"] as! String)
+    }
+
+    private var mc2: [String: Any] { Self.vectors["mc2"] as! [String: Any] }
+
+    func testMc2ContentHashVectors() {
+        let list = mc2["content_hash"] as! [Any]
+        XCTAssertGreaterThanOrEqual(list.count, 3)
+        for entry in list {
+            let pair = entry as! [Any]
+            let input = pair[0] as! [Any]
+            let title = input[0] as! String
+            let body = input[1] as! String
+            let tags = input[2] as! [String]
+            XCTAssertEqual(Sidecar.contentHash(title: title, body: body, tags: tags), pair[1] as! String, "content_hash for \(title)")
+        }
+    }
+
+    func testMc2ReferenceSidecarWrapMatchesExactly() throws {
+        let ref = mc2["sidecar_reference"] as! [String: Any]
+        let rumorRef = ref["rumor"] as! [String: Any]
+        let sealRef = ref["seal"] as! [String: Any]
+        let wrapRef = ref["wrap"] as! [String: Any]
+        let sidecarJson = rumorRef["content"] as! String
+        let sidecar = try Sidecar.parse(json: sidecarJson)
+        XCTAssertEqual(sidecar.toJSONString(), sidecarJson)
+        XCTAssertEqual(rumorRef["kind"] as? Int, 30078)
+        XCTAssertEqual(rumorRef["tags"] as? [[String]], [["d", "meta:" + sidecar.id], ["v", "mc2"]])
+
+        let identityPriv = Hex.decode(ref["identity_priv_hex"] as! String)!
+        let identityPub = ref["identity_pub_hex"] as! String
+        let wrapPriv = Hex.decode(ref["wrap_priv_hex"] as! String)!
+        let built = try GiftWrap.buildDeterministicSidecarWrap(
+            sidecar: sidecar,
+            identityPriv: identityPriv,
+            identityPubHex: identityPub,
+            wrapPriv: wrapPriv,
+            sealCreatedAt: (sealRef["created_at"] as! NSNumber).int64Value,
+            wrapCreatedAt: (wrapRef["created_at"] as! NSNumber).int64Value,
+            sealNonce: Hex.decode(ref["seal_nonce_hex"] as! String)!,
+            wrapNonce: Hex.decode(ref["wrap_nonce_hex"] as! String)!
+        )
+        XCTAssertEqual(built.rumor.id!, rumorRef["id"] as! String)
+        XCTAssertEqual(built.rumor.createdAt, (sidecar.generatedAt) / 1000)
+        XCTAssertEqual(built.seal.pubkey, identityPub)
+        XCTAssertEqual(sealRef["pubkey"] as! String, identityPub)
+        XCTAssertEqual(built.seal.id!, sealRef["id"] as! String)
+        XCTAssertEqual(built.seal.content, sealRef["content"] as! String)
+        XCTAssertEqual(built.seal.sig!, sealRef["sig"] as! String)
+        XCTAssertEqual(built.wrap.id!, wrapRef["id"] as! String)
+        XCTAssertEqual(built.wrap.content, wrapRef["content"] as! String)
+        XCTAssertEqual(built.wrap.sig!, wrapRef["sig"] as! String)
+        XCTAssertEqual(built.wrap.signedJSON(), NostrEvent.parse(json: built.wrap.signedJSON())!.signedJSON())
+
+        let refWrapJson = String(data: try JSONSerialization.data(withJSONObject: wrapRef, options: []), encoding: .utf8)!
+        let refWrap = NostrEvent.parse(json: refWrapJson)!
+        let opened = try GiftWrap.open(wrap: refWrap, identityPriv: identityPriv)
+        guard case .sidecar(let openedSidecar, let rumorId) = opened else { return XCTFail("expected mc2 sidecar, got \(opened)") }
+        XCTAssertEqual(openedSidecar, sidecar)
+        XCTAssertEqual(rumorId, rumorRef["id"] as! String)
+    }
+
+    func testMc2MergeOrderVectors() {
+        let cases = mc2["merge_order"] as! [[String: Any]]
+        XCTAssertGreaterThanOrEqual(cases.count, 4)
+        func sidecar(_ key: [String: Any]) -> Sidecar {
+            Sidecar(
+                id: "0b6f0c0e-7a1e-4f1a-9a57-0e7a9f1e2b10",
+                contentHash: String(repeating: "0", count: 64),
+                summary: "s",
+                keywords: [],
+                model: "m",
+                generatedAt: (key["generated_at"] as! NSNumber).int64Value,
+                device: key["device"] as! String,
+                opId: key["op_id"] as! String
+            )
+        }
+        for v in cases {
+            let a = sidecar(v["a"] as! [String: Any])
+            let b = sidecar(v["b"] as! [String: Any])
+            let winner = Sidecar.compare(a, b) >= 0 ? "A" : "B"
+            XCTAssertEqual(winner, v["winner"] as! String, v["name"] as! String)
+        }
+    }
+
+    func testMc2ValidationVectors() {
+        let cases = mc2["validation"] as! [[String: Any]]
+        var sawValid = false
+        var sawInvalid = false
+        for v in cases {
+            let name = v["name"] as! String
+            let json = v["sidecar_json"] as! String
+            let valid = v["valid"] as! Bool
+            if valid {
+                sawValid = true
+                XCTAssertNoThrow(try Sidecar.parse(json: json), name)
+            } else {
+                sawInvalid = true
+                XCTAssertThrowsError(try Sidecar.parse(json: json), name)
+            }
+        }
+        XCTAssertTrue(sawValid)
+        XCTAssertTrue(sawInvalid)
     }
 }

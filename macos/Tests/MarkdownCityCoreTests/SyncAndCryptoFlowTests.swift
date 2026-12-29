@@ -283,10 +283,14 @@ final class SyncAndCryptoFlowTests: XCTestCase {
             XCTAssertTrue(labelIsBase64(ev.content))
         }
         // The same wraps decrypt back to the original operations
-        let opened = try wraps.map { try GiftWrap.open(wrap: NostrEvent.parse(json: $0.wrapJson)!, identityPriv: identity).op }
-        XCTAssertEqual(opened[0].title, secretTitle)
-        XCTAssertEqual(opened[1].body, secretBody + " more")
-        XCTAssertEqual(opened[2].op, "delete")
+        let opened = try wraps.map { try GiftWrap.open(wrap: NostrEvent.parse(json: $0.wrapJson)!, identityPriv: identity) }
+        let ops: [MarkdownCityCore.Operation] = try opened.map { result in
+            guard case .operation(let op, _) = result else { throw StoreError.invalid("expected operation") }
+            return op
+        }
+        XCTAssertEqual(ops[0].title, secretTitle)
+        XCTAssertEqual(ops[1].body, secretBody + " more")
+        XCTAssertEqual(ops[2].op, "delete")
     }
 
     private func labelIsBase64(_ s: String) -> Bool {
@@ -431,6 +435,261 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         XCTAssertNil(a.loadLastSync())
         try a.store.setSetting(SyncEngine.lastSyncSettingKey, "{\"startedAt\":1,\"finishedAt\":2,\"relays\":\"oops\"}")
         XCTAssertNil(a.loadLastSync())
+    }
+
+
+    // MARK: mc2 sidecar tests
+
+    private func customWrap(identityPriv: [UInt8], identityPubHex: String, tags: [[String]], content: String, createdAt: Int64 = 1_766_700_000) throws -> NostrEvent {
+        let (_, rumorJson) = GiftWrap.makeUnsignedRumor(pubkeyHex: identityPubHex, createdAt: createdAt, tags: tags, content: content)
+        let seal = try GiftWrap.makeSeal(rumorJson: rumorJson, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: createdAt - 100, nonce: Hex.randomBytes(32))
+        var wrapPriv = Hex.randomBytes(32)
+        while !Secp256k1.isValidPrivateKey(wrapPriv) { wrapPriv = Hex.randomBytes(32) }
+        return try GiftWrap.makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: createdAt - 200, nonce: Hex.randomBytes(32))
+    }
+
+    func testSidecarPublishGateNormalizationAndDisplay() throws {
+        let identity = SyncEngine.newIdentity()
+        let a = try makeEngine(try tmpDir("mc2-gate"), identity: identity)
+        let note = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
+        XCTAssertFalse(a.metaSharingEnabled)
+        XCTAssertEqual(try a.store.displaySidecar(noteId: note.id), nil)
+        XCTAssertThrowsError(try a.publishSidecar(noteId: note.id, summary: "x", keywords: ["k"], model: "m"))
+        XCTAssertEqual(try a.store.sidecarCount(), 0)
+
+        try a.setMetaSharing(true)
+        XCTAssertTrue(a.metaSharingEnabled)
+        let longSummary = "  " + String(repeating: "é", count: 600) + "  "
+        let rawKeywords = [" todo ", "todo", "", "   ", "milk", "line\nbreak", String(repeating: "k", count: 60)] + (0..<20).map { "extra\($0)" }
+        let s = try a.publishSidecar(noteId: note.id, summary: longSummary, keywords: rawKeywords, model: "  test-model#1  ")
+        XCTAssertEqual(s.model, "test-model#1")
+        XCTAssertLessThanOrEqual(s.summary.utf8.count, 1024)
+        XCTAssertFalse(s.summary.isEmpty)
+        XCTAssertEqual(s.contentHash, Sidecar.contentHash(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"]))
+        XCTAssertEqual(s.id, note.id)
+        XCTAssertEqual(s.device, a.deviceId)
+        XCTAssertEqual(s.keywords.count, 12)
+        XCTAssertEqual(Array(s.keywords.prefix(5)), ["todo", "milk", "linebreak", String(repeating: "k", count: 48), "extra0"])
+        XCTAssertTrue(Sidecar.isValidKeyword(s.keywords[3]))
+        XCTAssertEqual(try a.store.sidecarCount(), 1)
+        XCTAssertEqual(try a.store.outboxPendingCount(), 2)
+        let entry = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == s.opId })
+        XCTAssertEqual(entry.noteId, note.id)
+        XCTAssertEqual(try a.store.displaySidecar(noteId: note.id), s)
+        XCTAssertEqual(try a.store.opCount(), 1)
+        XCTAssertEqual(try a.store.getNote(note.id)!.title, "Groceries")
+
+        let s2 = try a.publishSidecar(noteId: note.id, summary: "Second summary", keywords: ["k"], model: "m2")
+        XCTAssertGreaterThan(s2.generatedAt, s.generatedAt)
+        XCTAssertEqual(try a.store.displaySidecar(noteId: note.id), s2)
+        XCTAssertEqual(try a.store.allSidecars(noteId: note.id).count, 2)
+        XCTAssertNil(try a.store.displaySidecar(noteId: "00000000-0000-4000-8000-000000000000"))
+        XCTAssertThrowsError(try a.publishSidecar(noteId: note.id, summary: " \n\t ", keywords: [], model: "m"))
+    }
+
+    func testSidecarIngestMergeStaleDeleteAndRestore() throws {
+        let identity = SyncEngine.newIdentity()
+        let a = try makeEngine(try tmpDir("mc2-merge-a"), identity: identity)
+        let b = try makeEngine(try tmpDir("mc2-merge-b"), identity: identity)
+        let n = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
+        let createWrap = try a.store.pendingOutbox()[0].wrapJson
+        guard case .applied = b.ingest(wrapJson: createWrap) else { return XCTFail("create ingest") }
+        try a.setMetaSharing(true); try b.setMetaSharing(true)
+
+        a.now = { 1_766_700_050_000 }
+        b.now = { 1_766_700_050_000 }
+        let sa = try a.publishSidecar(noteId: n.id, summary: "From A", keywords: ["a"], model: "model-a")
+        let sb = try b.publishSidecar(noteId: n.id, summary: "From B", keywords: ["b"], model: "model-b")
+        XCTAssertEqual(sa.generatedAt, sb.generatedAt)
+        let wrapA = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == sa.opId }).wrapJson
+        let wrapB = try XCTUnwrap(try b.store.pendingOutbox().first { $0.opId == sb.opId }).wrapJson
+        guard case .appliedMeta(let metaNoteId, let metaOpId) = b.ingest(wrapJson: wrapA) else { return XCTFail("expected appliedMeta") }
+        XCTAssertEqual(metaNoteId, n.id)
+        XCTAssertEqual(metaOpId, sa.opId)
+        guard case .appliedMeta = a.ingest(wrapJson: wrapB) else { return XCTFail("expected appliedMeta") }
+        let expectedWinner = Sidecar.compare(sa, sb) >= 0 ? sa : sb
+        XCTAssertEqual(try a.store.displaySidecar(noteId: n.id), expectedWinner)
+        XCTAssertEqual(try b.store.displaySidecar(noteId: n.id), expectedWinner)
+        XCTAssertEqual(b.ingest(wrapJson: wrapA), .duplicate)
+        XCTAssertEqual(try b.store.sidecarCount(), 2)
+        XCTAssertEqual(try b.store.opCount(), 1)
+        XCTAssertEqual(try b.store.getNote(n.id)!.title, "Groceries")
+
+        b.now = { 1_766_700_060_000 }
+        let edited = try b.updateNote(id: n.id, title: "Groceries v2", body: "new body", tags: ["todo"])
+        XCTAssertNil(try b.store.displaySidecar(noteId: n.id))
+        let editWrap = try XCTUnwrap(try b.store.pendingOutbox().first { $0.opId == edited.winOpId }).wrapJson
+        guard case .applied = a.ingest(wrapJson: editWrap) else { return XCTFail("edit ingest") }
+        XCTAssertNil(try a.store.displaySidecar(noteId: n.id))
+        XCTAssertEqual(try a.store.sidecarCount(), 2)
+
+        let c = try makeEngine(try tmpDir("mc2-merge-c"), identity: identity)
+        guard case .applied = c.ingest(wrapJson: createWrap) else { return XCTFail("create c") }
+        guard case .applied = c.ingest(wrapJson: editWrap) else { return XCTFail("edit c") }
+        guard case .appliedMeta = c.ingest(wrapJson: wrapA) else { return XCTFail("stale sidecar stored") }
+        XCTAssertNil(try c.store.displaySidecar(noteId: n.id))
+        c.now = { 1_766_700_070_000 }
+        _ = try c.updateNote(id: n.id, title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
+        XCTAssertEqual(try c.store.displaySidecar(noteId: n.id), sa)
+
+        c.now = { 1_766_700_080_000 }
+        XCTAssertTrue(try c.deleteNote(id: n.id))
+        XCTAssertNil(try c.store.displaySidecar(noteId: n.id))
+        XCTAssertEqual(try c.store.sidecarCount(), 1)
+        let revived = MarkdownCityCore.Operation(op: "put", id: n.id, title: "Groceries", body: "# List\n\n- milk", tags: ["todo"], createdAt: 1_766_700_000_000, updatedAt: 1_766_700_090_000, device: c.deviceId, opId: Operation.randomOpId())
+        _ = try c.store.applyOperation(revived, rumorId: Operation.randomOpId())
+        XCTAssertEqual(try c.store.displaySidecar(noteId: n.id), sa)
+    }
+
+    func testSidecarSyncPublishesFetchesAndCountsMetadata() async throws {
+        let identity = SyncEngine.newIdentity()
+        let a = try makeEngine(try tmpDir("mc2-sync-a"), identity: identity)
+        let b = try makeEngine(try tmpDir("mc2-sync-b"), identity: identity)
+        try a.setRelays(["wss://relay.example"])
+        try b.setRelays(["wss://relay.example"])
+        try a.setMetaSharing(true)
+        let n = try a.createNote(title: "Groceries", body: "milk", tags: ["todo"])
+        let s = try a.publishSidecar(noteId: n.id, summary: "Sync summary", keywords: ["milk"], model: "test#1")
+        XCTAssertEqual(try a.store.outboxPendingCount(), 2)
+        let transport = FakeRelayTransport()
+        let sumA = await a.sync(client: transport)
+        XCTAssertEqual(sumA.published, 2)
+        let sumB = await b.sync(client: transport)
+        XCTAssertEqual(sumB.appliedOps, 1)
+        XCTAssertEqual(sumB.appliedMeta, 1)
+        XCTAssertEqual(sumB.published, 0)
+        XCTAssertEqual(try b.store.getNote(n.id)!.title, "Groceries")
+        XCTAssertEqual(try b.store.displaySidecar(noteId: n.id), s)
+        XCTAssertEqual(b.loadLastSync(), sumB)
+        XCTAssertEqual(b.loadLastSync()?.appliedMeta, 1)
+        let sumB2 = await b.sync(client: transport)
+        XCTAssertEqual(sumB2.appliedOps, 0)
+        XCTAssertEqual(sumB2.appliedMeta, 0)
+        XCTAssertEqual(sumB2.duplicates, 2)
+    }
+
+    func testUnsupportedVersionDeferredAndRescanRepairsPoisonedSidecar() throws {
+        let identity = SyncEngine.newIdentity()
+        let a = try makeEngine(try tmpDir("mc2-compat-a"), identity: identity)
+        try a.setMetaSharing(true)
+        let n = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
+        let createWrapJson = try a.store.pendingOutbox()[0].wrapJson
+        let s = try a.publishSidecar(noteId: n.id, summary: "Compat summary", keywords: ["compat"], model: "test#1")
+        let sidecarWrapJson = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == s.opId }).wrapJson
+        let sidecarWrap = NostrEvent.parse(json: sidecarWrapJson)!
+        let sidecarWrapId = sidecarWrap.id!
+
+        let b = try makeEngine(try tmpDir("mc2-compat-b"), identity: identity)
+        let future = try customWrap(identityPriv: identity, identityPubHex: a.identityPubHex, tags: [["d", "meta:" + n.id], ["v", "mc9"]], content: "{}")
+        guard case .unsupported(let version) = b.ingest(wrap: future) else { return XCTFail("expected unsupported") }
+        XCTAssertEqual(version, "mc9")
+        XCTAssertFalse(try b.store.isProcessed(future.id!))
+        XCTAssertEqual(try b.listNotes().count, 0)
+        XCTAssertEqual(try b.store.sidecarCount(), 0)
+        let noVersion = try customWrap(identityPriv: identity, identityPubHex: a.identityPubHex, tags: [["d", "meta:" + n.id]], content: "{}")
+        guard case .unsupported(let nilVersion) = b.ingest(wrap: noVersion) else { return XCTFail("expected unsupported missing version") }
+        XCTAssertNil(nilVersion)
+        XCTAssertFalse(try b.store.isProcessed(noVersion.id!))
+        let wrongD = try customWrap(identityPriv: identity, identityPubHex: a.identityPubHex, tags: [["d", "note:" + n.id], ["v", "mc2"]], content: sidecarJsonFor(noteId: n.id, summary: "Bad tag"))
+        guard case .invalid = b.ingest(wrap: wrongD) else { return XCTFail("expected invalid wrong d-tag") }
+        XCTAssertTrue(try b.store.isProcessed(wrongD.id!))
+        XCTAssertEqual(try b.store.sidecarCount(), 0)
+
+        let dir = try tmpDir("mc2-rescan-migration")
+        let store = try SQLiteStore(path: dir + "/store.sqlite")
+        try store.setSetting("identity_nsec", Hex.encode(identity))
+        let priv = try SyncEngine.loadOrCreateIdentity(store: store)
+        try store.markProcessed(sidecarWrapId, at: 1)
+        XCTAssertTrue(try store.isProcessed(sidecarWrapId))
+        let migrated = try SyncEngine(store: store, identityPriv: priv)
+        XCTAssertFalse(try store.isProcessed(sidecarWrapId))
+        XCTAssertEqual(try store.getSetting(SyncEngine.rescanSettingKey), "1")
+        guard case .applied = migrated.ingest(wrapJson: createWrapJson) else { return XCTFail("note ingest after migration") }
+        guard case .appliedMeta = migrated.ingest(wrapJson: sidecarWrapJson) else { return XCTFail("sidecar ingest after migration") }
+        XCTAssertEqual(try store.displaySidecar(noteId: n.id)?.summary, "Compat summary")
+
+        let d = try makeEngine(try tmpDir("mc2-rescan-manual"), identity: identity)
+        let createOutcome = d.ingest(wrapJson: createWrapJson)
+        guard case .applied(let appliedId, let appliedOp, let resurrected) = createOutcome else { return XCTFail("create d") }
+        XCTAssertEqual(appliedId, n.id)
+        XCTAssertEqual(appliedOp, "put")
+        XCTAssertFalse(resurrected)
+        try d.store.markProcessed(sidecarWrapId, at: 1)
+        try d.rescanHistory()
+        XCTAssertFalse(try d.store.isProcessed(sidecarWrapId))
+        XCTAssertEqual(d.ingest(wrapJson: createWrapJson), .duplicate)
+        XCTAssertEqual(try d.store.getNote(n.id)!.title, "Groceries")
+        guard case .appliedMeta = d.ingest(wrapJson: sidecarWrapJson) else { return XCTFail("sidecar ingest after manual rescan") }
+        XCTAssertEqual(try d.store.displaySidecar(noteId: n.id)?.summary, "Compat summary")
+    }
+
+    func testRescanSyncLeavesNotesIdenticalWithoutResurrection() async throws {
+        let identity = SyncEngine.newIdentity()
+        let a = try makeEngine(try tmpDir("mc2-rescan-sync-a"), identity: identity)
+        try a.setRelays(["wss://relay.example"])
+        try a.setMetaSharing(true)
+        let n = try a.createNote(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
+        let createWrap = try a.store.pendingOutbox()[0].wrapJson
+        let s = try a.publishSidecar(noteId: n.id, summary: "Rescan summary", keywords: ["rescan"], model: "test#1")
+        let sidecarWrap = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == s.opId }).wrapJson
+        let sidecarWrapId = NostrEvent.parse(json: sidecarWrap)!.id!
+
+        let transport = FakeRelayTransport()
+        _ = try await transport.publish(eventJson: createWrap, to: "wss://relay.example")
+        _ = try await transport.publish(eventJson: sidecarWrap, to: "wss://relay.example")
+
+        let b = try makeEngine(try tmpDir("mc2-rescan-sync-b"), identity: identity)
+        try b.setRelays(["wss://relay.example"])
+        guard case .applied = b.ingest(wrapJson: createWrap) else { return XCTFail("create ingest") }
+        try b.store.markProcessed(sidecarWrapId, at: 1)
+        XCTAssertTrue(try b.store.isProcessed(sidecarWrapId))
+        let beforeNote = try XCTUnwrap(try b.store.getNote(n.id))
+
+        try b.rescanHistory()
+        let summary = await b.sync(client: transport)
+        XCTAssertEqual(summary.appliedOps, 0)
+        XCTAssertEqual(summary.appliedMeta, 1)
+        XCTAssertTrue(summary.resurrectedTitles.isEmpty)
+        XCTAssertEqual(summary.invalid, 0)
+        XCTAssertEqual(try b.store.getNote(n.id), beforeNote)
+        XCTAssertEqual(try b.store.displaySidecar(noteId: n.id)?.summary, "Rescan summary")
+        XCTAssertEqual(try b.store.opCount(), 1)
+    }
+
+    private func sidecarJsonFor(noteId: String, summary: String) -> String {
+        let hash = Sidecar.contentHash(title: "Groceries", body: "# List\n\n- milk", tags: ["todo"])
+        return Sidecar(id: noteId, contentHash: hash, summary: summary, keywords: ["x"], model: "m#1", generatedAt: 1_766_700_000_000, device: "11111111-2222-4333-8444-555555555555", opId: "aabbccddeeff00112233445566778899").toJSONString()
+    }
+
+    func testSidecarNoPlaintextLeakAndIsAdvisory() throws {
+        let identity = SyncEngine.newIdentity()
+        let a = try makeEngine(try tmpDir("mc2-leak"), identity: identity)
+        try a.setMetaSharing(true)
+        let secretTitle = "TITLE-LEAK-CANARY-mc2"
+        let n = try a.createNote(title: secretTitle, body: "body", tags: ["usertag"])
+        let summaryCanary = "SUMMARY-CANARY-77a1"
+        let keywordCanary = "KEYWORD-CANARY-88b2"
+        let modelCanary = "MODEL-CANARY-99c3"
+        let s = try a.publishSidecar(noteId: n.id, summary: "\(summaryCanary) note summary", keywords: [keywordCanary], model: modelCanary)
+        let entry = try XCTUnwrap(try a.store.pendingOutbox().first { $0.opId == s.opId })
+        let raw = entry.wrapJson
+        for canary in [summaryCanary, keywordCanary, modelCanary, secretTitle, n.id, "meta:" + n.id, "\"mc2\"", "\"meta\"", "summary", "keywords"] {
+            XCTAssertFalse(raw.contains(canary), "leaked canary '\(canary)' in sidecar wrap: \(raw)")
+        }
+        let dict = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as! [String: Any]
+        XCTAssertEqual(Set(dict.keys), Set(["kind", "pubkey", "created_at", "tags", "content", "id", "sig"]))
+        XCTAssertEqual(dict["kind"] as? Int, 1059)
+        XCTAssertEqual(dict["tags"] as? [[String]], [["p", a.identityPubHex]])
+        let ev = NostrEvent.parse(json: raw)!
+        XCTAssertTrue(ev.verify())
+        let opened = try GiftWrap.open(wrap: ev, identityPriv: identity)
+        guard case .sidecar(let openedSidecar, _) = opened else { return XCTFail("expected sidecar") }
+        XCTAssertEqual(openedSidecar, s)
+        XCTAssertEqual(try a.store.opCount(), 1)
+        let stored = try a.store.getNote(n.id)!
+        XCTAssertEqual(stored.title, secretTitle)
+        XCTAssertEqual(stored.tags, ["usertag"])
+        XCTAssertEqual(try a.store.displaySidecar(noteId: n.id), s)
     }
 }
 

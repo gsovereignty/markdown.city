@@ -34,7 +34,7 @@ enum CLI {
 
     static func run(_ args: [String]) {
         guard let cmd = args.first else {
-            print("usage: --cli <create|update|delete|list|get|search|sync|identity|import-identity|pair-qr|import-qr|set-relays|relay-entries|relays|dump-outbox|ingest|stats> [--db path] ...")
+            print("usage: --cli <create|update|delete|list|get|search|sync|identity|import-identity|pair-qr|import-qr|set-relays|relay-entries|relays|dump-outbox|ingest|stats|set-meta-sharing|meta-put|meta-get|rescan> [--db path] ...")
             return
         }
         do {
@@ -88,7 +88,7 @@ enum CLI {
                 }
                 let resurrectedJson = "[" + summary.resurrectedTitles.map { JsonUtil.escape($0) }.joined(separator: ",") + "]"
                 let replacedJson = "[" + (summary.replacedRelays ?? []).map { "{\"old\":\(JsonUtil.escape($0.old)),\"new\":\(JsonUtil.escape($0.new))}" }.joined(separator: ",") + "]"
-                let prefix = "{\"published\":\(summary.published),\"pending_remaining\":\(summary.pendingRemaining),\"fetched_events\":\(summary.fetchedEvents),\"applied_ops\":\(summary.appliedOps),\"resurrected\":\(resurrectedJson),\"duplicates\":\(summary.duplicates),\"invalid\":\(summary.invalid),\"replaced_relays\":\(replacedJson),\"relays\":["
+                let prefix = "{\"published\":\(summary.published),\"pending_remaining\":\(summary.pendingRemaining),\"fetched_events\":\(summary.fetchedEvents),\"applied_ops\":\(summary.appliedOps),\"applied_meta\":\(summary.appliedMeta),\"resurrected\":\(resurrectedJson),\"duplicates\":\(summary.duplicates),\"invalid\":\(summary.invalid),\"replaced_relays\":\(replacedJson),\"relays\":["
                 print(prefix + relaysJson.joined(separator: ",") + "]}")
             case "identity":
                 let (engine, _) = try makeEngine(args)
@@ -133,15 +133,51 @@ enum CLI {
                 let outcome = engine.ingest(wrapJson: ev)
                 switch outcome {
                 case .applied(let noteId, let op, let resurrected): print("{\"outcome\":\"applied\",\"note_id\":\(JsonUtil.escape(noteId)),\"op\":\(JsonUtil.escape(op)),\"resurrected\":\(resurrected ? "true" : "false")}")
+                case .appliedMeta(let noteId, let opId): print("{\"outcome\":\"applied_meta\",\"note_id\":\(JsonUtil.escape(noteId)),\"op_id\":\(JsonUtil.escape(opId))}")
                 case .duplicate: print("{\"outcome\":\"duplicate\"}")
+                case .unsupported(let version):
+                    let v = version.map { JsonUtil.escape($0) } ?? "null"
+                    print("{\"outcome\":\"unsupported\",\"version\":\(v)}")
                 case .invalid(let m): print("{\"outcome\":\"invalid\",\"error\":\(JsonUtil.escape(m))}")
                 }
+            case "set-meta-sharing":
+                let (engine, _) = try makeEngine(args)
+                guard let raw = value(args, "--enabled")?.lowercased() else { throw StoreError.invalid("missing --enabled") }
+                let enabled: Bool
+                switch raw {
+                case "1", "true", "on", "yes": enabled = true
+                case "0", "false", "off", "no": enabled = false
+                default: throw StoreError.invalid("invalid --enabled value (use true/false)")
+                }
+                try engine.setMetaSharing(enabled)
+                print("{\"share_meta\":\(enabled ? "true" : "false")}")
+            case "meta-put":
+                let (engine, _) = try makeEngine(args)
+                guard let id = value(args, "--id") else { throw StoreError.invalid("missing --id") }
+                guard let summary = value(args, "--summary") else { throw StoreError.invalid("missing --summary") }
+                let keywords = (value(args, "--keywords") ?? "").split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                let model = value(args, "--model") ?? "cli#1"
+                let sidecar = try engine.publishSidecar(noteId: id, summary: summary, keywords: keywords, model: model)
+                printJSON(sidecar.toJSONString())
+            case "meta-get":
+                let (engine, _) = try makeEngine(args)
+                guard let id = value(args, "--id") else { throw StoreError.invalid("missing --id") }
+                if let sidecar = try engine.store.displaySidecar(noteId: id) {
+                    printJSON(sidecar.toJSONString())
+                } else {
+                    print("null")
+                }
+            case "rescan":
+                let (engine, _) = try makeEngine(args)
+                try engine.rescanHistory()
+                print("{\"rescan\":true}")
             case "stats":
                 let (engine, _) = try makeEngine(args)
                 let notes = try engine.listNotes()
                 let ops = try engine.store.opCount()
                 let pending = try engine.store.outboxPendingCount()
-                print("{\"notes\":\(notes.count),\"ops\":\(ops),\"outbox_pending\":\(pending),\"db\":\(JsonUtil.escape(engine.store.path))}")
+                let sidecars = try engine.store.sidecarCount()
+                print("{\"notes\":\(notes.count),\"ops\":\(ops),\"outbox_pending\":\(pending),\"sidecars\":\(sidecars),\"db\":\(JsonUtil.escape(engine.store.path))}")
             default:
                 print("unknown command: \(cmd)")
             }

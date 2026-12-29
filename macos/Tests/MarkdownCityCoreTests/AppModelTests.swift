@@ -318,4 +318,40 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(model.showHistory)
         XCTAssertNil(model.historyPreviewOpId)
     }
+
+    @MainActor
+    func testSidecarDisplayMetaSharingToggleAndRescan() throws {
+        let model = try makeModel("sidecar")
+        model.requestNewNote()
+        model.draftBody = "# Groceries\n\n- milk"
+        model.saveDraft()
+        let noteId = try XCTUnwrap(model.selectedId)
+        XCTAssertFalse(model.metaSharingEnabled)
+        XCTAssertNil(model.selectedMeta)
+
+        model.setMetaSharing(true)
+        XCTAssertTrue(model.metaSharingEnabled)
+        XCTAssertTrue(model.settingsMessage.contains("AI metadata sharing enabled"))
+        let s = try model.engine.publishSidecar(noteId: noteId, summary: "Milk list", keywords: ["milk"], model: "test#1")
+        model.refresh()
+        XCTAssertEqual(model.selectedMeta, s)
+        XCTAssertEqual(model.selectedMeta?.summary, "Milk list")
+
+        // Sidecar wrap is queued and locally marked processed; rescan clears the ledger.
+        let sidecarWrapId = try XCTUnwrap(try model.store.pendingOutbox().first { $0.opId == s.opId }).wrapEventId
+        XCTAssertTrue(try model.store.isProcessed(sidecarWrapId))
+        try model.engine.rescanHistory()
+        XCTAssertFalse(try model.store.isProcessed(sidecarWrapId))
+
+        // Editing the note changes its content hash, so the old sidecar stops displaying.
+        model.readingMode = false
+        model.draftBody = "# Groceries\n\n- milk\n- eggs"
+        model.saveDraft()
+        XCTAssertNil(model.selectedMeta)
+
+        model.setMetaSharing(false)
+        XCTAssertFalse(model.metaSharingEnabled)
+        XCTAssertTrue(model.settingsMessage.contains("AI metadata sharing disabled"))
+        XCTAssertThrowsError(try model.engine.publishSidecar(noteId: noteId, summary: "x", keywords: [], model: "m"))
+    }
 }

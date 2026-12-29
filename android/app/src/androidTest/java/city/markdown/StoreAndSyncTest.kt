@@ -6,6 +6,7 @@ import city.markdown.core.AndroidSQLiteStore
 import city.markdown.core.GiftWrap
 import city.markdown.core.IngestOutcome
 import city.markdown.core.NostrEvent
+import city.markdown.core.OpenedWrap
 import city.markdown.core.Operation
 import city.markdown.core.RelayClient
 import city.markdown.core.SyncEngine
@@ -174,7 +175,7 @@ class StoreAndSyncTest {
             val decoded = java.util.Base64.getDecoder().decode(ev.content)
             assertEquals(2.toByte(), decoded[0])
         }
-        val opened = wraps.map { GiftWrap.open(NostrEvent.parse(it.wrapJson)!!, identity).op }
+        val opened = wraps.map { (GiftWrap.open(NostrEvent.parse(it.wrapJson)!!, identity) as OpenedWrap.OpenedOperation).op }
         assertEquals(secretTitle, opened[0].title)
         assertEquals("delete", opened[2].op)
         s.close()
@@ -217,5 +218,43 @@ class StoreAndSyncTest {
         assertTrue(sB.getNote(n.id)!!.deleted)
         assertEquals(0, b.listNotes().size)
         sA.close(); sB.close()
+    }
+
+
+    @Test
+    fun sqliteNoteMetaMigrationAndSidecarRoundtrip() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val name = "mc2-migration-test.db"
+        context.deleteDatabase(name)
+        // Seed a v2 database, then downgrade its file to v1 by dropping note_meta so reopening
+        // exercises the real onUpgrade path to schema v2.
+        val seed = AndroidSQLiteStore(context, name)
+        assertEquals(0, seed.sidecarCount())
+        seed.close()
+        val raw = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(name), null)
+        raw.execSQL("DROP TABLE IF EXISTS note_meta")
+        raw.execSQL("DELETE FROM settings WHERE key='schema_version'")
+        raw.version = 1
+        raw.close()
+
+        val store = AndroidSQLiteStore(context, name)
+        assertEquals(0, store.sidecarCount())
+        assertEquals("2", store.getSetting("schema_version"))
+        val engine = SyncEngine(store, SyncEngine.newIdentity()) { 1_766_700_000_000L }
+        engine.setMetaSharing(true)
+        val note = engine.createNote("Groceries", "# List\n\n- milk", listOf("todo"))
+        val s = engine.publishSidecar(note.id, "  sqlite summary  ", listOf("a", "a", " b "), "model#1")
+        assertEquals("sqlite summary", s.summary)
+        assertEquals(listOf("a", "b"), s.keywords)
+        assertEquals(s, store.displaySidecar(note.id))
+        assertEquals(1, store.sidecarCount())
+        assertEquals(s.generatedAt, store.latestSidecarGeneratedAt(note.id, s.contentHash))
+        assertEquals(2, store.outboxPendingCount())
+        store.markProcessed("poison", 1)
+        assertTrue(store.isProcessed("poison"))
+        store.clearProcessedEvents()
+        assertFalse(store.isProcessed("poison"))
+        store.close()
+        context.deleteDatabase(name)
     }
 }

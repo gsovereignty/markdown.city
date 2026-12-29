@@ -34,10 +34,19 @@ interface NoteStore {
     fun isProcessed(eventId: String): Boolean
     fun markProcessed(eventId: String, at: Long)
     fun storeLocalOperation(op: Operation, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long)
+    // mc2 sidecars (note_meta)
+    fun applySidecar(sidecar: Sidecar, rumorId: String): Boolean
+    fun sidecarFor(noteId: String, contentHash: String): Sidecar?
+    fun displaySidecar(noteId: String): Sidecar?
+    fun allSidecars(noteId: String): List<Sidecar>
+    fun sidecarCount(): Int
+    fun latestSidecarGeneratedAt(noteId: String, contentHash: String): Long?
+    fun clearProcessedEvents()
+    fun storeLocalSidecar(sidecar: Sidecar, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long)
     fun close()
 }
 
-class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(context, dbName, null, 1), NoteStore {
+class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(context, dbName, null, 2), NoteStore {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
             CREATE TABLE IF NOT EXISTS notes(
@@ -90,10 +99,33 @@ class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(c
             )
         """.trimIndent())
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(deleted, updated_at DESC)")
+        createNoteMeta(db)
+        val sv = ContentValues().apply { put("key", "schema_version"); put("value", "2") }
+        db.insertWithOnConflict("settings", null, sv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun createNoteMeta(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS note_meta(
+                note_id TEXT NOT NULL,
+                op_id TEXT NOT NULL,
+                rumor_id TEXT NOT NULL UNIQUE,
+                content_hash TEXT NOT NULL,
+                sidecar_json TEXT NOT NULL,
+                generated_at INTEGER NOT NULL,
+                device TEXT NOT NULL,
+                PRIMARY KEY(note_id, op_id)
+            )
+        """.trimIndent())
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_note_meta_lookup ON note_meta(note_id, content_hash)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // schema v1 only
+        if (oldVersion < 2) {
+            createNoteMeta(db)
+            val cv = ContentValues().apply { put("key", "schema_version"); put("value", "2") }
+            db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -316,6 +348,108 @@ class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(c
             val cv = ContentValues().apply {
                 put("note_id", op.id)
                 put("op_id", op.opId)
+                put("wrap_event_id", wrapId)
+                put("wrap_json", wrapJson)
+                put("published", 0)
+                put("created_at", now)
+            }
+            db.insertWithOnConflict("outbox", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            val pe = ContentValues().apply { put("event_id", wrapId); put("received_at", now) }
+            db.insertWithOnConflict("processed_events", null, pe, SQLiteDatabase.CONFLICT_IGNORE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    // MARK: mc2 sidecars (note_meta)
+
+    /** Appends a validated sidecar (idempotent). Returns true if newly inserted. Never touches notes/ops. */
+    @Synchronized
+    override fun applySidecar(sidecar: Sidecar, rumorId: String): Boolean {
+        return applySidecarLocked(writableDatabase, sidecar, rumorId)
+    }
+
+    private fun applySidecarLocked(db: SQLiteDatabase, sidecar: Sidecar, rumorId: String): Boolean {
+        val cv = ContentValues().apply {
+            put("note_id", sidecar.id)
+            put("op_id", sidecar.opId)
+            put("rumor_id", rumorId)
+            put("content_hash", sidecar.contentHash)
+            put("sidecar_json", sidecar.toJsonString())
+            put("generated_at", sidecar.generatedAt)
+            put("device", sidecar.device)
+        }
+        return db.insertWithOnConflict("note_meta", null, cv, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+    }
+
+    /** Deterministic LWW winner among stored sidecars matching a note's exact content revision. */
+    @Synchronized
+    override fun sidecarFor(noteId: String, contentHash: String): Sidecar? {
+        readableDatabase.rawQuery(
+            "SELECT sidecar_json FROM note_meta WHERE note_id=? AND content_hash=? ORDER BY generated_at DESC, device DESC, op_id DESC LIMIT 1",
+            arrayOf(noteId, contentHash),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            return Sidecar.parse(c.getString(0))
+        }
+    }
+
+    /** Sidecar displayed for the current stored note revision (§4.2): none when absent/tombstoned. */
+    @Synchronized
+    override fun displaySidecar(noteId: String): Sidecar? {
+        val note = getNote(noteId) ?: return null
+        if (note.deleted) return null
+        return sidecarFor(noteId, Sidecar.contentHash(note))
+    }
+
+    @Synchronized
+    override fun allSidecars(noteId: String): List<Sidecar> {
+        val out = ArrayList<Sidecar>()
+        readableDatabase.rawQuery(
+            "SELECT sidecar_json FROM note_meta WHERE note_id=? ORDER BY generated_at ASC, device ASC, op_id ASC",
+            arrayOf(noteId),
+        ).use { c ->
+            while (c.moveToNext()) out.add(Sidecar.parse(c.getString(0)))
+        }
+        return out
+    }
+
+    @Synchronized
+    override fun sidecarCount(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM note_meta", null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    @Synchronized
+    override fun latestSidecarGeneratedAt(noteId: String, contentHash: String): Long? {
+        readableDatabase.rawQuery(
+            "SELECT MAX(generated_at) FROM note_meta WHERE note_id=? AND content_hash=?",
+            arrayOf(noteId, contentHash),
+        ).use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) return null
+            return c.getLong(0)
+        }
+    }
+
+    /** Clears the processed-wrap ledger (mc2 rescan / forward-compat repair). Safe: apply is idempotent. */
+    @Synchronized
+    override fun clearProcessedEvents() {
+        writableDatabase.delete("processed_events", null, null)
+    }
+
+    /** Atomically stores a locally generated sidecar, its wrap outbox row, and marks the wrap processed. */
+    @Synchronized
+    override fun storeLocalSidecar(sidecar: Sidecar, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long) {
+        val wrapId = wrap.id ?: throw IllegalArgumentException("wrap without id")
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            applySidecarLocked(db, sidecar, rumorId)
+            val cv = ContentValues().apply {
+                put("note_id", sidecar.id)
+                put("op_id", sidecar.opId)
                 put("wrap_event_id", wrapId)
                 put("wrap_json", wrapJson)
                 put("published", 0)

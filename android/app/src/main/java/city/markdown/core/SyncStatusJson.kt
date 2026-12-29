@@ -40,7 +40,8 @@ object SyncStatusJson {
             "\"resurrectedTitles\":$titles," +
             "\"duplicates\":${s.duplicates}," +
             "\"invalid\":${s.invalid}," +
-            "\"relays\":$relays" +
+            "\"relays\":$relays," +
+            "\"appliedMeta\":${s.appliedMeta}" +
             s.replacedRelays?.takeIf { it.isNotEmpty() }?.let { rs ->
                 ",\"replacedRelays\":" + rs.joinToString(",", "[", "]") { r ->
                     "{\"old\":${Json.escape(r.old)},\"new\":${Json.escape(r.new)}}"
@@ -100,6 +101,7 @@ object SyncStatusJson {
                 duplicates = (obj["duplicates"] as? JsonPrimitive)?.intOrNull ?: 0,
                 invalid = (obj["invalid"] as? JsonPrimitive)?.intOrNull ?: 0,
                 relays = relays,
+                appliedMeta = (obj["appliedMeta"] as? JsonPrimitive)?.intOrNull ?: 0,
                 replacedRelays = replaced,
             )
         } catch (e: Exception) {

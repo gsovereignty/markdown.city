@@ -127,6 +127,11 @@ struct SyncDetailsView: View {
                         Text("Syncing…").font(.caption).foregroundColor(.secondary)
                     }
                     Spacer(minLength: 0)
+                    Button(action: { model.rescanRelayHistory() }) {
+                        Label("Rescan", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(model.syncing)
+                    .accessibilityIdentifier("sync-details-rescan")
                     Button(action: { model.syncNow() }) {
                         Label("Retry", systemImage: "arrow.clockwise")
                     }

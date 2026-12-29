@@ -52,6 +52,14 @@ const vectors = {
   schnorr: [],
   op_order: [],
   wrap_reference: null,
+  mc2: {
+    spec: 'docs/MC2_SIDECAR_SPEC.md',
+    wire_version: 'mc2',
+    content_hash: [],
+    sidecar_reference: null,
+    merge_order: [],
+    validation: [],
+  },
 };
 
 for (const [name, priv] of [['alice', privA], ['bob', privB], ['seal', privSeal], ['wrap', privWrap]]) {
@@ -233,10 +241,142 @@ vectors.wrap_reference = {
   if (unwrapped.id !== rumor.id) throw new Error('nip59.unwrapEvent mismatch');
 }
 
+
+// --- mc2 sidecar vectors (docs/MC2_SIDECAR_SPEC.md)
+const contentHashOf = (title, body, tags) => shaHex(JSON.stringify([title, body, tags]));
+{
+  const hashCases = [
+    ['Groceries', '# List\n\n- milk', ['todo']],
+    ['Título 🚀', '# Hello\n\nLine "quoted" \\ slash\ttab', ['ref', 'ünïcode']],
+    ['Untitled', '', []],
+    ['Line\nBreak', 'body\nwith\nnewlines', ['a', 'b', 'a']],
+  ];
+  for (const [title, body, tags] of hashCases) {
+    vectors.mc2.content_hash.push([[title, body, tags], contentHashOf(title, body, tags)]);
+  }
+
+  const refSidecar = {
+    v: 2, op: 'meta', id: refOp.id,
+    content_hash: contentHashOf(refOp.title, refOp.body, refOp.tags),
+    summary: 'Reference summary with ünïcode 🚀 and "quotes".',
+    keywords: ['ref', 'summary', 'test'],
+    model: 'test-model#1',
+    generated_at: 1766700300000,
+    device: '11111111-2222-4333-8444-555555555555',
+    op_id: '11223344556677889900aabbccddeeff',
+  };
+  const refSidecarJson = JSON.stringify(refSidecar);
+  const sidecarRumor = {
+    kind: 30078,
+    pubkey: pubA,
+    created_at: Math.floor(refSidecar.generated_at / 1000),
+    tags: [['d', 'meta:' + refSidecar.id], ['v', 'mc2']],
+    content: refSidecarJson,
+  };
+  sidecarRumor.id = shaHex(canonicalEvent(sidecarRumor));
+  const sealNonce2 = 'c'.repeat(64);
+  const wrapNonce2 = 'd'.repeat(64);
+  const seal2Tmp = {
+    kind: 13, pubkey: pubA, created_at: 1766700300 - 12345, tags: [],
+    content: nip44.v2.encrypt(JSON.stringify(sidecarRumor), nip44.v2.utils.getConversationKey(hexToBytes(privA), pubA), hexToBytes(sealNonce2)),
+  };
+  const seal2 = signEvent(seal2Tmp, privA);
+  const wrap2Tmp = {
+    kind: 1059, pubkey: pubWrap, created_at: 1766700300 - 54321, tags: [['p', pubA]],
+    content: nip44.v2.encrypt(JSON.stringify(seal2), nip44.v2.utils.getConversationKey(hexToBytes(privWrap), pubA), hexToBytes(wrapNonce2)),
+  };
+  const wrap2 = signEvent(wrap2Tmp, privWrap);
+  vectors.mc2.sidecar_reference = {
+    identity_priv_hex: privA,
+    identity_pub_hex: pubA,
+    sidecar: refSidecar,
+    rumor: sidecarRumor,
+    seal_nonce_hex: sealNonce2,
+    seal: seal2,
+    wrap_priv_hex: privWrap,
+    wrap_nonce_hex: wrapNonce2,
+    wrap: wrap2,
+  };
+
+  // sanity: reference sidecar wrap decrypts and verifies with nostr-tools
+  {
+    const ckW = nip44.v2.utils.getConversationKey(hexToBytes(privA), wrap2.pubkey);
+    const s = JSON.parse(nip44.v2.decrypt(wrap2.content, ckW));
+    if (s.id !== seal2.id) throw new Error('mc2 seal mismatch');
+    const ckS = nip44.v2.utils.getConversationKey(hexToBytes(privA), seal2.pubkey);
+    const r = JSON.parse(nip44.v2.decrypt(seal2.content, ckS));
+    if (r.id !== sidecarRumor.id) throw new Error('mc2 rumor mismatch');
+    if (JSON.parse(r.content).summary !== refSidecar.summary) throw new Error('mc2 sidecar mismatch');
+    if (!nt.verifyEvent(wrap2)) throw new Error('mc2 wrap verify failed');
+    if (!nt.verifyEvent(seal2)) throw new Error('mc2 seal verify failed');
+    if (seal2.pubkey !== pubA) throw new Error('mc2 seal pubkey must equal identity pubkey');
+    const unwrapped = nt.nip59.unwrapEvent(wrap2, hexToBytes(privA));
+    if (unwrapped.id !== sidecarRumor.id) throw new Error('mc2 nip59.unwrapEvent mismatch');
+  }
+
+  const keys = [
+    ['later generated_at wins', { generated_at: 2000, device: 'device-a', op_id: '00000000000000000000000000000001' }, { generated_at: 1000, device: 'device-z', op_id: 'ffffffffffffffffffffffffffffffff' }, 'A'],
+    ['generated_at tie broken by larger device', { generated_at: 5000, device: 'device-b', op_id: '00000000000000000000000000000001' }, { generated_at: 5000, device: 'device-a', op_id: 'ffffffffffffffffffffffffffffffff' }, 'A'],
+    ['generated_at/device tie broken by larger op_id', { generated_at: 5000, device: 'device-a', op_id: 'ffffffffffffffffffffffffffffffff' }, { generated_at: 5000, device: 'device-a', op_id: '00000000000000000000000000000001' }, 'A'],
+    ['newer generated_at wins even with smaller device', { generated_at: 5001, device: 'a', op_id: '00000000000000000000000000000001' }, { generated_at: 5000, device: 'z', op_id: 'ffffffffffffffffffffffffffffffff' }, 'A'],
+    ['older generated_at loses', { generated_at: 4999, device: 'z', op_id: 'ffffffffffffffffffffffffffffffff' }, { generated_at: 5000, device: 'a', op_id: '00000000000000000000000000000001' }, 'B'],
+  ];
+  for (const [name, a, b, winner] of keys) {
+    vectors.mc2.merge_order.push({ name, a, b, winner });
+  }
+
+  const baseSidecar = () => ({
+    v: 2, op: 'meta', id: '0b6f0c0e-7a1e-4f1a-9a57-0e7a9f1e2b10',
+    content_hash: '577a22766f0c1131556afa6fe4645b6f21675aebe36692c26d0dfebb3d7bd32d',
+    summary: 'A short summary.',
+    keywords: ['alpha', 'beta'],
+    model: 'test-model#1',
+    generated_at: 1766700300000,
+    device: '11111111-2222-4333-8444-555555555555',
+    op_id: 'aabbccddeeff00112233445566778899',
+  });
+  const withoutKey = (k) => { const o = baseSidecar(); delete o[k]; return o; };
+  const validationCases = [
+    ['valid full', baseSidecar(), true],
+    ['valid empty keywords', { ...baseSidecar(), keywords: [] }, true],
+    ['valid newline and tab in summary', { ...baseSidecar(), summary: 'line1\nline2\ttab' }, true],
+    ['wrong v', { ...baseSidecar(), v: 3 }, false],
+    ['wrong op', { ...baseSidecar(), op: 'put' }, false],
+    ['bad id uppercase', { ...baseSidecar(), id: '0B6F0C0E-7A1E-4F1A-9A57-0E7A9F1E2B10' }, false],
+    ['bad content_hash short', { ...baseSidecar(), content_hash: 'abcd' }, false],
+    ['bad content_hash uppercase', { ...baseSidecar(), content_hash: 'A'.repeat(64) }, false],
+    ['extra field', { ...baseSidecar(), extra: 'x' }, false],
+    ['missing summary', withoutKey('summary'), false],
+    ['missing keywords', withoutKey('keywords'), false],
+    ['empty summary', { ...baseSidecar(), summary: '' }, false],
+    ['summary over 1024 bytes', { ...baseSidecar(), summary: 'a'.repeat(1025) }, false],
+    ['summary control char', { ...baseSidecar(), summary: 'bad\u0001char' }, false],
+    ['keyword over 48 bytes', { ...baseSidecar(), keywords: ['k'.repeat(49)] }, false],
+    ['too many keywords', { ...baseSidecar(), keywords: Array.from({ length: 13 }, (_, i) => 'k' + i) }, false],
+    ['duplicate keywords', { ...baseSidecar(), keywords: ['same', 'same'] }, false],
+    ['keyword leading space', { ...baseSidecar(), keywords: [' alpha'] }, false],
+    ['keyword trailing space', { ...baseSidecar(), keywords: ['alpha '] }, false],
+    ['keyword control char', { ...baseSidecar(), keywords: ['bad\u0001'] }, false],
+    ['model empty', { ...baseSidecar(), model: '' }, false],
+    ['model over 128 bytes', { ...baseSidecar(), model: 'm'.repeat(129) }, false],
+    ['model control char', { ...baseSidecar(), model: 'm\u0001' }, false],
+    ['generated_at zero', { ...baseSidecar(), generated_at: 0 }, false],
+    ['generated_at negative', { ...baseSidecar(), generated_at: -1 }, false],
+    ['device empty', { ...baseSidecar(), device: '' }, false],
+    ['device over 64 chars', { ...baseSidecar(), device: 'd'.repeat(65) }, false],
+    ['op_id too short', { ...baseSidecar(), op_id: 'ab' }, false],
+    ['op_id uppercase', { ...baseSidecar(), op_id: 'AABBCCDDEEFF00112233445566778899' }, false],
+  ];
+  for (const [name, sidecar, valid] of validationCases) {
+    vectors.mc2.validation.push({ name, sidecar_json: JSON.stringify(sidecar), valid });
+  }
+}
+
 const out = new URL('../shared/vectors/vectors.json', import.meta.url);
 writeFileSync(out, JSON.stringify(vectors, null, 1));
 console.log('wrote', out.pathname, 'vectors:', {
   keys: vectors.keys.length,
   nip44: Object.fromEntries(Object.entries(vectors.nip44).map(([k, v]) => [k, v.length])),
   event_id: vectors.event_id.length, schnorr: vectors.schnorr.length, op_order: vectors.op_order.length,
+  mc2: { content_hash: vectors.mc2.content_hash.length, merge_order: vectors.mc2.merge_order.length, validation: vectors.mc2.validation.length },
 });

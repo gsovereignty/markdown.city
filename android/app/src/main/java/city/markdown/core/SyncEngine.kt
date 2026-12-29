@@ -47,6 +47,8 @@ data class SyncSummary(
     val relays: List<RelayStatus>,
     /** Relays replaced by NIP-66 discovery during this sync (old -> new); absent when none. */
     val replacedRelays: List<RelayReplacement>? = null,
+    /** Newly applied mc2 sidecars (metadata only; never note ops). */
+    val appliedMeta: Int = 0,
 ) {
     /** Number of relays that acknowledged a publish or completed a fetch during this sync. */
     val reachableRelayCount: Int get() = relays.count { it.reachable }
@@ -57,7 +59,11 @@ data class SyncSummary(
 sealed class IngestOutcome {
     /** [resurrected] is true when an applied put replaced a local tombstone (a newer edit won). */
     data class Applied(val noteId: String, val op: String, val resurrected: Boolean = false) : IngestOutcome()
+    /** A valid mc2 sidecar was stored (advisory metadata only; notes unchanged). */
+    data class AppliedMeta(val noteId: String, val opId: String) : IngestOutcome()
     object Duplicate : IngestOutcome()
+    /** A decrypted, authenticated rumor with a missing/unknown v-tag: deferred, NOT marked processed. */
+    data class Unsupported(val version: String?) : IngestOutcome()
     data class Invalid(val error: String) : IngestOutcome()
 }
 
@@ -136,6 +142,13 @@ class SyncEngine(
             }
         }
         loadHealth()
+
+        // mc2 upgrade repair: clear processed wraps once so sidecars poisoned by legacy mc1 clients
+        // re-ingest on the next sync (idempotent for notes; see MC2_SIDECAR_SPEC.md §7.1).
+        if (store.getSetting(rescanSettingKey) == null) {
+            store.clearProcessedEvents()
+            store.setSetting(rescanSettingKey, "1")
+        }
     }
 
     private fun parseStringArray(raw: String?): List<String> {
@@ -262,22 +275,82 @@ class SyncEngine(
     fun listNotes(): List<Note> = store.listNotes()
     fun searchNotes(q: String): List<Note> = store.searchNotes(q)
 
+    // MARK: mc2 sidecar publishing gate and local generation
+
+    /** Publication gate (MC2_SIDECAR_SPEC §7.1): default off; enabled only after all devices update. */
+    val metaSharingEnabled: Boolean get() = store.getSetting(metaSharingSettingKey) == "1"
+
+    fun setMetaSharing(enabled: Boolean) {
+        store.setSetting(metaSharingSettingKey, if (enabled) "1" else "0")
+    }
+
+    /**
+     * Explicit user-triggered sidecar generation for the current note revision. Normalizes inputs,
+     * stores the sidecar locally and queues exactly one signed wrap for the next sync.
+     */
+    fun publishSidecar(noteId: String, summary: String, keywords: List<String>, model: String, generatedAt: Long? = null): Sidecar {
+        if (!metaSharingEnabled) {
+            throw IllegalArgumentException("Sharing AI summaries is off. Enable it in Settings only after all syncing devices are updated to a build that supports mc2.")
+        }
+        val note = store.getNote(noteId)?.takeIf { !it.deleted } ?: throw IllegalArgumentException("note not found: $noteId")
+        val normSummary = Sidecar.normalizeSummary(summary)
+        val normKeywords = Sidecar.normalizeKeywords(keywords)
+        val normModel = Sidecar.normalizeModel(model)
+        val hash = Sidecar.contentHash(note)
+        var t = generatedAt ?: now()
+        val latest = store.latestSidecarGeneratedAt(noteId, hash)
+        if (latest != null && t <= latest) t = latest + 1
+        val sidecar = Sidecar(
+            id = noteId,
+            contentHash = hash,
+            summary = normSummary,
+            keywords = normKeywords,
+            model = normModel,
+            generatedAt = t,
+            device = deviceId,
+            opId = Operation.randomOpId(),
+        )
+        val (rumor, _) = GiftWrap.makeSidecarRumor(sidecar, identityPubHex)
+        val rumorId = rumor.id ?: throw IllegalStateException("rumor id failed")
+        val stamp = now()
+        val wrap = GiftWrap.createSidecarWrap(sidecar, identityPriv, identityPubHex, stamp)
+        store.storeLocalSidecar(sidecar, rumorId, wrap, wrap.signedJson(), stamp)
+        return sidecar
+    }
+
+    /** Manual repair action: clears processed wrap ids so the next sync re-ingests relay history. */
+    fun rescanHistory() {
+        store.clearProcessedEvents()
+        store.setSetting(rescanSettingKey, "1")
+    }
+
     fun ingest(wrap: NostrEvent): IngestOutcome {
         val wid = wrap.id ?: return IngestOutcome.Invalid("event without id")
         if (store.isProcessed(wid)) return IngestOutcome.Duplicate
         return try {
-            val opened = GiftWrap.open(wrap, identityPriv)
-            val prior = store.getNote(opened.op.id)
-            val inserted = store.applyOperation(opened.op, opened.rumorId)
-            store.markProcessed(wid, now())
-            if (inserted) {
-                var resurrected = false
-                if (opened.op.op == "put" && prior?.deleted == true) {
-                    val after = store.getNote(opened.op.id)
-                    resurrected = after != null && !after.deleted
+            when (val opened = GiftWrap.open(wrap, identityPriv)) {
+                is OpenedWrap.Unsupported -> IngestOutcome.Unsupported(opened.version)
+                is OpenedWrap.OpenedOperation -> {
+                    val op = opened.op
+                    val prior = store.getNote(op.id)
+                    val inserted = store.applyOperation(op, opened.rumorId)
+                    store.markProcessed(wid, now())
+                    if (inserted) {
+                        var resurrected = false
+                        if (op.op == "put" && prior?.deleted == true) {
+                            val after = store.getNote(op.id)
+                            resurrected = after != null && !after.deleted
+                        }
+                        IngestOutcome.Applied(op.id, op.op, resurrected)
+                    } else IngestOutcome.Duplicate
                 }
-                IngestOutcome.Applied(opened.op.id, opened.op.op, resurrected)
-            } else IngestOutcome.Duplicate
+                is OpenedWrap.OpenedSidecar -> {
+                    val sidecar = opened.sidecar
+                    val inserted = store.applySidecar(sidecar, opened.rumorId)
+                    store.markProcessed(wid, now())
+                    if (inserted) IngestOutcome.AppliedMeta(sidecar.id, sidecar.opId) else IngestOutcome.Duplicate
+                }
+            }
         } catch (e: Exception) {
             store.markProcessed(wid, now())
             IngestOutcome.Invalid(e.message ?: e.javaClass.simpleName)
@@ -609,6 +682,7 @@ class SyncEngine(
         var published = 0
         var duplicates = 0
         var applied = 0
+        var appliedMeta = 0
         var invalid = 0
         val resurrectedTitles = ArrayList<String>()
 
@@ -665,7 +739,9 @@ class SyncEngine(
                         resurrectedTitles.add(title)
                     }
                 }
+                is IngestOutcome.AppliedMeta -> appliedMeta += 1
                 is IngestOutcome.Duplicate -> duplicates += 1
+                is IngestOutcome.Unsupported -> {}
                 is IngestOutcome.Invalid -> invalid += 1
             }
         }
@@ -691,6 +767,7 @@ class SyncEngine(
             invalid = invalid,
             relays = statuses,
             replacedRelays = if (replaced.isEmpty()) null else replaced,
+            appliedMeta = appliedMeta,
         )
         saveLastSync(summary)
         summary
@@ -708,6 +785,12 @@ class SyncEngine(
         const val relayListLastSeenIdKey = "relay_list_last_seen_id"
         const val relayHealthKey = "relay_health"
         const val relayDiscoveryLastAtKey = "relay_discovery_last_at"
+
+        /** Explicit opt-in gate for publishing mc2 sidecars (default off). */
+        const val metaSharingSettingKey = "share_meta"
+
+        /** One-time mc2 upgrade repair marker (clears processed_events once). */
+        const val rescanSettingKey = "mc2_rescan_v1"
 
         /** A relay URL must be a ws:// or wss:// URL with a non-empty host and no whitespace. */
         fun isValidRelayUrl(raw: String): Boolean = RelayDirectory.isValidRelayURL(raw)

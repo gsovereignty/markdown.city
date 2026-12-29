@@ -48,6 +48,8 @@ public struct SyncSummary: Equatable, Codable {
     public var resurrectedTitles: [String]
     public var duplicates: Int
     public var invalid: Int
+    /// Newly applied mc2 sidecars (metadata only; never note ops).
+    public var appliedMeta: Int
     public var relays: [RelayStatus]
     /// Relays replaced by NIP-66 discovery during this sync (old -> new); absent when none.
     public var replacedRelays: [RelayReplacement]? = nil
@@ -62,6 +64,7 @@ public struct SyncSummary: Equatable, Codable {
         resurrectedTitles: [String],
         duplicates: Int,
         invalid: Int,
+        appliedMeta: Int = 0,
         relays: [RelayStatus],
         replacedRelays: [RelayReplacement]? = nil
     ) {
@@ -74,8 +77,47 @@ public struct SyncSummary: Equatable, Codable {
         self.resurrectedTitles = resurrectedTitles
         self.duplicates = duplicates
         self.invalid = invalid
+        self.appliedMeta = appliedMeta
         self.relays = relays
         self.replacedRelays = replacedRelays
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case startedAt, finishedAt, published, pendingRemaining, fetchedEvents, appliedOps
+        case resurrectedTitles, duplicates, invalid, appliedMeta, relays, replacedRelays
+    }
+
+    /// Backward compatible with pre-mc2 persisted summaries where appliedMeta is absent.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        startedAt = try c.decode(Int64.self, forKey: .startedAt)
+        finishedAt = try c.decode(Int64.self, forKey: .finishedAt)
+        published = try c.decode(Int.self, forKey: .published)
+        pendingRemaining = try c.decode(Int.self, forKey: .pendingRemaining)
+        fetchedEvents = try c.decode(Int.self, forKey: .fetchedEvents)
+        appliedOps = try c.decode(Int.self, forKey: .appliedOps)
+        resurrectedTitles = try c.decode([String].self, forKey: .resurrectedTitles)
+        duplicates = try c.decode(Int.self, forKey: .duplicates)
+        invalid = try c.decode(Int.self, forKey: .invalid)
+        appliedMeta = try c.decodeIfPresent(Int.self, forKey: .appliedMeta) ?? 0
+        relays = try c.decode([RelayStatus].self, forKey: .relays)
+        replacedRelays = try c.decodeIfPresent([RelayReplacement].self, forKey: .replacedRelays)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(startedAt, forKey: .startedAt)
+        try c.encode(finishedAt, forKey: .finishedAt)
+        try c.encode(published, forKey: .published)
+        try c.encode(pendingRemaining, forKey: .pendingRemaining)
+        try c.encode(fetchedEvents, forKey: .fetchedEvents)
+        try c.encode(appliedOps, forKey: .appliedOps)
+        try c.encode(resurrectedTitles, forKey: .resurrectedTitles)
+        try c.encode(duplicates, forKey: .duplicates)
+        try c.encode(invalid, forKey: .invalid)
+        try c.encode(appliedMeta, forKey: .appliedMeta)
+        try c.encode(relays, forKey: .relays)
+        try c.encodeIfPresent(replacedRelays, forKey: .replacedRelays)
     }
 
     /// Number of relays that acknowledged a publish or completed a fetch during this sync.
@@ -87,7 +129,11 @@ public struct SyncSummary: Equatable, Codable {
 public enum IngestOutcome: Equatable {
     /// `resurrected` is true when an applied put replaced a local tombstone (a newer edit won).
     case applied(noteId: String, op: String, resurrected: Bool)
+    /// A valid mc2 sidecar was stored (advisory metadata only; notes unchanged).
+    case appliedMeta(noteId: String, opId: String)
     case duplicate
+    /// A decrypted, authenticated rumor with a missing/unknown v-tag: deferred, NOT marked processed.
+    case unsupported(String?)
     case invalid(String)
 }
 
@@ -103,6 +149,10 @@ public final class SyncEngine {
     public static let relayListLastSeenIdKey = "relay_list_last_seen_id"
     public static let relayHealthKey = "relay_health"
     public static let relayDiscoveryLastAtKey = "relay_discovery_last_at"
+    /// Explicit opt-in gate for publishing mc2 sidecars (default off).
+    public static let metaSharingSettingKey = "share_meta"
+    /// One-time mc2 upgrade repair marker (clears processed_events once).
+    public static let rescanSettingKey = "mc2_rescan_v1"
 
     public let store: SQLiteStore
     public private(set) var identityPriv: [UInt8]
@@ -193,6 +243,13 @@ public final class SyncEngine {
             }
         }
         loadHealth()
+
+        // mc2 upgrade repair: clear processed wraps once so sidecars poisoned by legacy mc1 clients
+        // re-ingest on the next sync (idempotent for notes; see MC2_SIDECAR_SPEC.md §7.1).
+        if try store.getSetting(SyncEngine.rescanSettingKey) == nil {
+            try store.clearProcessedEvents()
+            try store.setSetting(SyncEngine.rescanSettingKey, "1")
+        }
     }
 
     // MARK: identity
@@ -453,26 +510,92 @@ public final class SyncEngine {
     public func listNotes() throws -> [Note] { try store.listNotes() }
     public func searchNotes(_ q: String) throws -> [Note] { try store.searchNotes(q) }
 
+    // MARK: mc2 sidecar publishing gate and local generation
+
+    /// Publication gate (MC2_SIDECAR_SPEC §7.1): default off; enabled only after all devices update.
+    public var metaSharingEnabled: Bool {
+        (try? store.getSetting(SyncEngine.metaSharingSettingKey)) == "1"
+    }
+
+    public func setMetaSharing(_ enabled: Bool) throws {
+        try store.setSetting(SyncEngine.metaSharingSettingKey, enabled ? "1" : "0")
+    }
+
+    /// Explicit user-triggered sidecar generation for the current note revision. Normalizes inputs,
+    /// stores the sidecar locally and queues exactly one signed wrap for the next sync.
+    @discardableResult
+    public func publishSidecar(noteId: String, summary: String, keywords: [String], model: String, generatedAt: Int64? = nil) throws -> Sidecar {
+        guard metaSharingEnabled else {
+            throw StoreError.invalid("Sharing AI summaries is off. Enable it in Settings only after all syncing devices are updated to a build that supports mc2.")
+        }
+        guard let note = try store.getNote(noteId), !note.deleted else {
+            throw StoreError.invalid("note not found: \(noteId)")
+        }
+        let normSummary = try Sidecar.normalizeSummary(summary)
+        let normKeywords = Sidecar.normalizeKeywords(keywords)
+        let normModel = try Sidecar.normalizeModel(model)
+        let hash = Sidecar.contentHash(for: note)
+        var t = generatedAt ?? now()
+        if let latest = try store.latestSidecarGeneratedAt(noteId: noteId, contentHash: hash), t <= latest {
+            t = latest + 1
+        }
+        let sidecar = Sidecar(
+            id: noteId,
+            contentHash: hash,
+            summary: normSummary,
+            keywords: normKeywords,
+            model: normModel,
+            generatedAt: t,
+            device: deviceId,
+            opId: Operation.randomOpId()
+        )
+        let (rumor, _) = GiftWrap.makeSidecarRumor(sidecar: sidecar, identityPubHex: identityPubHex)
+        guard let rumorId = rumor.id else { throw StoreError.invalid("rumor id failed") }
+        let stamp = now()
+        let wrap = try GiftWrap.createSidecarWrap(sidecar: sidecar, identityPriv: identityPriv, identityPubHex: identityPubHex, nowMs: stamp)
+        try store.storeLocalSidecar(sidecar: sidecar, rumorId: rumorId, wrap: wrap, wrapJson: wrap.signedJSON(), now: stamp)
+        return sidecar
+    }
+
+    /// Manual repair action: clears processed wrap ids so the next sync re-ingests relay history.
+    public func rescanHistory() throws {
+        try store.clearProcessedEvents()
+        try store.setSetting(SyncEngine.rescanSettingKey, "1")
+    }
+
     // MARK: ingest
 
     public func ingest(wrap: NostrEvent) -> IngestOutcome {
         guard let wid = wrap.id else { return .invalid("event without id") }
         if (try? store.isProcessed(wid)) == true { return .duplicate }
         do {
-            let (op, rumorId) = try GiftWrap.open(wrap: wrap, identityPriv: identityPriv)
-            let prior = try? store.getNote(op.id)
-            let inserted = try store.applyOperation(op, rumorId: rumorId)
-            try? store.markProcessed(wid, at: now())
-            if inserted {
-                var resurrected = false
-                if op.op == "put", prior?.deleted == true, let after = try? store.getNote(op.id), !after.deleted {
-                    resurrected = true
+            let opened = try GiftWrap.open(wrap: wrap, identityPriv: identityPriv)
+            switch opened {
+            case .unsupported(let version):
+                // Deferred: do not poison processed_events so a newer client can still ingest it.
+                return .unsupported(version)
+            case .operation(let op, let rumorId):
+                let prior = try? store.getNote(op.id)
+                let inserted = try store.applyOperation(op, rumorId: rumorId)
+                try? store.markProcessed(wid, at: now())
+                if inserted {
+                    var resurrected = false
+                    if op.op == "put", prior?.deleted == true, let after = try? store.getNote(op.id), !after.deleted {
+                        resurrected = true
+                    }
+                    return .applied(noteId: op.id, op: op.op, resurrected: resurrected)
                 }
-                return .applied(noteId: op.id, op: op.op, resurrected: resurrected)
+                return .duplicate
+            case .sidecar(let sidecar, let rumorId):
+                let inserted = try store.applySidecar(sidecar, rumorId: rumorId)
+                try? store.markProcessed(wid, at: now())
+                if inserted {
+                    return .appliedMeta(noteId: sidecar.id, opId: sidecar.opId)
+                }
+                return .duplicate
             }
-            return .duplicate
         } catch {
-            // Permanently undecryptable/invalid events addressed to us are marked processed so they are not retried forever.
+            // Known-schema but permanently undecryptable/invalid events are marked processed.
             try? store.markProcessed(wid, at: now())
             return .invalid(error.localizedDescription)
         }
@@ -707,6 +830,7 @@ public final class SyncEngine {
         var published = 0
         var duplicates = 0
         var applied = 0
+        var appliedMeta = 0
         var invalid = 0
         var fetchedTotal = 0
         var resurrectedTitles: [String] = []
@@ -773,7 +897,10 @@ public final class SyncEngine {
                     let title = (try? store.getNote(noteId))?.title ?? ""
                     resurrectedTitles.append(title.isEmpty ? "(Untitled)" : title)
                 }
+            case .appliedMeta:
+                appliedMeta += 1
             case .duplicate: duplicates += 1
+            case .unsupported: break
             case .invalid: invalid += 1
             }
         }
@@ -798,6 +925,7 @@ public final class SyncEngine {
             resurrectedTitles: resurrectedTitles,
             duplicates: duplicates,
             invalid: invalid,
+            appliedMeta: appliedMeta,
             relays: statuses,
             replacedRelays: replaced.isEmpty ? nil : replaced
         )

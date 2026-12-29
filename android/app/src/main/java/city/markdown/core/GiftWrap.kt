@@ -2,23 +2,41 @@ package city.markdown.core
 
 class WireException(message: String) : Exception(message)
 
-data class OpenedWrap(val op: Operation, val rumorId: String)
+/** Result of decrypting/authenticating a wrap. Unknown versions are deferred without poisoning. */
+sealed class OpenedWrap {
+    data class OpenedOperation(val op: Operation, val rumorId: String) : OpenedWrap()
+    data class OpenedSidecar(val sidecar: Sidecar, val rumorId: String) : OpenedWrap()
+    data class Unsupported(val version: String?) : OpenedWrap()
+}
 
 object GiftWrap {
     const val RUMOR_KIND = 30078
     const val SEAL_KIND = 13
     const val WRAP_KIND = 1059
     const val WIRE_VERSION = "mc1"
+    const val SIDECAR_WIRE_VERSION = "mc2"
     val ZERO_AUX = ByteArray(32)
 
-    fun makeRumor(op: Operation, identityPubHex: String): Pair<NostrEvent, String> {
-        val tags = listOf(listOf("d", "note:" + op.id), listOf("v", WIRE_VERSION))
-        val event = NostrEvent(RUMOR_KIND, identityPubHex, op.ts / 1000, tags, op.toJsonString())
+    /** Builds an unsigned NIP-78 rumor event + its canonical JSON for any mc version. */
+    fun makeUnsignedRumor(pubkeyHex: String, createdAt: Long, tags: List<List<String>>, content: String): Pair<NostrEvent, String> {
+        val event = NostrEvent(RUMOR_KIND, pubkeyHex, createdAt, tags, content)
         val id = event.computeId()
         val withId = event.copy(id = id)
-        val json = "{\"kind\":$RUMOR_KIND,\"pubkey\":${Json.escape(identityPubHex)},\"created_at\":${withId.createdAt},\"tags\":${Json.tags(tags)},\"content\":${Json.escape(withId.content)},\"id\":${Json.escape(id)}}"
+        val json = "{\"kind\":$RUMOR_KIND,\"pubkey\":${Json.escape(pubkeyHex)},\"created_at\":$createdAt,\"tags\":${Json.tags(tags)},\"content\":${Json.escape(content)},\"id\":${Json.escape(id)}}"
         return Pair(withId, json)
     }
+
+    fun makeRumor(op: Operation, identityPubHex: String): Pair<NostrEvent, String> =
+        makeUnsignedRumor(identityPubHex, op.ts / 1000, listOf(listOf("d", "note:" + op.id), listOf("v", WIRE_VERSION)), op.toJsonString())
+
+    /** mc2 sidecar rumor: d-tag meta:<note-id>, v-tag mc2, created_at floor(generated_at / 1000). */
+    fun makeSidecarRumor(sidecar: Sidecar, identityPubHex: String): Pair<NostrEvent, String> =
+        makeUnsignedRumor(
+            identityPubHex,
+            sidecar.generatedAt / 1000,
+            listOf(listOf("d", "meta:" + sidecar.id), listOf("v", SIDECAR_WIRE_VERSION)),
+            sidecar.toJsonString(),
+        )
 
     /**
      * NIP-59 seal: pubkey equals the sender/rumor identity pubkey, signed by the identity key,
@@ -82,6 +100,32 @@ object GiftWrap {
         return makeWrap(seal.signedJson(), identityPubHex, wrapPriv, randomCreatedAt(nowMs), Hex.randomBytes(32))
     }
 
+    /** Deterministic mc2 sidecar wrap (used for tests against mc2.sidecar_reference). */
+    fun buildDeterministicSidecarWrap(
+        sidecar: Sidecar,
+        identityPriv: ByteArray,
+        identityPubHex: String,
+        wrapPriv: ByteArray,
+        sealCreatedAt: Long,
+        wrapCreatedAt: Long,
+        sealNonce: ByteArray,
+        wrapNonce: ByteArray,
+    ): DeterministicWrap {
+        val (rumor, rumorJson) = makeSidecarRumor(sidecar, identityPubHex)
+        val seal = makeSeal(rumorJson, identityPriv, identityPubHex, sealCreatedAt, sealNonce)
+        val wrap = makeWrap(seal.signedJson(), identityPubHex, wrapPriv, wrapCreatedAt, wrapNonce)
+        return DeterministicWrap(rumor, seal, wrap)
+    }
+
+    /** Production mc2 sidecar wrap with a fresh ephemeral wrap key, fresh nonces and randomized timestamps. */
+    fun createSidecarWrap(sidecar: Sidecar, identityPriv: ByteArray, identityPubHex: String, nowMs: Long): NostrEvent {
+        var wrapPriv = Hex.randomBytes(32)
+        while (!Crypto.isValidPrivateKey(wrapPriv)) wrapPriv = Hex.randomBytes(32)
+        val (_, rumorJson) = makeSidecarRumor(sidecar, identityPubHex)
+        val seal = makeSeal(rumorJson, identityPriv, identityPubHex, randomCreatedAt(nowMs), Hex.randomBytes(32))
+        return makeWrap(seal.signedJson(), identityPubHex, wrapPriv, randomCreatedAt(nowMs), Hex.randomBytes(32))
+    }
+
     /**
      * Decrypts and validates a wrap addressed to the identity key.
      * NIP-59 authentication: wrap (ephemeral key) -> seal (signed by identity key, pubkey == identity) -> rumor (pubkey == identity).
@@ -108,14 +152,32 @@ object GiftWrap {
         if (rumor.kind != RUMOR_KIND) throw WireException("rumor kind")
         val expectedId = rumor.id ?: throw WireException("rumor id")
         if (rumor.computeId() != expectedId) throw WireException("rumor id")
-        val op = try {
-            Operation.parse(rumor.content)
-        } catch (e: Exception) {
-            throw WireException("op: ${e.message}")
-        }
-        if (!rumor.tags.any { it.size == 2 && it[0] == "d" && it[1] == "note:" + op.id }) throw WireException("rumor d tag")
-        if (!rumor.tags.any { it.size == 2 && it[0] == "v" && it[1] == WIRE_VERSION }) throw WireException("rumor v tag")
         if (rumor.pubkey != identityPubHex) throw WireException("rumor pubkey != identity")
-        return OpenedWrap(op, expectedId)
+        val versionTags = rumor.tags.filter { it.size == 2 && it[0] == "v" }.map { it[1] }
+        if (versionTags.contains(WIRE_VERSION)) {
+            val op = try {
+                Operation.parse(rumor.content)
+            } catch (e: Exception) {
+                throw WireException("op: ${e.message}")
+            }
+            if (!rumor.tags.any { it == listOf("d", "note:" + op.id) }) throw WireException("rumor d tag")
+            if (!rumor.tags.any { it == listOf("v", WIRE_VERSION) }) throw WireException("rumor v tag")
+            return OpenedWrap.OpenedOperation(op, expectedId)
+        }
+        if (versionTags.contains(SIDECAR_WIRE_VERSION)) {
+            val sidecar = try {
+                Sidecar.parse(rumor.content)
+            } catch (e: Exception) {
+                throw WireException("sidecar: ${e.message}")
+            }
+            if (rumor.tags.size != 2 ||
+                !rumor.tags.contains(listOf("d", "meta:" + sidecar.id)) ||
+                !rumor.tags.contains(listOf("v", SIDECAR_WIRE_VERSION))
+            ) {
+                throw WireException("rumor tags")
+            }
+            return OpenedWrap.OpenedSidecar(sidecar, expectedId)
+        }
+        return OpenedWrap.Unsupported(versionTags.firstOrNull())
     }
 }

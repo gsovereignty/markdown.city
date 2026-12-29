@@ -12,7 +12,17 @@ public enum GiftWrap {
     public static let sealKind = 13
     public static let wrapKind = 1059
     public static let wireVersion = "mc1"
+    public static let sidecarWireVersion = "mc2"
     public static let zeroAux = [UInt8](repeating: 0, count: 32)
+
+    /// Builds an unsigned NIP-78 rumor event + its canonical JSON for any mc version.
+    public static func makeUnsignedRumor(pubkeyHex: String, createdAt: Int64, tags: [[String]], content: String) -> (event: NostrEvent, json: String) {
+        var r = NostrEvent(kind: rumorKind, pubkey: pubkeyHex, createdAt: createdAt, tags: tags, content: content)
+        let id = r.computeId()
+        r.id = id
+        let json = "{\"kind\":\(rumorKind),\"pubkey\":\(JsonUtil.escape(pubkeyHex)),\"created_at\":\(createdAt),\"tags\":\(JsonUtil.tags(tags)),\"content\":\(JsonUtil.escape(content)),\"id\":\(JsonUtil.escape(id))}"
+        return (r, json)
+    }
 
     public static func rumorJSON(op: Operation, identityPubHex: String, rumorId: String) -> String {
         let tags = [[ "d", "note:" + op.id ], ["v", wireVersion]]
@@ -20,10 +30,17 @@ public enum GiftWrap {
     }
 
     public static func makeRumor(op: Operation, identityPubHex: String) -> (event: NostrEvent, json: String) {
-        var r = NostrEvent(kind: rumorKind, pubkey: identityPubHex, createdAt: op.ts / 1000, tags: [["d", "note:" + op.id], ["v", wireVersion]], content: op.toJSONString())
-        let id = r.computeId()
-        r.id = id
-        return (r, rumorJSON(op: op, identityPubHex: identityPubHex, rumorId: id))
+        makeUnsignedRumor(pubkeyHex: identityPubHex, createdAt: op.ts / 1000, tags: [["d", "note:" + op.id], ["v", wireVersion]], content: op.toJSONString())
+    }
+
+    /// mc2 sidecar rumor: d-tag meta:<note-id>, v-tag mc2, created_at floor(generated_at / 1000).
+    public static func makeSidecarRumor(sidecar: Sidecar, identityPubHex: String) -> (event: NostrEvent, json: String) {
+        makeUnsignedRumor(
+            pubkeyHex: identityPubHex,
+            createdAt: sidecar.generatedAt / 1000,
+            tags: [["d", "meta:" + sidecar.id], ["v", sidecarWireVersion]],
+            content: sidecar.toJSONString()
+        )
     }
 
     /// NIP-59 seal: pubkey equals the sender/rumor identity pubkey, signed by the identity key,
@@ -76,9 +93,27 @@ public enum GiftWrap {
         return wrap
     }
 
-    /// Decrypts and validates a wrap addressed to the identity key. Returns the inner operation and rumor id.
+    /// Deterministic mc2 sidecar wrap (used for tests against mc2.sidecar_reference).
+    public static func buildDeterministicSidecarWrap(sidecar: Sidecar, identityPriv: [UInt8], identityPubHex: String, wrapPriv: [UInt8], sealCreatedAt: Int64, wrapCreatedAt: Int64, sealNonce: [UInt8], wrapNonce: [UInt8]) throws -> (rumor: NostrEvent, seal: NostrEvent, wrap: NostrEvent) {
+        let (rumor, rumorJson) = makeSidecarRumor(sidecar: sidecar, identityPubHex: identityPubHex)
+        let seal = try makeSeal(rumorJson: rumorJson, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: sealCreatedAt, nonce: sealNonce)
+        let wrap = try makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: wrapCreatedAt, nonce: wrapNonce)
+        return (rumor, seal, wrap)
+    }
+
+    /// Production mc2 sidecar wrap with a fresh ephemeral wrap key, fresh nonces and randomized timestamps.
+    public static func createSidecarWrap(sidecar: Sidecar, identityPriv: [UInt8], identityPubHex: String, nowMs: Int64) throws -> NostrEvent {
+        var wrapPriv = Hex.randomBytes(32)
+        while !Secp256k1.isValidPrivateKey(wrapPriv) { wrapPriv = Hex.randomBytes(32) }
+        let (_, rumorJson) = makeSidecarRumor(sidecar: sidecar, identityPubHex: identityPubHex)
+        let seal = try makeSeal(rumorJson: rumorJson, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: randomCreatedAt(nowMs: nowMs), nonce: Hex.randomBytes(32))
+        return try makeWrap(sealJson: seal.signedJSON(), identityPubHex: identityPubHex, wrapPriv: wrapPriv, createdAt: randomCreatedAt(nowMs: nowMs), nonce: Hex.randomBytes(32))
+    }
+
+    /// Decrypts and authenticates a wrap addressed to the identity key, then dispatches on the rumour v-tag.
     /// NIP-59 authentication: wrap (ephemeral key) -> seal (signed by identity key, pubkey == identity) -> rumor (pubkey == identity).
-    public static func open(wrap: NostrEvent, identityPriv: [UInt8]) throws -> (op: Operation, rumorId: String) {
+    /// Unknown/missing v-tags return `.unsupported` so callers can defer them without poisoning processed_events.
+    public static func open(wrap: NostrEvent, identityPriv: [UInt8]) throws -> OpenedWrap {
         guard wrap.kind == wrapKind else { throw WireError.invalid("wrap kind") }
         guard wrap.verify() else { throw WireError.invalid("wrap id/signature") }
         guard wrap.tags.count == 1, wrap.tags[0].count == 2, wrap.tags[0][0] == "p" else { throw WireError.invalid("wrap tags") }
@@ -98,10 +133,30 @@ public enum GiftWrap {
         guard let rumor = NostrEvent.parse(json: rumorJson) else { throw WireError.invalid("rumor json") }
         guard rumor.kind == rumorKind else { throw WireError.invalid("rumor kind") }
         guard let expectedId = rumor.id, rumor.computeId() == expectedId else { throw WireError.invalid("rumor id") }
-        let op = try Operation.parse(json: rumor.content)
-        guard rumor.tags.contains(["d", "note:" + op.id]) else { throw WireError.invalid("rumor d tag") }
-        guard rumor.tags.contains(["v", wireVersion]) else { throw WireError.invalid("rumor v tag") }
         guard rumor.pubkey == identityPubHex else { throw WireError.invalid("rumor pubkey != identity") }
-        return (op, expectedId)
+        let versionTags = rumor.tags.filter { $0.count == 2 && $0[0] == "v" }.map { $0[1] }
+        if versionTags.contains(wireVersion) {
+            let op = try Operation.parse(json: rumor.content)
+            guard rumor.tags.contains(["d", "note:" + op.id]) else { throw WireError.invalid("rumor d tag") }
+            guard rumor.tags.contains(["v", wireVersion]) else { throw WireError.invalid("rumor v tag") }
+            return .operation(op: op, rumorId: expectedId)
+        }
+        if versionTags.contains(sidecarWireVersion) {
+            let sidecar = try Sidecar.parse(json: rumor.content)
+            guard rumor.tags.count == 2,
+                  rumor.tags.contains(["d", "meta:" + sidecar.id]),
+                  rumor.tags.contains(["v", sidecarWireVersion]) else {
+                throw WireError.invalid("rumor tags")
+            }
+            return .sidecar(sidecar: sidecar, rumorId: expectedId)
+        }
+        return .unsupported(version: versionTags.first)
     }
+}
+
+/// Result of decrypting/authenticating a wrap. Unknown versions are deferred without poisoning.
+public enum OpenedWrap: Equatable {
+    case operation(op: Operation, rumorId: String)
+    case sidecar(sidecar: Sidecar, rumorId: String)
+    case unsupported(version: String?)
 }

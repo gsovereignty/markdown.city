@@ -8,6 +8,7 @@ class TestStore : NoteStore {
     private val notes = LinkedHashMap<String, Note>()
     private val outbox = ArrayList<OutboxEntry>()
     private val processed = HashSet<String>()
+    private val sidecars = ArrayList<Pair<Sidecar, String>>() // (sidecar, rumorId)
     private var seq = 0L
 
     override fun getSetting(key: String): String? = settings[key]
@@ -72,7 +73,41 @@ class TestStore : NoteStore {
         processed.add(wid)
     }
 
+    override fun applySidecar(sidecar: Sidecar, rumorId: String): Boolean {
+        if (sidecars.any { it.second == rumorId || (it.first.id == sidecar.id && it.first.opId == sidecar.opId) }) return false
+        sidecars.add(Pair(sidecar, rumorId))
+        return true
+    }
+
+    override fun sidecarFor(noteId: String, contentHash: String): Sidecar? =
+        sidecars.map { it.first }.filter { it.id == noteId && it.contentHash == contentHash }
+            .maxWithOrNull { a, b -> Sidecar.compare(a, b) }
+
+    override fun displaySidecar(noteId: String): Sidecar? {
+        val note = getNote(noteId) ?: return null
+        if (note.deleted) return null
+        return sidecarFor(noteId, Sidecar.contentHash(note))
+    }
+
+    override fun allSidecars(noteId: String): List<Sidecar> =
+        sidecars.map { it.first }.filter { it.id == noteId }.sortedWith { a, b -> Sidecar.compare(a, b) }
+
+    override fun sidecarCount(): Int = sidecars.size
+
+    override fun latestSidecarGeneratedAt(noteId: String, contentHash: String): Long? =
+        sidecars.map { it.first }.filter { it.id == noteId && it.contentHash == contentHash }.maxOfOrNull { it.generatedAt }
+
+    override fun clearProcessedEvents() { processed.clear() }
+
+    override fun storeLocalSidecar(sidecar: Sidecar, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Long) {
+        applySidecar(sidecar, rumorId)
+        val wid = wrap.id!!
+        outbox.add(OutboxEntry(seq++, sidecar.id, sidecar.opId, wid, wrapJson, false, now))
+        processed.add(wid)
+    }
+
     fun lastOutbox(): OutboxEntry = outbox.last()
     fun allOutbox(): List<OutboxEntry> = outbox.toList()
+    fun processedCount(): Int = processed.size
     override fun close() {}
 }
