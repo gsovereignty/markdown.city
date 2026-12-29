@@ -92,10 +92,13 @@ test("two isolated browser contexts converge through local relay with capture le
       .map((o) => o.op.body ?? "");
     expect(opBodies).toContain(bodyA);
 
-    // Second context imports the same nsec and syncs from the local relay.
-    await signInWithQr(pageB, staticServer.url, nsec!);
+    // Second context imports the same nsec against the local relay; sign-in starts syncing
+    // immediately, so A's note arrives without pressing Sync.
+    await pageB.goto(staticServer.url);
+    await pageB.locator(".sidebar .brand").waitFor({ timeout: 15000 });
     await configureRelay(pageB, relay.url);
-    await syncAndWait(pageB);
+    await signInWithQr(pageB, staticServer.url, nsec!);
+    await expect(pageB.locator(".sidebar .sync-summary")).toContainText("Synced:", { timeout: 30000 });
     await expect(pageB.locator(".sidebar .note-item", { hasText: "Sync Note" })).toBeVisible({ timeout: 15000 });
     await openNote(pageB, "Sync Note");
     await expect(pageB.locator(".reader .markdown-body")).toContainText("from A canary-body-A-7f3a");

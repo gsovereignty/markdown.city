@@ -12,11 +12,13 @@ interface SignInDialogProps {
   snapshot: AppSnapshot;
   onClose: () => void;
   onStatus: (message: string, isError?: boolean) => void;
+  onImported: (snapshot: AppSnapshot) => void;
+  onImportingChange: (importing: boolean) => void;
 }
 
 type SignInTab = "receive" | "share";
 
-export function SignInDialog({ client, snapshot, onClose, onStatus }: SignInDialogProps) {
+export function SignInDialog({ client, snapshot, onClose, onStatus, onImported, onImportingChange }: SignInDialogProps) {
   const [tab, setTab] = useState<SignInTab>("receive");
   const [raw, setRaw] = useState("");
   const [busy, setBusy] = useState(false);
@@ -77,20 +79,23 @@ export function SignInDialog({ client, snapshot, onClose, onStatus }: SignInDial
     if (busy) return;
     setBusy(true);
     setError("");
+    onImportingChange(true);
     try {
-      await client.call<AppSnapshot>("importIdentity", { raw: value, keepLocalNotes });
+      const imported = await client.call<AppSnapshot>("importIdentity", { raw: value, keepLocalNotes });
       setConfirmRaw(null);
       setRaw("");
       const kept = keepLocalNotes ? snapshot.keepableNoteCount : 0;
       onStatus(
         kept > 0
-          ? "Signed in. Kept " + kept + " local " + (kept === 1 ? "note" : "notes") + " as new " + (kept === 1 ? "note" : "notes") + " queued for sync. Press Sync to sync them and load notes from relays."
-          : "Signed in. Press Sync to load notes from relays.",
+          ? "Signed in. Kept " + kept + " local " + (kept === 1 ? "note" : "notes") + " as new " + (kept === 1 ? "note" : "notes") + " queued for sync. Syncing notes from relays…"
+          : "Signed in. Syncing notes from relays…",
       );
       onClose();
+      onImported(imported);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      onImportingChange(false);
       setBusy(false);
     }
   };

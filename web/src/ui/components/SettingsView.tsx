@@ -17,6 +17,8 @@ interface SettingsViewProps {
   onBack: () => void;
   onStatus: (message: string, isError?: boolean) => void;
   onOpenSyncDetails: () => void;
+  onIdentityImported: (snapshot: AppSnapshot) => void;
+  onImportingChange: (importing: boolean) => void;
 }
 
 export function SettingsView({
@@ -27,6 +29,8 @@ export function SettingsView({
   onBack,
   onStatus,
   onOpenSyncDetails,
+  onIdentityImported,
+  onImportingChange,
 }: SettingsViewProps) {
   const install = useInstallState();
   const [metaBusy, setMetaBusy] = useState(false);
@@ -79,7 +83,13 @@ export function SettingsView({
       </div>
 
       <div className="settings-scroll">
-        <IdentitySettings client={client} snapshot={snapshot} onStatus={onStatus} />
+        <IdentitySettings
+          client={client}
+          snapshot={snapshot}
+          onStatus={onStatus}
+          onImported={onIdentityImported}
+          onImportingChange={onImportingChange}
+        />
 
         <RelaySettings client={client} snapshot={snapshot} onStatus={onStatus} />
 

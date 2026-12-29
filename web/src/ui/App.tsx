@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode, RefObject } from "react";
-import type { Note } from "../core/types";
+import type { AppSnapshot } from "../core/app/types";
+import type { Note, SyncSummary } from "../core/types";
 import { errorMessage } from "../core/errors";
 import { displayTitle } from "../core/model/title";
 import { useAppSnapshot, useClient } from "./context";
 import { leavesNote, parseHash, routeToHash, sameRoute, type Route } from "./router";
+import { summaryMessage } from "./format";
 import { applyResolvedTheme, loadThemePref, resolveTheme, saveThemePref, type ThemePref } from "./theme";
 import { dismissUpdate, getPwaState, reloadForUpdate, subscribePwa } from "./pwa";
 import { requestPersist } from "./storage";
@@ -25,6 +27,16 @@ type GuardAction = { type: "navigate"; target: Route } | { type: "new" };
 interface Notice {
   message: string;
   isError: boolean;
+}
+
+function SyncingPane({ desktopOnly = false }: { desktopOnly?: boolean }) {
+  return (
+    <div className={"empty-pane syncing-pane" + (desktopOnly ? " desktop-only" : "")} role="status" aria-live="polite">
+      <span className="spinner spinner-large" aria-hidden="true" />
+      <h2>Syncing…</h2>
+      <p>Loading notes from your relays.</p>
+    </div>
+  );
 }
 
 export function App() {
@@ -53,6 +65,10 @@ export function App() {
   const [signInOpen, setSignInOpen] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [online, setOnline] = useState(() => navigator.onLine);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState("");
+  const [identityChanging, setIdentityChanging] = useState(false);
+  const syncBusyRef = useRef(false);
 
   const [themePref, setThemePrefState] = useState<ThemePref>(() => loadThemePref());
   const [systemDark, setSystemDark] = useState(() => {
@@ -110,6 +126,24 @@ export function App() {
   const onStatus = useCallback((message: string, isError: boolean = false) => {
     setNotice({ message, isError });
   }, []);
+
+  const startSync = useCallback(async () => {
+    if (syncBusyRef.current) return;
+    syncBusyRef.current = true;
+    setSyncing(true);
+    setSyncError("");
+    try {
+      const summary = await client.call<SyncSummary>("syncNow");
+      onStatus(summaryMessage(summary), false);
+    } catch (err) {
+      const message = errorMessage(err);
+      setSyncError(message);
+      onStatus(message, true);
+    } finally {
+      syncBusyRef.current = false;
+      setSyncing(false);
+    }
+  }, [client, onStatus]);
 
   const onDraftDirty = useCallback((dirty: boolean) => {
     dirtyRef.current = dirty;
@@ -178,6 +212,27 @@ export function App() {
     setStartEditId(null);
     applyRoute(target);
   }, [applyRoute]);
+
+  const handleImportStateChange = useCallback((importing: boolean) => {
+    setIdentityChanging(importing);
+  }, []);
+
+  const handleIdentityImported = useCallback(
+    (imported: AppSnapshot) => {
+      setIdentityChanging(false);
+      if (routeRef.current.kind === "note") {
+        const id = routeRef.current.id;
+        if (!imported.notes.some((n) => n.id === id)) {
+          dirtyRef.current = false;
+          setDraftDirty(false);
+          setStartEditId(null);
+          applyRoute({ kind: "list" }, true);
+        }
+      }
+      void startSync();
+    },
+    [applyRoute, startSync],
+  );
 
   const handleOpenNote = useCallback(
     (id: string, options?: OpenNoteOptions) => {
@@ -340,10 +395,12 @@ export function App() {
     content = (
       <div className={"app-shell " + routeClass}>
         <NotesSidebar
-          client={client}
           snapshot={snapshot}
           route={route}
           online={online}
+          syncing={syncing}
+          syncError={syncError}
+          onSync={() => void startSync()}
           searchRef={searchRef}
           onOpenNote={(id) => handleOpenNote(id)}
           onNewNote={handleNewNote}
@@ -351,26 +408,30 @@ export function App() {
           onOpenSyncDetails={() => setSyncDetailsOpen(true)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onSignIn={() => setSignInOpen(true)}
-          onStatus={onStatus}
         />
-        <main className="main-pane" id="main-pane">
-          {route.kind === "note" && (
-            <NotePane
-              key={route.id}
-              client={client}
-              noteId={route.id}
-              note={routeNote}
-              meta={routeMeta}
-              startInEdit={startEditId === route.id}
-              onBack={() => go({ kind: "list" })}
-              onOpenNote={handleOpenNote}
-              onRequestDelete={() => setDeleteTargetId(route.id)}
-              onOpenHistory={() => setHistoryNoteId(route.id)}
-              onDirtyChange={onDraftDirty}
-              controllerRef={controllerRef}
-              onStatus={onStatus}
-            />
-          )}
+        <main className="main-pane" id="main-pane" aria-busy={syncing || undefined}>
+          {route.kind === "note" &&
+            (!routeNote && identityChanging ? (
+              <section className="note-pane" aria-label="Note">
+                <SyncingPane />
+              </section>
+            ) : (
+              <NotePane
+                key={route.id}
+                client={client}
+                noteId={route.id}
+                note={routeNote}
+                meta={routeMeta}
+                startInEdit={startEditId === route.id}
+                onBack={() => go({ kind: "list" })}
+                onOpenNote={handleOpenNote}
+                onRequestDelete={() => setDeleteTargetId(route.id)}
+                onOpenHistory={() => setHistoryNoteId(route.id)}
+                onDirtyChange={onDraftDirty}
+                controllerRef={controllerRef}
+                onStatus={onStatus}
+              />
+            ))}
           {route.kind === "settings" && (
             <SettingsView
               client={client}
@@ -379,6 +440,8 @@ export function App() {
               onThemeChange={handleThemeChange}
               onOpenSyncDetails={() => setSyncDetailsOpen(true)}
               onStatus={onStatus}
+              onIdentityImported={handleIdentityImported}
+              onImportingChange={handleImportStateChange}
               onBack={() => {
                 const target = settingsReturnRef.current;
                 if (target.kind === "note" && !snapshotRef.current.notes.some((n) => n.id === target.id)) {
@@ -389,12 +452,17 @@ export function App() {
               }}
             />
           )}
-          {route.kind === "list" && (
-            <div className="empty-pane desktop-only">
-              <h2>Select a note</h2>
-              <p>Choose a note from the list or create a new one. Everything is stored locally until you press Sync.</p>
-            </div>
-          )}
+          {route.kind === "list" &&
+            (syncing ? (
+              <SyncingPane desktopOnly />
+            ) : (
+              <div className="empty-pane desktop-only">
+                <h2>Select a note</h2>
+                <p>
+                  Choose a note from the list or create a new one. Everything is stored locally until you press Sync.
+                </p>
+              </div>
+            ))}
         </main>
 
         {syncDetailsOpen && <SyncDetails client={client} snapshot={snapshot} onClose={() => setSyncDetailsOpen(false)} />}
@@ -405,6 +473,8 @@ export function App() {
             snapshot={snapshot}
             onClose={() => setSignInOpen(false)}
             onStatus={onStatus}
+            onImported={handleIdentityImported}
+            onImportingChange={handleImportStateChange}
           />
         )}
 

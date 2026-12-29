@@ -1,19 +1,18 @@
 import type { RefObject } from "react";
 import { useMemo, useState } from "react";
 import type { AppSnapshot } from "../../core/app/types";
-import { errorMessage } from "../../core/errors";
 import { displayTitle, noteSnippet } from "../../core/model/title";
 import { searchNotes } from "../../core/model/search";
-import type { SyncSummary } from "../../core/types";
 import type { Route } from "../router";
 import { relativeTime, summaryMessage } from "../format";
-import type { WorkerClient } from "../../worker/client";
 
 interface NotesSidebarProps {
-  client: WorkerClient;
   snapshot: AppSnapshot;
   route: Route;
   online: boolean;
+  syncing: boolean;
+  syncError: string;
+  onSync: () => void;
   searchRef: RefObject<HTMLInputElement | null>;
   onOpenNote: (id: string) => void;
   onNewNote: () => void;
@@ -21,7 +20,6 @@ interface NotesSidebarProps {
   onOpenSyncDetails: () => void;
   onOpenShortcuts: () => void;
   onSignIn: () => void;
-  onStatus: (message: string, isError?: boolean) => void;
 }
 
 function shortNpub(npub: string): string {
@@ -30,10 +28,12 @@ function shortNpub(npub: string): string {
 }
 
 export function NotesSidebar({
-  client,
   snapshot,
   route,
   online,
+  syncing,
+  syncError,
+  onSync,
   searchRef,
   onOpenNote,
   onNewNote,
@@ -41,11 +41,8 @@ export function NotesSidebar({
   onOpenSyncDetails,
   onOpenShortcuts,
   onSignIn,
-  onStatus,
 }: NotesSidebarProps) {
   const [query, setQuery] = useState("");
-  const [syncing, setSyncing] = useState(false);
-  const [syncError, setSyncError] = useState("");
 
   const sortedNotes = useMemo(
     () => [...snapshot.notes].sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id)),
@@ -54,21 +51,6 @@ export function NotesSidebar({
   const filtered = useMemo(() => searchNotes(sortedNotes, query), [sortedNotes, query]);
   const selectedId = route.kind === "note" ? route.id : null;
 
-  const syncNow = async () => {
-    if (syncing) return;
-    setSyncing(true);
-    setSyncError("");
-    try {
-      const summary = await client.call<SyncSummary>("syncNow");
-      onStatus(summaryMessage(summary), false);
-    } catch (err) {
-      const message = errorMessage(err);
-      setSyncError(message);
-      onStatus(message, true);
-    } finally {
-      setSyncing(false);
-    }
-  };
 
   return (
     <aside className="sidebar" aria-label="Notes">
@@ -123,7 +105,7 @@ export function NotesSidebar({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={syncNow}
+              onClick={onSync}
               disabled={syncing}
               aria-busy={syncing}
             >

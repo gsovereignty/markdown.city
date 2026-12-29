@@ -18,6 +18,7 @@ function argOf(name, def) {
   return i >= 0 && args[i + 1] ? args[i + 1] : def;
 }
 const port = parseInt(argOf('--port', '7777'), 10);
+const eoseDelayMs = parseInt(argOf('--eose-delay-ms', '0'), 10);
 const capturePath = argOf('--capture', '/Volumes/SSD/git/markdown.city/relay/capture/relay-events.jsonl');
 mkdirSync(dirname(capturePath), { recursive: true });
 writeFileSync(capturePath, '');
@@ -104,7 +105,11 @@ wss.on('connection', (ws) => {
       const limitFilter = filters.find((f) => typeof f.limit === 'number');
       if (limitFilter) matched = matched.slice(0, limitFilter.limit);
       for (const ev of matched) ws.send(JSON.stringify(['EVENT', subId, ev]));
-      ws.send(JSON.stringify(['EOSE', subId]));
+      const sendEose = () => {
+        if (ws.readyState === 1) ws.send(JSON.stringify(['EOSE', subId]));
+      };
+      if (eoseDelayMs > 0) setTimeout(sendEose, eoseDelayMs);
+      else sendEose();
       capture({ dir: 'req', conn: connId, ts: receivedAt, subId, filters, returned: matched.length });
     } else if (type === 'CLOSE') {
       if (ws.subs) ws.subs.delete(msg[1]);

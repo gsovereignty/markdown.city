@@ -387,6 +387,13 @@ input[type="file"] {
   margin-right: 6px;
 }
 
+.spinner-large {
+  width: 28px;
+  height: 28px;
+  border-width: 3px;
+  margin-right: 0;
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -844,6 +851,19 @@ input[type="file"] {
   flex-direction: column;
   gap: 12px;
   align-items: center;
+}
+
+.syncing-pane {
+  margin-top: 64px;
+}
+
+.syncing-pane h2 {
+  margin: 0;
+  color: var(--text);
+}
+
+.syncing-pane p {
+  margin: 0;
 }
 
 .centered-screen {

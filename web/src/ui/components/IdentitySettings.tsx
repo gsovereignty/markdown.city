@@ -12,11 +12,13 @@ interface IdentitySettingsProps {
   client: WorkerClient;
   snapshot: AppSnapshot;
   onStatus: (message: string, isError?: boolean) => void;
+  onImported: (snapshot: AppSnapshot) => void;
+  onImportingChange: (importing: boolean) => void;
 }
 
 const AUTO_HIDE_MS = 20000;
 
-export function IdentitySettings({ client, snapshot, onStatus }: IdentitySettingsProps) {
+export function IdentitySettings({ client, snapshot, onStatus, onImported, onImportingChange }: IdentitySettingsProps) {
   const [revealed, setRevealed] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -102,8 +104,9 @@ export function IdentitySettings({ client, snapshot, onStatus }: IdentitySetting
     setImporting(true);
     setImportError("");
     setError("");
+    onImportingChange(true);
     try {
-      await client.call<AppSnapshot>("importIdentity", { raw, keepLocalNotes });
+      const imported = await client.call<AppSnapshot>("importIdentity", { raw, keepLocalNotes });
       setConfirmImportRaw(null);
       setImportRaw("");
       setScanText("");
@@ -112,15 +115,17 @@ export function IdentitySettings({ client, snapshot, onStatus }: IdentitySetting
       const kept = keepLocalNotes ? snapshot.keepableNoteCount : 0;
       const message =
         kept > 0
-          ? "Identity imported. Kept " + kept + " local " + (kept === 1 ? "note" : "notes") + " as new " + (kept === 1 ? "note" : "notes") + " queued for sync. Press Sync to sync them and load notes from relays."
-          : "Identity imported. Press Sync to load notes from relays.";
+          ? "Identity imported. Kept " + kept + " local " + (kept === 1 ? "note" : "notes") + " as new " + (kept === 1 ? "note" : "notes") + " queued for sync. Syncing notes from relays…"
+          : "Identity imported. Syncing notes from relays…";
       setStatus(message);
       onStatus(message);
+      onImported(imported);
     } catch (err) {
       const message = errorMessage(err);
       setImportError(message);
       setError(message);
     } finally {
+      onImportingChange(false);
       setImporting(false);
     }
   };

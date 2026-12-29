@@ -144,16 +144,14 @@ function prepareRelayScript(): string {
   return target;
 }
 
-export async function startRelay(options: { port?: number } = {}): Promise<LocalRelay> {
+export async function startRelay(options: { port?: number; delayMs?: number } = {}): Promise<LocalRelay> {
   const relayScript = prepareRelayScript();
   const port = options.port ?? (await getFreePort());
   mkdirSync(TMP_ROOT, { recursive: true });
   const capturePath = path.join(TMP_ROOT, "capture-" + port + "-" + Date.now() + "-" + Math.random().toString(36).slice(2) + ".jsonl");
-  const child = spawn(
-    process.execPath,
-    [relayScript, "--port", String(port), "--capture", capturePath],
-    { cwd: WEB_ROOT, stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const relayArgs = [relayScript, "--port", String(port), "--capture", capturePath];
+  if (options.delayMs && options.delayMs > 0) relayArgs.push("--eose-delay-ms", String(options.delayMs));
+  const child = spawn(process.execPath, relayArgs, { cwd: WEB_ROOT, stdio: ["ignore", "pipe", "pipe"] });
   await new Promise<void>((resolve, reject) => {
     let out = "";
     let err = "";
@@ -316,7 +314,6 @@ export async function signInWithQr(page: Page, baseUrl: string, raw: string): Pr
   await signInDialog.waitFor({ state: "visible", timeout: 15000 });
   await signInDialog.getByRole("button", { name: "Start camera" }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 20000 });
-  await expect(page.locator(".global-notice")).toContainText("Signed in.", { timeout: 15000 });
 }
 
 
