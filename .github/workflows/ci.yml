@@ -50,8 +50,8 @@ jobs:
             dist/android/apk-signature.txt
           if-no-files-found: error
 
-  macos:
-    name: macOS tests, app, and DMG
+  apple:
+    name: macOS and iOS tests, app, and DMG
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,12 +71,6 @@ jobs:
           name: markdown-city-macos
           path: dist/macos/MarkdownCity.dmg
           if-no-files-found: error
-
-  ios:
-    name: iOS tests and simulator build
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Pick available iPhone simulator
         id: sim
@@ -99,7 +93,7 @@ jobs:
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [android, macos, ios]
+    needs: [android, apple]
     runs-on: ubuntu-latest
     permissions:
       contents: write
