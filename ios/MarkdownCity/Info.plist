@@ -42,5 +42,7 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Markdown City uses the camera to scan a pairing QR code from your other device. The camera is only used for QR scanning.</string>
 </dict>
 </plist>

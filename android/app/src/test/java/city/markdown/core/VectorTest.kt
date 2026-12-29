@@ -201,7 +201,7 @@ class VectorTest {
 
     private fun sha256Hex(s: String): String = Hex.encode(Crypto.sha256(s.toByteArray()))
 
-    private fun makeEngine(store: TestStore, identity: ByteArray, now: () -> Long): SyncEngine = SyncEngine(store, identity, now)
+    private fun makeEngine(store: TestStore, identity: ByteArray, now: () -> Long): SyncEngine = SyncEngine(store, identity, now = now)
 
     @Test fun createEditDeleteWrapRoundtripAndConflict() {
         val identity = SyncEngine.newIdentity()

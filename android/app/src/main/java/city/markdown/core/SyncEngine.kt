@@ -5,6 +5,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json as KJ
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import java.util.UUID
 
 object SyncSettings {
@@ -38,6 +45,8 @@ data class SyncSummary(
     val duplicates: Int,
     val invalid: Int,
     val relays: List<RelayStatus>,
+    /** Relays replaced by NIP-66 discovery during this sync (old -> new); absent when none. */
+    val replacedRelays: List<RelayReplacement>? = null,
 ) {
     /** Number of relays that acknowledged a publish or completed a fetch during this sync. */
     val reachableRelayCount: Int get() = relays.count { it.reachable }
@@ -55,13 +64,19 @@ sealed class IngestOutcome {
 class SyncEngine(
     val store: NoteStore,
     identityPriv: ByteArray,
+    val discoveryConfig: RelayDiscoveryConfig = RelayDiscoveryConfig(),
     var now: () -> Long = { System.currentTimeMillis() },
 ) {
     var identityPriv: ByteArray = identityPriv
         private set
     val deviceId: String
-    var relayURLs: List<String> = SyncSettings.defaultRelays
+    var relayEntries: List<RelayEntry> = emptyList()
         private set
+    val relayURLs: List<String> get() = relayEntries.map { it.url }
+    val relayText: String get() = relayEntries.joinToString("\n") { it.spec }
+    private val relayHealth = HashMap<String, RelayHealth>()
+
+    val relayListDirty: Boolean get() = store.getSetting(relayListDirtyKey) == "1"
 
     init {
         require(Crypto.isValidPrivateKey(identityPriv)) { "invalid identity private key" }
@@ -72,25 +87,68 @@ class SyncEngine(
             deviceId = UUID.randomUUID().toString().lowercase()
             store.setSetting("device_id", deviceId)
         }
-        val rawRelays = store.getSetting("relays")
-        var stored: List<String> = emptyList()
-        if (rawRelays != null) {
-            val parsed = try {
-                (kotlinx.serialization.json.Json.parseToJsonElement(rawRelays) as kotlinx.serialization.json.JsonArray)
-                    .map { (it as kotlinx.serialization.json.JsonPrimitive).content }
-            } catch (e: Exception) {
-                emptyList()
-            }
-            stored = parsed.map { it.trim() }.filter { isValidRelayUrl(it) }.distinct()
+
+        // URLs stay in the legacy relays array; optional NIP-65 read/write roles live in relay_entries.
+        val storedURLs = ArrayList<String>()
+        val seenKeys = HashSet<String>()
+        for (r in parseStringArray(store.getSetting("relays"))) {
+            val s = r.trim()
+            if (RelayDirectory.isValidRelayURL(s) && seenKeys.add(RelayDirectory.normalizeRelayURL(s))) storedURLs.add(s)
         }
-        if (stored.isEmpty()) {
-            relayURLs = SyncSettings.defaultRelays
-            store.setSetting("relays", Json.stringArray(SyncSettings.defaultRelays))
+        val roleByKey = HashMap<String, Pair<Boolean, Boolean>>()
+        for (spec in parseStringArray(store.getSetting(relayEntriesSettingKey))) {
+            val e = try { RelayDirectory.parseEntrySpec(spec) } catch (ex: Exception) { null }
+            if (e != null) roleByKey[RelayDirectory.normalizeRelayURL(e.url)] = Pair(e.read, e.write)
+        }
+        val loadedEntries: List<RelayEntry>
+        val resetToDefaults: Boolean
+        if (storedURLs.isEmpty()) {
+            loadedEntries = RelayDirectory.entries(SyncSettings.defaultRelays)
+            resetToDefaults = true
         } else {
-            relayURLs = stored
-            store.setSetting("relays", Json.stringArray(stored))
+            val partial = storedURLs.map { url ->
+                val roles = roleByKey[RelayDirectory.normalizeRelayURL(url)] ?: Pair(true, true)
+                RelayEntry(url, roles.first, roles.second)
+            }
+            loadedEntries = if (partial.none { it.write }) partial.map { it.copy(read = true, write = true) } else partial
+            resetToDefaults = false
+        }
+        relayEntries = loadedEntries
+        val sanitized = Json.stringArray(loadedEntries.map { it.url })
+        val entrySpecs = Json.stringArray(loadedEntries.map { it.spec })
+        if (resetToDefaults) {
+            store.setSetting("relays", sanitized)
+            store.setSetting(relayEntriesSettingKey, entrySpecs)
+        } else {
+            if (store.getSetting("relays") != sanitized) store.setSetting("relays", sanitized)
+            if (store.getSetting(relayEntriesSettingKey) != entrySpecs) store.setSetting(relayEntriesSettingKey, entrySpecs)
+        }
+
+        // First run, legacy upgrade and relay reset advertise the shared list via NIP-65 on the next sync.
+        val existingDirty = store.getSetting(relayListDirtyKey)
+        if (existingDirty == null || resetToDefaults) {
+            store.setSetting(relayListDirtyKey, "1")
+            store.setSetting(relayListUpdatedAtKey, now().toString())
+            store.setSetting(relayListPendingEventKey, "")
+        } else if (existingDirty == "1") {
+            if (store.getSetting(relayListUpdatedAtKey) == null) {
+                store.setSetting(relayListUpdatedAtKey, now().toString())
+            }
+        }
+        loadHealth()
+    }
+
+    private fun parseStringArray(raw: String?): List<String> {
+        if (raw == null) return emptyList()
+        return try {
+            (KJ.parseToJsonElement(raw) as JsonArray).mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+        } catch (e: Exception) {
+            emptyList()
         }
     }
+
+    private fun settingLong(key: String): Long = store.getSetting(key)?.toLongOrNull() ?: 0L
+    private fun settingString(key: String): String? = store.getSetting(key)
 
     val identityPubHex: String get() = Hex.encode(Crypto.pubkeyXOnly(identityPriv))
     val npub: String get() = Bech32.encode("npub", Crypto.pubkeyXOnly(identityPriv))
@@ -102,19 +160,58 @@ class SyncEngine(
         store.setSetting("identity_nsec", Hex.encode(key))
     }
 
+    /** Imports an identity scanned from a pairing QR payload, applying relay hints when present. */
+    fun importIdentityFromQR(raw: String): IdentityQRContent {
+        val content = IdentityQR.parse(raw)
+        identityPriv = content.privKey
+        store.setSetting("identity_nsec", Hex.encode(content.privKey))
+        if (content.relays.isNotEmpty()) {
+            setRelayEntries(content.relays, markListDirty = true)
+        }
+        return content
+    }
+
+    /** Versioned QR payload for the current identity and configured relay list. */
+    fun identityQRPayload(): String = IdentityQR.encode(relayEntries, nsec)
+
+    // MARK: relays
+
+    fun relayHealthFor(url: String): RelayHealth? = relayHealth[RelayDirectory.normalizeRelayURL(url)]
+
+    private fun persistEntries(entries: List<RelayEntry>) {
+        store.setSetting("relays", Json.stringArray(entries.map { it.url }))
+        store.setSetting(relayEntriesSettingKey, Json.stringArray(entries.map { it.spec }))
+    }
+
+    private fun markRelayListDirty() {
+        store.setSetting(relayListDirtyKey, "1")
+        store.setSetting(relayListUpdatedAtKey, now().toString())
+        store.setSetting(relayListPendingEventKey, "")
+    }
+
+    /** Validates and persists relay entries with inbox/outbox roles. */
+    fun setRelayEntries(rawEntries: List<RelayEntry>, markListDirty: Boolean = true) {
+        val cleaned = RelayDirectory.normalizeEntries(rawEntries)
+        relayEntries = cleaned
+        persistEntries(cleaned)
+        pruneHealth()
+        saveHealth()
+        if (markListDirty) markRelayListDirty()
+    }
+
     /**
-     * Validates and persists the relay list. Invalid URLs are rejected with an error instead of
-     * being silently dropped, an empty list is rejected, and duplicates are removed.
+     * Validates and persists the relay list (all entries read+write). Invalid URLs are rejected with
+     * an error instead of being silently dropped, an empty list is rejected, and duplicates are removed.
      */
     fun setRelays(urls: List<String>) {
         val invalid = ArrayList<String>()
         val cleaned = ArrayList<String>()
-        val seen = LinkedHashSet<String>()
+        val seen = HashSet<String>()
         for (raw in urls) {
             val s = raw.trim()
             if (s.isEmpty()) continue
             if (isValidRelayUrl(s)) {
-                if (seen.add(s)) cleaned.add(s)
+                if (seen.add(RelayDirectory.normalizeRelayURL(s))) cleaned.add(s)
             } else {
                 invalid.add(s)
             }
@@ -123,8 +220,12 @@ class SyncEngine(
             throw IllegalArgumentException("invalid relay URL(s): " + invalid.joinToString(", ") + ". Expected ws:// or wss:// URLs with a host.")
         }
         if (cleaned.isEmpty()) throw IllegalArgumentException("at least one relay URL is required")
-        relayURLs = cleaned
-        store.setSetting("relays", Json.stringArray(cleaned))
+        setRelayEntries(RelayDirectory.entries(cleaned), markListDirty = true)
+    }
+
+    /** Parses the settings text editor (one relay per line/comma; optional read/write role suffix). */
+    fun setRelayText(text: String) {
+        setRelayEntries(RelayDirectory.parseRelayLines(text), markListDirty = true)
     }
 
     private fun persistLocal(op: Operation) {
@@ -195,23 +296,329 @@ class SyncEngine(
         store.setSetting(lastSyncSettingKey, SyncStatusJson.toJson(summary))
     }
 
+    // MARK: health
+
+    private fun loadHealth() {
+        val loaded = HashMap<String, RelayHealth>()
+        val raw = settingString(relayHealthKey)
+        if (raw != null) {
+            try {
+                val arr = KJ.parseToJsonElement(raw) as? JsonArray
+                if (arr != null) {
+                    for (el in arr) {
+                        val obj = el as? JsonObject ?: continue
+                        val url = (obj["url"] as? JsonPrimitive)?.contentOrNull ?: continue
+                        val key = RelayDirectory.normalizeRelayURL(url)
+                        fun num(name: String): Long? = (obj[name] as? JsonPrimitive)?.longOrNull
+                        loaded[key] = RelayHealth(
+                            url = key,
+                            consecutiveFailures = (obj["consecutiveFailures"] as? JsonPrimitive)?.intOrNull ?: 0,
+                            firstFailureAt = num("firstFailureAt"),
+                            lastFailureAt = num("lastFailureAt"),
+                            lastSuccessAt = num("lastSuccessAt"),
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                // Corrupt health JSON is ignored and rebuilt from future syncs.
+            }
+        }
+        relayHealth.clear()
+        relayHealth.putAll(loaded)
+        pruneHealth()
+        saveHealth()
+    }
+
+    private fun pruneHealth() {
+        val keys = relayEntries.map { RelayDirectory.normalizeRelayURL(it.url) }.toSet()
+        relayHealth.keys.retainAll(keys)
+    }
+
+    private fun saveHealth() {
+        val keys = relayEntries.map { RelayDirectory.normalizeRelayURL(it.url) }.toSet()
+        val parts = relayHealth.keys.sorted().filter { it in keys }.mapNotNull { key ->
+            val h = relayHealth[key] ?: return@mapNotNull null
+            "{\"url\":${Json.escape(key)},\"consecutiveFailures\":${h.consecutiveFailures}," +
+                "\"firstFailureAt\":${h.firstFailureAt ?: "null"}," +
+                "\"lastFailureAt\":${h.lastFailureAt ?: "null"}," +
+                "\"lastSuccessAt\":${h.lastSuccessAt ?: "null"}}"
+        }
+        store.setSetting(relayHealthKey, "[" + parts.joinToString(",") + "]")
+    }
+
+    private fun updateRelayHealth(statuses: List<RelayStatus>, nowMs: Long) {
+        val total = statuses.size
+        if (total == 0) return
+        val healthyCount = statuses.count { it.reachable }
+        val unreachableCount = total - healthyCount
+        val minHealthy = when {
+            total <= 2 -> 1
+            total == 3 -> 2
+            else -> maxOf(3, (total * 2 + 2) / 3)
+        }
+        // Network-wide/partial outages must not count as individual relay failures.
+        val countFailures = unreachableCount > 0 && healthyCount >= minHealthy
+        for (status in statuses) {
+            val key = RelayDirectory.normalizeRelayURL(status.relay)
+            var h = relayHealth[key] ?: RelayHealth(url = key)
+            if (status.reachable) {
+                h = h.copy(consecutiveFailures = 0, firstFailureAt = null, lastSuccessAt = nowMs)
+            } else if (countFailures) {
+                val first = if (h.consecutiveFailures == 0) nowMs else h.firstFailureAt
+                h = h.copy(consecutiveFailures = h.consecutiveFailures + 1, firstFailureAt = first, lastFailureAt = nowMs)
+            }
+            relayHealth[key] = h
+        }
+        pruneHealth()
+        saveHealth()
+    }
+
+    private suspend fun fetchAll(client: RelayTransport, relays: List<String>, filter: String): List<Triple<String, List<String>?, String?>> =
+        coroutineScope {
+            relays.map { relay ->
+                async(Dispatchers.IO) {
+                    try {
+                        Triple(relay, client.fetch(filter, relay), null)
+                    } catch (e: Exception) {
+                        Triple(relay, null, e.message ?: e.javaClass.simpleName)
+                    }
+                }
+            }.awaitAll()
+        }
+
+    private fun wrapFilter(limit: Int = 5000): String =
+        "{\"kinds\":[1059],\"#p\":[\"$identityPubHex\"],\"limit\":$limit}"
+
+    /**
+     * Queries healthy peers for NIP-66 kind-30166 events, live-probes the failed relay and the
+     * candidate, and replaces at most one relay per sync when all safety checks pass.
+     */
+    private suspend fun discoverReplacementIfNeeded(
+        client: RelayTransport,
+        statuses: List<RelayStatus>,
+        nowMs: Long,
+    ): List<RelayReplacement> {
+        val replacements = ArrayList<RelayReplacement>()
+        if (discoveryConfig.maxReplacementsPerSync <= 0) return replacements
+        val statusByKey = HashMap<String, RelayStatus>()
+        for (status in statuses) statusByKey[RelayDirectory.normalizeRelayURL(status.relay)] = status
+        val eligible = ArrayList<RelayEntry>()
+        for (entry in relayEntries) {
+            val key = RelayDirectory.normalizeRelayURL(entry.url)
+            val status = statusByKey[key]
+            if (status == null || status.reachable) continue
+            val h = relayHealth[key] ?: continue
+            val first = h.firstFailureAt ?: continue
+            if (h.consecutiveFailures >= discoveryConfig.failureThreshold && nowMs - first >= discoveryConfig.minFailureSpanMs) {
+                eligible.add(entry)
+            }
+        }
+        if (eligible.isEmpty()) return replacements
+        if (discoveryConfig.discoveryCooldownMs > 0) {
+            val last = settingLong(relayDiscoveryLastAtKey)
+            if (last > 0 && nowMs - last < discoveryConfig.discoveryCooldownMs) return replacements
+        }
+        val healthySources = statuses.filter { it.reachable }.map { it.relay }
+        val probeFilter = wrapFilter(limit = 1)
+        for (oldEntry in eligible) {
+            if (replacements.size >= discoveryConfig.maxReplacementsPerSync) break
+            val oldKey = RelayDirectory.normalizeRelayURL(oldEntry.url)
+            // Re-probe the old relay first: if it answers now, the failure was transient and it stays.
+            val oldProbeOk = try {
+                client.fetch(probeFilter, oldEntry.url)
+                true
+            } catch (e: Exception) {
+                false
+            }
+            if (oldProbeOk) {
+                val h = relayHealth[oldKey] ?: RelayHealth(url = oldKey)
+                relayHealth[oldKey] = h.copy(consecutiveFailures = 0, firstFailureAt = null, lastSuccessAt = nowMs)
+                saveHealth()
+                continue
+            }
+            store.setSetting(relayDiscoveryLastAtKey, nowMs.toString())
+            if (healthySources.isEmpty()) continue
+            val monitorFilter = "{\"kinds\":[30166],\"#N\":[\"59\"],\"limit\":500}"
+            val monitorResults = fetchAll(client, healthySources, monitorFilter)
+            val rawEvents = ArrayList<String>()
+            for ((_, events, _) in monitorResults) {
+                if (events != null) rawEvents.addAll(events)
+            }
+            val events = rawEvents.mapNotNull { NostrEvent.parse(it) }
+            val existingKeys = relayEntries.map { RelayDirectory.normalizeRelayURL(it.url) }.toSet()
+            val candidates = Nip66RelayDiscovery.selectCandidates(
+                events = events,
+                existingRelayKeys = existingKeys,
+                nowSeconds = nowMs / 1000,
+                config = discoveryConfig,
+            )
+            if (candidates.isEmpty()) continue
+            for (candidate in candidates) {
+                val candidateOk = try {
+                    client.fetch(probeFilter, candidate.url)
+                    true
+                } catch (e: Exception) {
+                    false
+                }
+                if (!candidateOk) continue
+                val newEntry = RelayEntry(candidate.url, oldEntry.read, oldEntry.write)
+                val idx = relayEntries.indexOfFirst { RelayDirectory.normalizeRelayURL(it.url) == oldKey }
+                if (idx < 0) break
+                val updated = relayEntries.toMutableList()
+                updated[idx] = newEntry
+                val cleaned = try { RelayDirectory.normalizeEntries(updated) } catch (e: Exception) { break }
+                relayEntries = cleaned
+                persistEntries(cleaned)
+                relayHealth.remove(oldKey)
+                val newKey = RelayDirectory.normalizeRelayURL(newEntry.url)
+                relayHealth[newKey] = RelayHealth(url = newKey, lastSuccessAt = nowMs)
+                pruneHealth()
+                saveHealth()
+                markRelayListDirty()
+                store.setSetting(relayDiscoveryLastAtKey, nowMs.toString())
+                replacements.add(RelayReplacement(oldEntry.url, newEntry.url))
+                break
+            }
+        }
+        return replacements
+    }
+
+    /**
+     * Fetches and reconciles the identity's NIP-65 kind-10002 relay list and publishes local
+     * changes (manual edits, QR hints, discovery replacements) to the write relays.
+     */
+    private suspend fun syncRelayListMetadata(client: RelayTransport, nowMs: Long) {
+        val entries = relayEntries
+        val filter = "{\"kinds\":[10002],\"authors\":[\"$identityPubHex\"],\"limit\":5}"
+        val fetchResults = fetchAll(client, entries.map { it.url }, filter)
+        val rawEvents = ArrayList<String>()
+        for ((_, events, _) in fetchResults) {
+            if (events != null) rawEvents.addAll(events)
+        }
+        var best: NostrEvent? = null
+        val seenIds = HashSet<String>()
+        for (raw in rawEvents) {
+            val ev = NostrEvent.parse(raw) ?: continue
+            if (ev.kind != Nip65RelayList.kind || ev.pubkey != identityPubHex || !ev.verify()) continue
+            val id = ev.id ?: continue
+            if (!seenIds.add(id)) continue
+            val current = best
+            if (current != null) {
+                val currentId = current.id ?: ""
+                if (ev.createdAt > current.createdAt || (ev.createdAt == current.createdAt && id < currentId)) best = ev
+            } else {
+                best = ev
+            }
+        }
+        var dirty = relayListDirty
+        var lastSeenAt = settingLong(relayListLastSeenAtKey)
+        var lastSeenId = settingString(relayListLastSeenIdKey) ?: ""
+        val updatedAtMs = settingLong(relayListUpdatedAtKey)
+        val remote = best
+        val remoteId = remote?.id
+        if (remote != null && remoteId != null) {
+            val beats = remote.createdAt > lastSeenAt || (remote.createdAt == lastSeenAt && (lastSeenId.isEmpty() || remoteId < lastSeenId))
+            val remoteEntries = if (beats) Nip65RelayList.parseEntries(remote) else null
+            if (remoteEntries != null) {
+                val localWins = dirty && updatedAtMs / 1000 >= remote.createdAt
+                if (localWins) {
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
+                    val pendingRaw = settingString(relayListPendingEventKey) ?: ""
+                    val pending = if (pendingRaw.isNotEmpty()) NostrEvent.parse(pendingRaw) else null
+                    if (pending != null && pending.createdAt <= remote.createdAt) {
+                        store.setSetting(relayListPendingEventKey, "")
+                    }
+                } else {
+                    relayEntries = remoteEntries
+                    persistEntries(remoteEntries)
+                    pruneHealth()
+                    saveHealth()
+                    dirty = false
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
+                    store.setSetting(relayListDirtyKey, "0")
+                    store.setSetting(relayListPendingEventKey, "")
+                    store.setSetting(relayListUpdatedAtKey, (remote.createdAt * 1000).toString())
+                }
+            }
+        }
+        store.setSetting(relayListLastSeenAtKey, lastSeenAt.toString())
+        store.setSetting(relayListLastSeenIdKey, lastSeenId)
+        if (!dirty) return
+        val lastPublishedAt = settingLong(relayListLastPublishedAtKey)
+        val nowSec = nowMs / 1000
+        var pendingEvent: NostrEvent? = null
+        val pendingRaw = settingString(relayListPendingEventKey) ?: ""
+        if (pendingRaw.isNotEmpty()) {
+            val ev = NostrEvent.parse(pendingRaw)
+            if (ev != null && ev.kind == Nip65RelayList.kind && ev.pubkey == identityPubHex && ev.verify() &&
+                ev.createdAt > lastSeenAt && ev.createdAt > lastPublishedAt &&
+                ev.tags == Nip65RelayList.tags(relayEntries)) {
+                pendingEvent = ev
+            }
+        }
+        if (pendingEvent == null) {
+            val createdAt = maxOf(nowSec, maxOf(lastSeenAt, lastPublishedAt) + 1)
+            val ev = try {
+                Nip65RelayList.makeSignedEvent(relayEntries, identityPriv, identityPubHex, createdAt)
+            } catch (e: Exception) {
+                return
+            }
+            pendingEvent = ev
+            store.setSetting(relayListPendingEventKey, ev.signedJson())
+        }
+        val event = pendingEvent
+        val eventId = event.id ?: return
+        val writeRelays = relayEntries.filter { it.write }.map { it.url }
+        if (writeRelays.isEmpty()) return
+        val eventJson = event.signedJson()
+        var acked = false
+        val publishResults = coroutineScope {
+            writeRelays.map { relay ->
+                async(Dispatchers.IO) {
+                    try {
+                        client.publish(eventJson, relay)
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
+                }
+            }.awaitAll()
+        }
+        if (publishResults.any { it }) acked = true
+        if (acked) {
+            store.setSetting(relayListDirtyKey, "0")
+            store.setSetting(relayListPendingEventKey, "")
+            store.setSetting(relayListLastPublishedAtKey, event.createdAt.toString())
+            store.setSetting(relayListLastSeenAtKey, maxOf(lastSeenAt, event.createdAt).toString())
+            store.setSetting(relayListLastSeenIdKey, eventId)
+        }
+    }
+
     suspend fun sync(client: RelayTransport = RelayClient()): SyncSummary = withContext(Dispatchers.IO) {
         val started = now()
-        val relays = relayURLs
-        val statusMap = java.util.concurrent.ConcurrentHashMap<String, RelayStatus>()
-        relays.forEach { statusMap[it] = RelayStatus(it) }
+        val entriesSnapshot = relayEntries
+        val relays = entriesSnapshot.map { it.url }
+        val statusMap = LinkedHashMap<String, RelayStatus>()
+        val statusIndex = HashMap<String, Int>()
+        relays.forEachIndexed { i, r ->
+            statusMap[r] = RelayStatus(r)
+            statusIndex[r] = i
+        }
         var published = 0
         var duplicates = 0
         var applied = 0
         var invalid = 0
         val resurrectedTitles = ArrayList<String>()
 
-        // Phase 1: publish pending wraps to every relay
+        // Phase 1: publish pending wraps to the write/outbox relays.
+        val writeRelays = entriesSnapshot.filter { it.write }.map { it.url }
         val pending = store.pendingOutbox()
         for (entry in pending) {
             var acked = false
-            for (relay in relays) {
-                val cur = statusMap[relay]!!
+            for (relay in writeRelays) {
+                val cur = statusMap[relay] ?: continue
                 statusMap[relay] = cur.copy(publishAttempts = cur.publishAttempts + 1)
                 try {
                     client.publish(entry.wrapJson, relay)
@@ -230,27 +637,17 @@ class SyncEngine(
             }
         }
 
-        // Phase 2: fetch wraps concurrently from all relays
-        val filter = "{\"kinds\":[1059],\"#p\":[\"$identityPubHex\"],\"limit\":5000}"
-        val results: List<Pair<String, Result<List<String>>>> = coroutineScope {
-            relays.map { relay ->
-                async(Dispatchers.IO) {
-                    relay to try {
-                        Result.success(client.fetch(filter, relay))
-                    } catch (e: Exception) {
-                        Result.failure(e)
-                    }
-                }
-            }.awaitAll()
-        }
+        // Phase 2: fetch wraps addressed to this identity from all configured inbox/outbox relays.
+        val filter = wrapFilter()
+        val results = fetchAll(client, relays, filter)
         val allEvents = ArrayList<String>()
-        for ((relay, res) in results) {
-            val cur = statusMap[relay]!!
-            res.onSuccess { evs ->
-                statusMap[relay] = cur.copy(fetchOk = true, fetchedEvents = evs.size)
-                allEvents.addAll(evs)
-            }.onFailure { e ->
-                statusMap[relay] = cur.copy(fetchError = e.message ?: e.javaClass.simpleName)
+        for ((relay, events, err) in results) {
+            val cur = statusMap[relay] ?: continue
+            if (events != null) {
+                statusMap[relay] = cur.copy(fetchOk = true, fetchedEvents = events.size)
+                allEvents.addAll(events)
+            } else {
+                statusMap[relay] = cur.copy(fetchError = err ?: "fetch failed")
             }
         }
 
@@ -272,6 +669,15 @@ class SyncEngine(
                 is IngestOutcome.Invalid -> invalid += 1
             }
         }
+
+        // Update per-relay health with hysteresis, then discover replacements only for confirmed-unusable relays.
+        val healthNow = now()
+        val statuses = relays.map { statusMap[it]!! }
+        updateRelayHealth(statuses, healthNow)
+        val replaced = discoverReplacementIfNeeded(client, statuses, healthNow)
+        // Reconcile/advertise the shared NIP-65 relay list (includes any discovery replacement).
+        syncRelayListMetadata(client, now())
+
         val finished = now()
         val summary = SyncSummary(
             startedAt = started,
@@ -283,7 +689,8 @@ class SyncEngine(
             resurrectedTitles = resurrectedTitles,
             duplicates = duplicates,
             invalid = invalid,
-            relays = relays.map { statusMap[it]!! },
+            relays = statuses,
+            replacedRelays = if (replaced.isEmpty()) null else replaced,
         )
         saveLastSync(summary)
         summary
@@ -292,19 +699,18 @@ class SyncEngine(
     companion object {
         /** Settings key holding the last completed sync summary as JSON (persists across relaunches). */
         const val lastSyncSettingKey = "last_sync"
+        const val relayEntriesSettingKey = "relay_entries"
+        const val relayListDirtyKey = "relay_list_dirty"
+        const val relayListUpdatedAtKey = "relay_list_updated_at"
+        const val relayListPendingEventKey = "relay_list_pending_event"
+        const val relayListLastPublishedAtKey = "relay_list_last_published_at"
+        const val relayListLastSeenAtKey = "relay_list_last_seen_at"
+        const val relayListLastSeenIdKey = "relay_list_last_seen_id"
+        const val relayHealthKey = "relay_health"
+        const val relayDiscoveryLastAtKey = "relay_discovery_last_at"
 
         /** A relay URL must be a ws:// or wss:// URL with a non-empty host and no whitespace. */
-        fun isValidRelayUrl(raw: String): Boolean {
-            val s = raw.trim()
-            if (s.isEmpty() || s.any { it.isWhitespace() }) return false
-            return try {
-                val uri = java.net.URI(s)
-                val scheme = uri.scheme?.lowercase()
-                (scheme == "ws" || scheme == "wss") && !uri.host.isNullOrEmpty()
-            } catch (e: Exception) {
-                false
-            }
-        }
+        fun isValidRelayUrl(raw: String): Boolean = RelayDirectory.isValidRelayURL(raw)
 
         /** Validates and parses an identity private key (64-char hex or bech32 nsec). */
         fun parseIdentity(source: String): ByteArray {

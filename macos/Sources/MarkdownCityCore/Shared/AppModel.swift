@@ -50,7 +50,7 @@ public final class AppModel: ObservableObject {
         store = try SQLiteStore(path: dbPath)
         let priv = try SyncEngine.loadOrCreateIdentity(store: store)
         engine = try SyncEngine(store: store, identityPriv: priv)
-        relaysText = engine.relayURLs.joined(separator: "\n")
+        relaysText = engine.relayText
         identityNsec = engine.nsec
         lastSync = engine.loadLastSync()
         if let persisted = lastSync { statusMessage = summaryMessage(persisted) }
@@ -317,7 +317,16 @@ public final class AppModel: ObservableObject {
             let more = s.resurrectedTitles.count > 3 ? " (+\(s.resurrectedTitles.count - 3) more)" : ""
             msg += " · restored by newer edit: \(shown)\(more)"
         }
+        msg += relayReplacementSuffix(s)
         return msg
+    }
+
+    /// Compact suffix describing relays replaced by NIP-66 discovery during the sync.
+    public func relayReplacementSuffix(_ s: SyncSummary) -> String {
+        guard let replacements = s.replacedRelays, !replacements.isEmpty else { return "" }
+        let shown = replacements.prefix(2).map { "\($0.old) → \($0.new)" }.joined(separator: ", ")
+        let more = replacements.count > 2 ? " (+\(replacements.count - 2) more)" : ""
+        return " · relay replaced: \(shown)\(more)"
     }
 
     public func syncNow() {
@@ -326,10 +335,14 @@ public final class AppModel: ObservableObject {
         statusMessage = "Syncing with \(engine.relayURLs.count) relay(s)…"
         let eng = engine
         let openedBeforeSync = selectedId
+        let relaysBeforeSync = engine.relayText
         Task {
             let summary = await eng.sync()
             self.syncing = false
             self.lastSync = summary
+            if self.relaysText == relaysBeforeSync {
+                self.relaysText = self.engine.relayText
+            }
             self.refresh()
             var msg = self.summaryBase(summary)
             if let opened = openedBeforeSync, self.selectedId == nil, (try? self.store.getNote(opened))?.deleted == true {
@@ -340,6 +353,7 @@ public final class AppModel: ObservableObject {
                 let more = summary.resurrectedTitles.count > 3 ? " (+\(summary.resurrectedTitles.count - 3) more)" : ""
                 msg += " · restored by newer edit: \(shown)\(more)"
             }
+            msg += self.relayReplacementSuffix(summary)
             self.statusMessage = msg
         }
     }
@@ -351,9 +365,8 @@ public final class AppModel: ObservableObject {
 
     public func saveRelays() {
         do {
-            let urls = relaysText.split(whereSeparator: { $0 == "\n" || $0 == "," }).map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            try engine.setRelays(urls)
-            relaysText = engine.relayURLs.joined(separator: "\n")
+            try engine.setRelayText(relaysText)
+            relaysText = engine.relayText
             let msg = "Relays saved (\(engine.relayURLs.count))"
             statusMessage = msg
             settingsMessage = msg
@@ -385,6 +398,30 @@ public final class AppModel: ObservableObject {
         do {
             try engine.importIdentity(text)
             identityNsec = engine.nsec
+            let msg = "Identity imported: \(engine.identityPubHex.prefix(12))…"
+            statusMessage = msg
+            settingsMessage = msg
+            refresh()
+            return true
+        } catch {
+            let msg = "Import failed: \(error.localizedDescription)"
+            statusMessage = msg
+            settingsMessage = msg
+            return false
+        }
+    }
+
+    /// Pairing QR payload containing the versioned nsec URI and current relay hints.
+    public var identityQRPayload: String { engine.identityQRPayload() }
+
+    /// Imports identity (and relay hints) decoded from a pairing QR code. Callers warn first
+    /// when local notes/pending changes exist, then trigger sync to pull shared notes.
+    @discardableResult
+    public func importIdentityFromQR(_ text: String) -> Bool {
+        do {
+            _ = try engine.importIdentity(fromQR: text)
+            identityNsec = engine.nsec
+            relaysText = engine.relayText
             let msg = "Identity imported: \(engine.identityPubHex.prefix(12))…"
             statusMessage = msg
             settingsMessage = msg

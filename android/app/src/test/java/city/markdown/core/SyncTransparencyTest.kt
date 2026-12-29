@@ -1,6 +1,11 @@
 package city.markdown.core
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json as KJ
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -33,7 +38,13 @@ private class FakeRelayTransport(
     override fun fetch(filterJson: String, relayUrl: String, timeoutMs: Long): List<String> {
         synchronized(lock) {
             if (relayUrl in failing) throw RelayFailure("timeout after 20s")
-            return eventsByRelay[relayUrl]?.toList() ?: emptyList()
+            val all = eventsByRelay[relayUrl]?.toList() ?: emptyList()
+            val wanted = try {
+                val obj = KJ.parseToJsonElement(filterJson) as? JsonObject
+                (obj?.get("kinds") as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }?.toSet()
+            } catch (e: Exception) { null }
+            if (wanted == null) return all
+            return all.filter { raw -> NostrEvent.parse(raw)?.kind?.let { it in wanted } == true }
         }
     }
 
@@ -78,7 +89,10 @@ class SyncTransparencyTest {
         assertNotNull(bad.fetchError)
         assertFalse(bad.fetchOk)
         assertTrue(transport.published("wss://bad.example").isEmpty())
-        assertEquals(1, transport.published("wss://good.example").size)
+        val goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(it)?.kind == 1059 }
+        assertEquals(1, goodWraps.size)
+        val goodLists = transport.published("wss://good.example").filter { NostrEvent.parse(it)?.kind == 10002 }
+        assertEquals(1, goodLists.size)
 
         // Persisted JSON survives a relaunch (new SyncEngine over the same store) and decodes identically.
         val raw = store.getSetting(SyncEngine.lastSyncSettingKey)
@@ -123,9 +137,10 @@ class SyncTransparencyTest {
         assertEquals(0, retry.pendingRemaining)
         assertEquals(1, retry.reachableRelayCount)
         assertFalse(retry.allRelaysFailed)
-        assertEquals(listOf(wrapJson), transport.published("wss://good.example"))
+        val goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(it)?.kind == 1059 }
+        assertEquals(listOf(wrapJson), goodWraps)
         assertTrue(transport.published("wss://bad.example").isEmpty())
-        assertEquals(wrapId, NostrEvent.parse(transport.published("wss://good.example")[0])?.id)
+        assertEquals(wrapId, NostrEvent.parse(goodWraps[0])?.id)
         assertFalse(retry.relays.first { it.relay == "wss://bad.example" }.reachable)
         assertTrue(retry.relays.first { it.relay == "wss://bad.example" }.hasFailures)
         assertEquals(0, store.outboxPendingCount())
@@ -140,7 +155,9 @@ class SyncTransparencyTest {
         val clean = a.sync(transport)
         assertEquals(0, clean.published)
         assertEquals(0, clean.relays.first { it.relay == "wss://good.example" }.publishAttempts)
-        assertEquals(1, transport.published("wss://good.example").size)
+        val allGood = transport.published("wss://good.example")
+        assertEquals(1, allGood.count { NostrEvent.parse(it)?.kind == 1059 })
+        assertEquals(1, allGood.count { NostrEvent.parse(it)?.kind == 10002 })
     }
 
     @Test fun syncStatusJsonRoundTripAndCorruptHandling() {

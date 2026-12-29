@@ -28,9 +28,13 @@ enum CLI {
         print(s)
     }
 
+    static func entriesJSON(_ entries: [RelayEntry]) -> String {
+        "[" + entries.map { "{\"url\":\(JsonUtil.escape($0.url)),\"read\":\($0.read),\"write\":\($0.write)}" }.joined(separator: ",") + "]"
+    }
+
     static func run(_ args: [String]) {
         guard let cmd = args.first else {
-            print("usage: --cli <create|update|delete|list|get|search|sync|identity|import-identity|set-relays|relays|dump-outbox|ingest|stats> [--db path] ...")
+            print("usage: --cli <create|update|delete|list|get|search|sync|identity|import-identity|pair-qr|import-qr|set-relays|relay-entries|relays|dump-outbox|ingest|stats> [--db path] ...")
             return
         }
         do {
@@ -83,7 +87,8 @@ enum CLI {
                     return "{\"relay\":\(JsonUtil.escape(r.relay)),\"publish_attempts\":\(r.publishAttempts),\"publish_successes\":\(r.publishSuccesses),\"publish_errors\":\(errs),\"fetch_ok\":\(fetchOkJson),\"fetched_events\":\(r.fetchedEvents),\"fetch_error\":\(fetchErrJson)}"
                 }
                 let resurrectedJson = "[" + summary.resurrectedTitles.map { JsonUtil.escape($0) }.joined(separator: ",") + "]"
-                let prefix = "{\"published\":\(summary.published),\"pending_remaining\":\(summary.pendingRemaining),\"fetched_events\":\(summary.fetchedEvents),\"applied_ops\":\(summary.appliedOps),\"resurrected\":\(resurrectedJson),\"duplicates\":\(summary.duplicates),\"invalid\":\(summary.invalid),\"relays\":["
+                let replacedJson = "[" + (summary.replacedRelays ?? []).map { "{\"old\":\(JsonUtil.escape($0.old)),\"new\":\(JsonUtil.escape($0.new))}" }.joined(separator: ",") + "]"
+                let prefix = "{\"published\":\(summary.published),\"pending_remaining\":\(summary.pendingRemaining),\"fetched_events\":\(summary.fetchedEvents),\"applied_ops\":\(summary.appliedOps),\"resurrected\":\(resurrectedJson),\"duplicates\":\(summary.duplicates),\"invalid\":\(summary.invalid),\"replaced_relays\":\(replacedJson),\"relays\":["
                 print(prefix + relaysJson.joined(separator: ",") + "]}")
             case "identity":
                 let (engine, _) = try makeEngine(args)
@@ -93,11 +98,27 @@ enum CLI {
                 guard let key = value(args, "--key") else { throw StoreError.invalid("missing --key") }
                 try engine.importIdentity(key)
                 print("{\"npub\":\(JsonUtil.escape(engine.npub)),\"pubkey\":\(JsonUtil.escape(engine.identityPubHex)),\"nsec\":\(JsonUtil.escape(engine.nsec))}")
+            case "pair-qr":
+                let (engine, _) = try makeEngine(args)
+                let payload = engine.identityQRPayload()
+                print("{\"payload\":\(JsonUtil.escape(payload)),\"nsec\":\(JsonUtil.escape(engine.nsec)),\"npub\":\(JsonUtil.escape(engine.npub)),\"pubkey\":\(JsonUtil.escape(engine.identityPubHex)),\"relays\":\(JsonUtil.stringArray(engine.relayURLs)),\"relay_entries\":\(entriesJSON(engine.relayEntries))}")
+            case "import-qr":
+                let (engine, _) = try makeEngine(args)
+                guard let payload = value(args, "--payload") else { throw StoreError.invalid("missing --payload") }
+                _ = try engine.importIdentity(fromQR: payload)
+                print("{\"npub\":\(JsonUtil.escape(engine.npub)),\"pubkey\":\(JsonUtil.escape(engine.identityPubHex)),\"nsec\":\(JsonUtil.escape(engine.nsec)),\"relays\":\(JsonUtil.stringArray(engine.relayURLs)),\"relay_entries\":\(entriesJSON(engine.relayEntries))}")
             case "set-relays":
                 let (engine, _) = try makeEngine(args)
-                guard let relays = value(args, "--relays") else { throw StoreError.invalid("missing --relays") }
-                try engine.setRelays(relays.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) })
-                print("{\"relays\":\(JsonUtil.stringArray(engine.relayURLs))}")
+                if let spec = value(args, "--spec") {
+                    try engine.setRelayText(spec)
+                } else {
+                    guard let relays = value(args, "--relays") else { throw StoreError.invalid("missing --relays") }
+                    try engine.setRelays(relays.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) })
+                }
+                print("{\"relays\":\(JsonUtil.stringArray(engine.relayURLs)),\"relay_entries\":\(entriesJSON(engine.relayEntries))}")
+            case "relay-entries":
+                let (engine, _) = try makeEngine(args)
+                print("{\"relays\":\(JsonUtil.stringArray(engine.relayURLs)),\"relay_entries\":\(entriesJSON(engine.relayEntries)),\"relay_list_dirty\":\(engine.relayListDirty ? "true" : "false")}")
             case "relays":
                 let (engine, _) = try makeEngine(args)
                 print("{\"relays\":\(JsonUtil.stringArray(engine.relayURLs))}")

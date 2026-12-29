@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import city.markdown.core.IdentityQR
 import city.markdown.core.Note
 import city.markdown.core.NoteVersion
 import city.markdown.core.RelayStatus
@@ -707,18 +709,79 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
 fun EinkSettingsScreen(vm: AppViewModel) {
     var importText by remember { mutableStateOf("") }
     var pendingImport by remember { mutableStateOf<String?>(null) }
+    var pendingImportIsQR by remember { mutableStateOf(false) }
+    var showQR by remember { mutableStateOf(false) }
+    var scanningQR by remember { mutableStateOf(false) }
+    var pendingQR by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     fun copyText(label: String, value: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(label, value))
         vm.statusMessage = "$label copied to clipboard"
     }
+    fun importQRPayload(payload: String) {
+        if (vm.importIdentityFromQR(payload)) {
+            vm.syncNow(scope)
+        }
+    }
+    fun handleScanned(payload: String) {
+        try {
+            IdentityQR.parse(payload)
+        } catch (e: Exception) {
+            vm.statusMessage = "Import failed: ${e.message}"
+            return
+        }
+        val warning = vm.importWarningMessage()
+        if (warning != null) pendingQR = payload else importQRPayload(payload)
+    }
+    if (showQR) {
+        QRCodeDialog(payload = vm.identityQRPayload(), onDismiss = { showQR = false })
+        return
+    }
+    if (scanningQR) {
+        QRScannerDialog(
+            onDismiss = { scanningQR = false },
+            onScanned = { code ->
+                scanningQR = false
+                handleScanned(code)
+            },
+        )
+        return
+    }
+    val pendingQRValue = pendingQR
+    if (pendingQRValue != null) {
+        val cancelQRImport = {
+            pendingQR = null
+            vm.statusMessage = "Identity import cancelled; current identity unchanged."
+        }
+        EinkDialogScreen(
+            title = "Import new identity?",
+            message = vm.importWarningMessage() ?: "",
+            onBack = cancelQRImport,
+            actions = listOf(
+                EinkDialogAction(label = "Cancel", onClick = cancelQRImport, testTag = "qr-import-cancel"),
+                EinkDialogAction(
+                    label = "Import anyway",
+                    onClick = {
+                        pendingQR = null
+                        importQRPayload(pendingQRValue)
+                    },
+                    primary = true,
+                    testTag = "qr-import-confirm",
+                ),
+            ),
+        )
+        return
+    }
     val pending = pendingImport
     if (pending != null) {
         val cancelImport = {
             pendingImport = null
+            pendingImportIsQR = false
             vm.statusMessage = "Identity import cancelled; current identity unchanged."
         }
+        val pendingIsQR = pendingImportIsQR
         EinkDialogScreen(
             title = "Import new identity?",
             message = vm.importWarningMessage() ?: "",
@@ -729,7 +792,9 @@ fun EinkSettingsScreen(vm: AppViewModel) {
                     label = "Import anyway",
                     onClick = {
                         pendingImport = null
-                        if (vm.importIdentity(pending)) importText = ""
+                        pendingImportIsQR = false
+                        if (pendingIsQR) importQRPayload(pending)
+                        else if (vm.importIdentity(pending)) importText = ""
                     },
                     primary = true,
                     testTag = "import-confirm",
@@ -820,11 +885,19 @@ fun EinkSettingsScreen(vm: AppViewModel) {
                     modifier = Modifier.testTag("nsec-text"),
                 )
             }
+            Spacer(Modifier.height(10.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                EinkButton("Show pairing QR", onClick = { showQR = true }, modifier = Modifier.testTag("show-qr-button"))
+                EinkButton("Scan pairing QR", onClick = { scanningQR = true }, modifier = Modifier.testTag("scan-qr-button"))
+            }
             Spacer(Modifier.height(12.dp))
             EinkTextField(
                 value = importText,
                 onValueChange = { importText = it },
-                label = "Import nsec1… or 64-char hex private key",
+                label = "Import nsec1…, 64-char hex key, or pairing link",
                 singleLine = false,
                 modifier = Modifier.fillMaxWidth(),
                 modifierForField = Modifier.testTag("import-nsec-field"),
@@ -833,18 +906,29 @@ fun EinkSettingsScreen(vm: AppViewModel) {
             EinkButton(
                 text = "Import identity",
                 onClick = {
-                    val valid = try {
-                        SyncEngine.parseIdentity(importText)
-                        true
-                    } catch (e: Exception) {
-                        false
-                    }
-                    if (!valid) {
-                        vm.importIdentity(importText)
+                    val trimmed = importText.trim()
+                    if (IdentityQR.looksLikePairingPayload(trimmed)) {
+                        if (vm.importWarningMessage() != null) {
+                            pendingImportIsQR = true
+                            pendingImport = trimmed
+                        } else if (vm.importIdentityFromQR(trimmed)) {
+                            importText = ""
+                            vm.syncNow(scope)
+                        }
                     } else {
-                        val warning = vm.importWarningMessage()
-                        if (warning != null) pendingImport = importText
-                        else if (vm.importIdentity(importText)) importText = ""
+                        val valid = try {
+                            SyncEngine.parseIdentity(trimmed)
+                            true
+                        } catch (e: Exception) {
+                            false
+                        }
+                        if (!valid) {
+                            vm.importIdentity(trimmed)
+                        } else {
+                            val warning = vm.importWarningMessage()
+                            if (warning != null) pendingImport = trimmed
+                            else if (vm.importIdentity(trimmed)) importText = ""
+                        }
                     }
                 },
                 modifier = Modifier.testTag("import-nsec-button"),
@@ -852,7 +936,14 @@ fun EinkSettingsScreen(vm: AppViewModel) {
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = Color.Black, thickness = 1.dp)
             Spacer(Modifier.height(12.dp))
-            Text("Relays (one ws:// or wss:// URL per line)", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
+            Text("Relays (one ws:// or wss:// URL per line; optional read/write role)", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
+            Text(
+                "A plain URL is both inbox and outbox. Append read or write to set NIP-65 roles; the list is shared across devices.",
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+            )
             Spacer(Modifier.height(8.dp))
             EinkTextField(
                 value = vm.relaysText,

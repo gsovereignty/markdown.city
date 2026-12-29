@@ -350,7 +350,10 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         XCTAssertNotNil(bad.fetchError)
         XCTAssertFalse(bad.fetchOk)
         XCTAssertTrue(transport.published("wss://bad.example").isEmpty)
-        XCTAssertEqual(transport.published("wss://good.example").count, 1)
+        let goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 1059 }
+        XCTAssertEqual(goodWraps.count, 1)
+        let goodLists = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 10002 }
+        XCTAssertEqual(goodLists.count, 1)
 
         // A fresh engine over the same SQLite file (app relaunch) reports the identical status.
         let reopened = try makeEngine(dir, identity: identity)
@@ -394,9 +397,12 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         XCTAssertEqual(retry.pendingRemaining, 0)
         XCTAssertEqual(retry.reachableRelayCount, 1)
         XCTAssertFalse(retry.allRelaysFailed)
-        XCTAssertEqual(transport.published("wss://good.example"), [wrapJson])
+        let goodWraps = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 1059 }
+        XCTAssertEqual(goodWraps, [wrapJson])
         XCTAssertTrue(transport.published("wss://bad.example").isEmpty)
-        XCTAssertEqual(NostrEvent.parse(json: transport.published("wss://good.example")[0])?.id, wrapId)
+        XCTAssertEqual(NostrEvent.parse(json: goodWraps[0])?.id, wrapId)
+        let goodLists = transport.published("wss://good.example").filter { NostrEvent.parse(json: $0)?.kind == 10002 }
+        XCTAssertEqual(goodLists.count, 1)
         XCTAssertEqual(retry.relays.first { $0.relay == "wss://bad.example" }?.reachable, false)
         XCTAssertEqual(retry.relays.first { $0.relay == "wss://bad.example" }?.hasFailures, true)
         XCTAssertEqual(try a.store.outboxPendingCount(), 0)
@@ -411,7 +417,9 @@ final class SyncAndCryptoFlowTests: XCTestCase {
         let clean = await a.sync(client: transport)
         XCTAssertEqual(clean.published, 0)
         XCTAssertEqual(clean.relays.first { $0.relay == "wss://good.example" }?.publishAttempts, 0)
-        XCTAssertEqual(transport.published("wss://good.example").count, 1)
+        let allGood = transport.published("wss://good.example")
+        XCTAssertEqual(allGood.filter { NostrEvent.parse(json: $0)?.kind == 1059 }.count, 1)
+        XCTAssertEqual(allGood.filter { NostrEvent.parse(json: $0)?.kind == 10002 }.count, 1)
     }
 
     func testLoadLastSyncHandlesMissingAndCorruptData() throws {
@@ -456,7 +464,17 @@ final class FakeRelayTransport: RelayTransport {
         lock.lock()
         defer { lock.unlock() }
         if failing.contains(relayUrl) { throw RelayFailure("timeout after 20s") }
-        return eventsByRelay[relayUrl] ?? []
+        let all = eventsByRelay[relayUrl] ?? []
+        if let data = filterJson.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rawKinds = obj["kinds"] as? [Any] {
+            let wanted = Set(rawKinds.compactMap { ($0 as? NSNumber)?.intValue })
+            return all.filter { raw in
+                guard let ev = NostrEvent.parse(json: raw) else { return false }
+                return wanted.contains(ev.kind)
+            }
+        }
+        return all
     }
 
     func published(_ relayUrl: String) -> [String] {

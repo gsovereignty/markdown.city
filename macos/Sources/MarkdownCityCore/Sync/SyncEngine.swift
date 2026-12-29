@@ -49,6 +49,8 @@ public struct SyncSummary: Equatable, Codable {
     public var duplicates: Int
     public var invalid: Int
     public var relays: [RelayStatus]
+    /// Relays replaced by NIP-66 discovery during this sync (old -> new); absent when none.
+    public var replacedRelays: [RelayReplacement]? = nil
 
     public init(
         startedAt: Int64,
@@ -60,7 +62,8 @@ public struct SyncSummary: Equatable, Codable {
         resurrectedTitles: [String],
         duplicates: Int,
         invalid: Int,
-        relays: [RelayStatus]
+        relays: [RelayStatus],
+        replacedRelays: [RelayReplacement]? = nil
     ) {
         self.startedAt = startedAt
         self.finishedAt = finishedAt
@@ -72,6 +75,7 @@ public struct SyncSummary: Equatable, Codable {
         self.duplicates = duplicates
         self.invalid = invalid
         self.relays = relays
+        self.replacedRelays = replacedRelays
     }
 
     /// Number of relays that acknowledged a publish or completed a fetch during this sync.
@@ -90,18 +94,36 @@ public enum IngestOutcome: Equatable {
 public final class SyncEngine {
     /// Settings key holding the last completed sync summary as JSON (persists across relaunches).
     public static let lastSyncSettingKey = "last_sync"
+    public static let relayEntriesSettingKey = "relay_entries"
+    public static let relayListDirtyKey = "relay_list_dirty"
+    public static let relayListUpdatedAtKey = "relay_list_updated_at"
+    public static let relayListPendingEventKey = "relay_list_pending_event"
+    public static let relayListLastPublishedAtKey = "relay_list_last_published_at"
+    public static let relayListLastSeenAtKey = "relay_list_last_seen_at"
+    public static let relayListLastSeenIdKey = "relay_list_last_seen_id"
+    public static let relayHealthKey = "relay_health"
+    public static let relayDiscoveryLastAtKey = "relay_discovery_last_at"
 
     public let store: SQLiteStore
     public private(set) var identityPriv: [UInt8]
     public let deviceId: String
-    public private(set) var relayURLs: [String]
+    public private(set) var relayEntries: [RelayEntry]
+    public var relayURLs: [String] { relayEntries.map { $0.url } }
+    public let discoveryConfig: RelayDiscoveryConfig
     public var now: () -> Int64
+    private var relayHealth: [String: RelayHealth] = [:]
 
-    public init(store: SQLiteStore, identityPriv: [UInt8], now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
+    public init(
+        store: SQLiteStore,
+        identityPriv: [UInt8],
+        now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        discoveryConfig: RelayDiscoveryConfig = .default
+    ) throws {
         guard Secp256k1.isValidPrivateKey(identityPriv) else { throw StoreError.invalid("invalid identity private key") }
         self.store = store
         self.identityPriv = identityPriv
         self.now = now
+        self.discoveryConfig = discoveryConfig
         if let d = try store.getSetting("device_id"), !d.isEmpty {
             self.deviceId = d
         } else {
@@ -109,21 +131,68 @@ public final class SyncEngine {
             try store.setSetting("device_id", d)
             self.deviceId = d
         }
-        var stored: [String] = []
+
+        // URLs stay in the legacy `relays` array; optional NIP-65 read/write roles live in `relay_entries`.
+        var storedURLs: [String] = []
         var seen = Set<String>()
         if let raw = try store.getSetting("relays"), let data = raw.data(using: .utf8), let arr = try? JSONSerialization.jsonObject(with: data) as? [String] {
             for r in arr {
                 let s = r.trimmingCharacters(in: .whitespacesAndNewlines)
-                if SyncEngine.isValidRelayURL(s) && seen.insert(s).inserted { stored.append(s) }
+                if RelayDirectory.isValidRelayURL(s) && seen.insert(RelayDirectory.normalizeRelayURL(s)).inserted { storedURLs.append(s) }
             }
         }
-        if stored.isEmpty {
-            self.relayURLs = SyncSettings.defaultRelays
-            try store.setSetting("relays", JsonUtil.stringArray(SyncSettings.defaultRelays))
-        } else {
-            self.relayURLs = stored
-            try store.setSetting("relays", JsonUtil.stringArray(stored))
+        var roleByKey: [String: (read: Bool, write: Bool)] = [:]
+        if let rawEntries = try store.getSetting(SyncEngine.relayEntriesSettingKey),
+           let data = rawEntries.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [String] {
+            for spec in arr {
+                if let e = try? RelayDirectory.parseEntrySpec(spec) {
+                    roleByKey[RelayDirectory.normalizeRelayURL(e.url)] = (e.read, e.write)
+                }
+            }
         }
+        var loadedEntries: [RelayEntry]
+        let resetToDefaults: Bool
+        if storedURLs.isEmpty {
+            loadedEntries = RelayDirectory.entries(fromURLs: SyncSettings.defaultRelays)
+            resetToDefaults = true
+        } else {
+            loadedEntries = storedURLs.map { url in
+                let roles = roleByKey[RelayDirectory.normalizeRelayURL(url)] ?? (true, true)
+                return RelayEntry(url: url, read: roles.read, write: roles.write)
+            }
+            if !loadedEntries.contains(where: { $0.write }) {
+                loadedEntries = loadedEntries.map { RelayEntry(url: $0.url, read: true, write: true) }
+            }
+            resetToDefaults = false
+        }
+        self.relayEntries = loadedEntries
+        let sanitized = JsonUtil.stringArray(loadedEntries.map { $0.url })
+        let entrySpecs = JsonUtil.stringArray(loadedEntries.map { $0.spec })
+        if resetToDefaults {
+            try store.setSetting("relays", sanitized)
+            try store.setSetting(SyncEngine.relayEntriesSettingKey, entrySpecs)
+        } else {
+            if try store.getSetting("relays") != sanitized {
+                try store.setSetting("relays", sanitized)
+            }
+            if try store.getSetting(SyncEngine.relayEntriesSettingKey) != entrySpecs {
+                try store.setSetting(SyncEngine.relayEntriesSettingKey, entrySpecs)
+            }
+        }
+
+        // First run, legacy upgrade and relay reset advertise the shared list via NIP-65 on the next sync.
+        let existingDirty = try store.getSetting(SyncEngine.relayListDirtyKey)
+        if existingDirty == nil || resetToDefaults {
+            try store.setSetting(SyncEngine.relayListDirtyKey, "1")
+            try store.setSetting(SyncEngine.relayListUpdatedAtKey, "\(now())")
+            try store.setSetting(SyncEngine.relayListPendingEventKey, "")
+        } else if existingDirty == "1" {
+            if (try store.getSetting(SyncEngine.relayListUpdatedAtKey)) == nil {
+                try store.setSetting(SyncEngine.relayListUpdatedAtKey, "\(now())")
+            }
+        }
+        loadHealth()
     }
 
     // MARK: identity
@@ -173,20 +242,69 @@ public final class SyncEngine {
         try store.setSetting("identity_nsec", Hex.encode(key))
     }
 
+    /// Imports an identity scanned from a pairing QR payload, applying relay hints when present.
+    @discardableResult
+    public func importIdentity(fromQR raw: String) throws -> IdentityQRContent {
+        let content = try IdentityQR.parse(raw)
+        identityPriv = content.privKey
+        try store.setSetting("identity_nsec", Hex.encode(content.privKey))
+        if !content.relays.isEmpty {
+            try setRelayEntries(content.relays, markListDirty: true)
+        }
+        return content
+    }
+
+    /// Versioned QR payload for the current identity and configured relay list.
+    public func identityQRPayload() -> String {
+        IdentityQR.encode(entries: relayEntries, nsec: nsec)
+    }
+
     // MARK: relays
 
     /// A relay URL must be a ws:// or wss:// URL with a non-empty host and no whitespace.
     public static func isValidRelayURL(_ raw: String) -> Bool {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.isEmpty || s.contains(where: { $0.isWhitespace }) { return false }
-        guard let comps = URLComponents(string: s),
-              let scheme = comps.scheme?.lowercased(), scheme == "ws" || scheme == "wss",
-              let host = comps.host, !host.isEmpty else { return false }
-        return true
+        RelayDirectory.isValidRelayURL(raw)
     }
 
-    /// Validates and persists the relay list. Invalid URLs are rejected with an error instead of
-    /// being silently dropped, an empty list is rejected, and duplicates are removed.
+    public static func normalizeRelayURL(_ raw: String) -> String {
+        RelayDirectory.normalizeRelayURL(raw)
+    }
+
+    public var relayText: String {
+        relayEntries.map { $0.spec }.joined(separator: "\n")
+    }
+
+    public var relayListDirty: Bool {
+        settingString(SyncEngine.relayListDirtyKey) == "1"
+    }
+
+    public func relayHealthFor(_ url: String) -> RelayHealth? {
+        relayHealth[RelayDirectory.normalizeRelayURL(url)]
+    }
+
+    private func persistEntries(_ entries: [RelayEntry]) throws {
+        try store.setSetting("relays", JsonUtil.stringArray(entries.map { $0.url }))
+        try store.setSetting(SyncEngine.relayEntriesSettingKey, JsonUtil.stringArray(entries.map { $0.spec }))
+    }
+
+    private func markRelayListDirty() {
+        try? store.setSetting(SyncEngine.relayListDirtyKey, "1")
+        try? store.setSetting(SyncEngine.relayListUpdatedAtKey, "\(now())")
+        try? store.setSetting(SyncEngine.relayListPendingEventKey, "")
+    }
+
+    /// Validates and persists relay entries with inbox/outbox roles.
+    public func setRelayEntries(_ rawEntries: [RelayEntry], markListDirty: Bool = true) throws {
+        let cleaned = try RelayDirectory.normalizeEntries(rawEntries)
+        relayEntries = cleaned
+        try persistEntries(cleaned)
+        pruneHealth()
+        saveHealth()
+        if markListDirty { markRelayListDirty() }
+    }
+
+    /// Validates and persists the relay list (all entries read+write). Invalid URLs are rejected with
+    /// an error instead of being silently dropped, an empty list is rejected, and duplicates are removed.
     public func setRelays(_ urls: [String]) throws {
         var cleaned: [String] = []
         var invalid: [String] = []
@@ -195,7 +313,7 @@ public final class SyncEngine {
             let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if s.isEmpty { continue }
             if SyncEngine.isValidRelayURL(s) {
-                if seen.insert(s).inserted { cleaned.append(s) }
+                if seen.insert(RelayDirectory.normalizeRelayURL(s)).inserted { cleaned.append(s) }
             } else {
                 invalid.append(s)
             }
@@ -206,8 +324,94 @@ public final class SyncEngine {
         if cleaned.isEmpty {
             throw StoreError.invalid("at least one relay URL is required")
         }
-        relayURLs = cleaned
-        try store.setSetting("relays", JsonUtil.stringArray(cleaned))
+        try setRelayEntries(RelayDirectory.entries(fromURLs: cleaned), markListDirty: true)
+    }
+
+    /// Parses the settings text editor (one relay per line/comma; optional `read`/`write` role suffix).
+    public func setRelayText(_ text: String) throws {
+        let entries = try RelayDirectory.parseRelayLines(text)
+        try setRelayEntries(entries, markListDirty: true)
+    }
+
+    private func settingString(_ key: String) -> String? {
+        do { return try store.getSetting(key) } catch { return nil }
+    }
+
+    private func settingInt(_ key: String) -> Int64 {
+        guard let raw = settingString(key) else { return 0 }
+        return Int64(raw) ?? 0
+    }
+
+    // MARK: health
+
+    private func loadHealth() {
+        var loaded: [String: RelayHealth] = [:]
+        if let raw = settingString(SyncEngine.relayHealthKey),
+           let data = raw.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for obj in arr {
+                guard let url = obj["url"] as? String else { continue }
+                let key = RelayDirectory.normalizeRelayURL(url)
+                let failures = (obj["consecutiveFailures"] as? NSNumber)?.intValue ?? 0
+                let first = (obj["firstFailureAt"] as? NSNumber)?.int64Value
+                let lastFail = (obj["lastFailureAt"] as? NSNumber)?.int64Value
+                let lastOk = (obj["lastSuccessAt"] as? NSNumber)?.int64Value
+                loaded[key] = RelayHealth(url: key, consecutiveFailures: failures, firstFailureAt: first, lastFailureAt: lastFail, lastSuccessAt: lastOk)
+            }
+        }
+        relayHealth = loaded
+        pruneHealth()
+        saveHealth()
+    }
+
+    private func pruneHealth() {
+        let keys = Set(relayEntries.map { RelayDirectory.normalizeRelayURL($0.url) })
+        relayHealth = relayHealth.filter { keys.contains($0.key) }
+    }
+
+    private func saveHealth() {
+        let keys = Set(relayEntries.map { RelayDirectory.normalizeRelayURL($0.url) })
+        let parts = relayHealth.keys.sorted().filter { keys.contains($0) }.compactMap { key -> String? in
+            guard let h = relayHealth[key] else { return nil }
+            let first = h.firstFailureAt.map(String.init) ?? "null"
+            let lastFail = h.lastFailureAt.map(String.init) ?? "null"
+            let lastOk = h.lastSuccessAt.map(String.init) ?? "null"
+            return "{\"url\":\(JsonUtil.escape(key)),\"consecutiveFailures\":\(h.consecutiveFailures),\"firstFailureAt\":\(first),\"lastFailureAt\":\(lastFail),\"lastSuccessAt\":\(lastOk)}"
+        }
+        try? store.setSetting(SyncEngine.relayHealthKey, "[" + parts.joined(separator: ",") + "]")
+    }
+
+    private func updateRelayHealth(statuses: [RelayStatus], nowMs: Int64) {
+        let total = statuses.count
+        guard total > 0 else { return }
+        let healthyCount = statuses.filter { $0.reachable }.count
+        let unreachableCount = total - healthyCount
+        let minHealthy: Int
+        if total <= 2 {
+            minHealthy = 1
+        } else if total == 3 {
+            minHealthy = 2
+        } else {
+            minHealthy = max(3, (total * 2 + 2) / 3)
+        }
+        // Network-wide/partial outages must not count as individual relay failures.
+        let countFailures = unreachableCount > 0 && healthyCount >= minHealthy
+        for status in statuses {
+            let key = RelayDirectory.normalizeRelayURL(status.relay)
+            var h = relayHealth[key] ?? RelayHealth(url: key)
+            if status.reachable {
+                h.consecutiveFailures = 0
+                h.firstFailureAt = nil
+                h.lastSuccessAt = nowMs
+            } else if countFailures {
+                if h.consecutiveFailures == 0 { h.firstFailureAt = nowMs }
+                h.consecutiveFailures += 1
+                h.lastFailureAt = nowMs
+            }
+            relayHealth[key] = h
+        }
+        pruneHealth()
+        saveHealth()
     }
 
     // MARK: local operations
@@ -295,9 +499,208 @@ public final class SyncEngine {
         try? store.setSetting(SyncEngine.lastSyncSettingKey, raw)
     }
 
+    private func wrapFilter(limit: Int = 5000) -> String {
+        "{\"kinds\":[1059],\"#p\":[\"\(identityPubHex)\"],\"limit\":\(limit)}"
+    }
+
+    /// Queries healthy peers for NIP-66 kind-30166 events, live-probes the failed relay and the
+    /// candidate, and replaces at most one relay per sync when all safety checks pass.
+    private func discoverReplacementIfNeeded(client: RelayTransport, statuses: [RelayStatus], nowMs: Int64) async -> [RelayReplacement] {
+        var replacements: [RelayReplacement] = []
+        guard discoveryConfig.maxReplacementsPerSync > 0 else { return replacements }
+        var statusByKey: [String: RelayStatus] = [:]
+        for status in statuses { statusByKey[RelayDirectory.normalizeRelayURL(status.relay)] = status }
+        var eligible: [RelayEntry] = []
+        for entry in relayEntries {
+            let key = RelayDirectory.normalizeRelayURL(entry.url)
+            guard let status = statusByKey[key], !status.reachable else { continue }
+            guard let h = relayHealth[key],
+                  h.consecutiveFailures >= discoveryConfig.failureThreshold,
+                  let first = h.firstFailureAt,
+                  nowMs - first >= discoveryConfig.minFailureSpanMs else { continue }
+            eligible.append(entry)
+        }
+        guard !eligible.isEmpty else { return replacements }
+        if discoveryConfig.discoveryCooldownMs > 0 {
+            let last = settingInt(SyncEngine.relayDiscoveryLastAtKey)
+            if last > 0 && nowMs - last < discoveryConfig.discoveryCooldownMs { return replacements }
+        }
+        let healthySources = statuses.filter { $0.reachable }.map { $0.relay }
+        let probeFilter = wrapFilter(limit: 1)
+        for oldEntry in eligible {
+            if replacements.count >= discoveryConfig.maxReplacementsPerSync { break }
+            let oldKey = RelayDirectory.normalizeRelayURL(oldEntry.url)
+            // Re-probe the old relay first: if it answers now, the failure was transient and it stays.
+            do {
+                _ = try await client.fetch(filterJson: probeFilter, from: oldEntry.url)
+                var h = relayHealth[oldKey] ?? RelayHealth(url: oldKey)
+                h.consecutiveFailures = 0
+                h.firstFailureAt = nil
+                h.lastSuccessAt = nowMs
+                relayHealth[oldKey] = h
+                saveHealth()
+                continue
+            } catch {
+                // Still unreachable right now; proceed with conservative discovery.
+            }
+            try? store.setSetting(SyncEngine.relayDiscoveryLastAtKey, "\(nowMs)")
+            guard !healthySources.isEmpty else { continue }
+            let monitorFilter = "{\"kinds\":[30166],\"#N\":[\"59\"],\"limit\":500}"
+            var rawEvents: [String] = []
+            await withTaskGroup(of: [String].self) { group in
+                for source in healthySources {
+                    group.addTask {
+                        (try? await client.fetch(filterJson: monitorFilter, from: source)) ?? []
+                    }
+                }
+                for await events in group { rawEvents.append(contentsOf: events) }
+            }
+            let events = rawEvents.compactMap { NostrEvent.parse(json: $0) }
+            let existingKeys = Set(relayEntries.map { RelayDirectory.normalizeRelayURL($0.url) })
+            let candidates = Nip66RelayDiscovery.selectCandidates(
+                from: events,
+                existingRelayKeys: existingKeys,
+                nowSeconds: nowMs / 1000,
+                config: discoveryConfig
+            )
+            guard !candidates.isEmpty else { continue }
+            for candidate in candidates {
+                do {
+                    _ = try await client.fetch(filterJson: probeFilter, from: candidate.url)
+                } catch {
+                    continue
+                }
+                let newEntry = RelayEntry(url: candidate.url, read: oldEntry.read, write: oldEntry.write)
+                guard let idx = relayEntries.firstIndex(where: { RelayDirectory.normalizeRelayURL($0.url) == oldKey }) else { break }
+                var updated = relayEntries
+                updated[idx] = newEntry
+                guard let cleaned = try? RelayDirectory.normalizeEntries(updated) else { break }
+                relayEntries = cleaned
+                try? persistEntries(cleaned)
+                relayHealth.removeValue(forKey: oldKey)
+                let newKey = RelayDirectory.normalizeRelayURL(newEntry.url)
+                relayHealth[newKey] = RelayHealth(url: newKey, lastSuccessAt: nowMs)
+                pruneHealth()
+                saveHealth()
+                markRelayListDirty()
+                try? store.setSetting(SyncEngine.relayDiscoveryLastAtKey, "\(nowMs)")
+                replacements.append(RelayReplacement(old: oldEntry.url, new: newEntry.url))
+                break
+            }
+        }
+        return replacements
+    }
+
+    /// Fetches and reconciles the identity's NIP-65 kind-10002 relay list and publishes local
+    /// changes (manual edits, QR hints, discovery replacements) to the write relays.
+    private func syncRelayListMetadata(client: RelayTransport, nowMs: Int64) async {
+        let entries = relayEntries
+        let filter = "{\"kinds\":[10002],\"authors\":[\"\(identityPubHex)\"],\"limit\":5}"
+        var rawEvents: [String] = []
+        await withTaskGroup(of: [String].self) { group in
+            for entry in entries {
+                group.addTask {
+                    (try? await client.fetch(filterJson: filter, from: entry.url)) ?? []
+                }
+            }
+            for await events in group { rawEvents.append(contentsOf: events) }
+        }
+        var best: NostrEvent? = nil
+        var seenIds = Set<String>()
+        for raw in rawEvents {
+            guard let ev = NostrEvent.parse(json: raw),
+                  ev.kind == Nip65RelayList.kind,
+                  ev.pubkey == identityPubHex,
+                  ev.verify(),
+                  let id = ev.id else { continue }
+            if !seenIds.insert(id).inserted { continue }
+            if let current = best {
+                let currentId = current.id ?? ""
+                if ev.createdAt > current.createdAt || (ev.createdAt == current.createdAt && id < currentId) {
+                    best = ev
+                }
+            } else {
+                best = ev
+            }
+        }
+        var dirty = relayListDirty
+        var lastSeenAt = settingInt(SyncEngine.relayListLastSeenAtKey)
+        var lastSeenId = settingString(SyncEngine.relayListLastSeenIdKey) ?? ""
+        let updatedAtMs = settingInt(SyncEngine.relayListUpdatedAtKey)
+        if let remote = best, let remoteId = remote.id {
+            let beats = remote.createdAt > lastSeenAt || (remote.createdAt == lastSeenAt && (lastSeenId.isEmpty || remoteId < lastSeenId))
+            if beats, let remoteEntries = Nip65RelayList.parseEntries(from: remote) {
+                let localWins = dirty && updatedAtMs / 1000 >= remote.createdAt
+                if localWins {
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
+                    if let pendingRaw = settingString(SyncEngine.relayListPendingEventKey), !pendingRaw.isEmpty,
+                       let pending = NostrEvent.parse(json: pendingRaw), pending.createdAt <= remote.createdAt {
+                        try? store.setSetting(SyncEngine.relayListPendingEventKey, "")
+                    }
+                } else {
+                    relayEntries = remoteEntries
+                    try? persistEntries(remoteEntries)
+                    pruneHealth()
+                    saveHealth()
+                    dirty = false
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
+                    try? store.setSetting(SyncEngine.relayListDirtyKey, "0")
+                    try? store.setSetting(SyncEngine.relayListPendingEventKey, "")
+                    try? store.setSetting(SyncEngine.relayListUpdatedAtKey, "\(remote.createdAt * 1000)")
+                }
+            }
+        }
+        try? store.setSetting(SyncEngine.relayListLastSeenAtKey, "\(lastSeenAt)")
+        try? store.setSetting(SyncEngine.relayListLastSeenIdKey, lastSeenId)
+        guard dirty else { return }
+        let lastPublishedAt = settingInt(SyncEngine.relayListLastPublishedAtKey)
+        let nowSec = nowMs / 1000
+        var pendingEvent: NostrEvent? = nil
+        if let raw = settingString(SyncEngine.relayListPendingEventKey), !raw.isEmpty,
+           let ev = NostrEvent.parse(json: raw),
+           ev.kind == Nip65RelayList.kind,
+           ev.pubkey == identityPubHex,
+           ev.verify(),
+           ev.createdAt > lastSeenAt,
+           ev.createdAt > lastPublishedAt,
+           ev.tags == Nip65RelayList.tags(for: relayEntries) {
+            pendingEvent = ev
+        }
+        if pendingEvent == nil {
+            let createdAt = max(nowSec, max(lastSeenAt, lastPublishedAt) + 1)
+            guard let ev = try? Nip65RelayList.makeSignedEvent(entries: relayEntries, identityPriv: identityPriv, identityPubHex: identityPubHex, createdAt: createdAt) else { return }
+            pendingEvent = ev
+            try? store.setSetting(SyncEngine.relayListPendingEventKey, ev.signedJSON())
+        }
+        guard let event = pendingEvent, let eventId = event.id else { return }
+        let writeRelays = relayEntries.filter { $0.write }.map { $0.url }
+        if writeRelays.isEmpty { return }
+        let eventJson = event.signedJSON()
+        var acked = false
+        await withTaskGroup(of: Bool.self) { group in
+            for relay in writeRelays {
+                group.addTask {
+                    (try? await client.publish(eventJson: eventJson, to: relay)) != nil
+                }
+            }
+            for await ok in group { if ok { acked = true } }
+        }
+        if acked {
+            try? store.setSetting(SyncEngine.relayListDirtyKey, "0")
+            try? store.setSetting(SyncEngine.relayListPendingEventKey, "")
+            try? store.setSetting(SyncEngine.relayListLastPublishedAtKey, "\(event.createdAt)")
+            let newSeenAt = max(lastSeenAt, event.createdAt)
+            try? store.setSetting(SyncEngine.relayListLastSeenAtKey, "\(newSeenAt)")
+            try? store.setSetting(SyncEngine.relayListLastSeenIdKey, eventId)
+        }
+    }
+
     public func sync(client: RelayTransport = RelayClient()) async -> SyncSummary {
         let started = now()
-        let relays = relayURLs
+        let entriesSnapshot = relayEntries
+        let relays = entriesSnapshot.map { $0.url }
         var statuses = relays.map { RelayStatus(relay: $0) }
         var statusIndex: [String: Int] = [:]
         for (i, r) in relays.enumerated() { statusIndex[r] = i }
@@ -308,12 +711,13 @@ public final class SyncEngine {
         var fetchedTotal = 0
         var resurrectedTitles: [String] = []
 
-        // Phase 1: publish pending wraps to every relay.
+        // Phase 1: publish pending wraps to the write/outbox relays.
+        let writeRelays = entriesSnapshot.filter { $0.write }.map { $0.url }
         let pending = (try? store.pendingOutbox()) ?? []
         for entry in pending {
             var acked = false
-            for relay in relays {
-                let idx = statusIndex[relay]!
+            for relay in writeRelays {
+                guard let idx = statusIndex[relay] else { continue }
                 statuses[idx].publishAttempts += 1
                 do {
                     _ = try await client.publish(eventJson: entry.wrapJson, to: relay)
@@ -331,8 +735,8 @@ public final class SyncEngine {
             }
         }
 
-        // Phase 2: fetch all wraps addressed to this identity from every relay concurrently.
-        let filter = "{\"kinds\":[1059],\"#p\":[\"\(identityPubHex)\"],\"limit\":5000}"
+        // Phase 2: fetch wraps addressed to this identity from inbox/read relays plus our own write relays.
+        let filter = wrapFilter()
         var allEvents: [String] = []
         await withTaskGroup(of: (String, [String]?, String?).self) { group in
             for relay in relays {
@@ -374,9 +778,29 @@ public final class SyncEngine {
             }
         }
         fetchedTotal = seen.count
+
+        // Update per-relay health with hysteresis, then discover replacements only for confirmed-unusable relays.
+        let healthNow = now()
+        updateRelayHealth(statuses: statuses, nowMs: healthNow)
+        let replaced = await discoverReplacementIfNeeded(client: client, statuses: statuses, nowMs: healthNow)
+        // Reconcile/advertise the shared NIP-65 relay list (includes any discovery replacement).
+        await syncRelayListMetadata(client: client, nowMs: now())
+
         let remaining = (try? store.outboxPendingCount()) ?? 0
         let finished = now()
-        let summary = SyncSummary(startedAt: started, finishedAt: finished, published: published, pendingRemaining: remaining, fetchedEvents: fetchedTotal, appliedOps: applied, resurrectedTitles: resurrectedTitles, duplicates: duplicates, invalid: invalid, relays: statuses)
+        let summary = SyncSummary(
+            startedAt: started,
+            finishedAt: finished,
+            published: published,
+            pendingRemaining: remaining,
+            fetchedEvents: fetchedTotal,
+            appliedOps: applied,
+            resurrectedTitles: resurrectedTitles,
+            duplicates: duplicates,
+            invalid: invalid,
+            relays: statuses,
+            replacedRelays: replaced.isEmpty ? nil : replaced
+        )
         saveLastSync(summary)
         return summary
     }

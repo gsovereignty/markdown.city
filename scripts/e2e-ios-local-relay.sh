@@ -70,6 +70,14 @@ if ! grep -q "$ALICE_NPUB" "$RUN_DIR/01-host-import-identity.json"; then
   exit 1
 fi
 "$CLI" --cli set-relays --db "$HOST_DB" --relays ws://127.0.0.1:7777 > "$RUN_DIR/02-host-set-relays.json"
+echo "==> Pairing QR payload from host identity and relay hints"
+"$CLI" --cli pair-qr --db "$HOST_DB" > "$RUN_DIR/02b-host-pair-qr.json"
+PAIR_PAYLOAD="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["payload"])' "$RUN_DIR/02b-host-pair-qr.json")"
+EXPECTED_PAYLOAD="markdowncity://pair/v1?nsec=$ALICE_NSEC&relay=ws%3A%2F%2F127.0.0.1%3A7777"
+if [ "$PAIR_PAYLOAD" != "$EXPECTED_PAYLOAD" ]; then
+  echo "Unexpected QR payload: $PAIR_PAYLOAD (expected $EXPECTED_PAYLOAD)" >&2
+  exit 1
+fi
 HOST_BODY="$(printf '# Host Note\n\ncreated on host\n\ncanary-host-body-7f3a')"
 "$CLI" --cli create --db "$HOST_DB" --title "Host Note" --body "$HOST_BODY" --tags "host,canary-host-tag-91" > "$RUN_DIR/03-host-create.json"
 sleep 0.1
@@ -109,6 +117,42 @@ echo "==> Sync macOS host after iOS run (convergence) and duplicate sync"
 cat "$RUN_DIR/09-host-sync-after-ios.json"
 cat "$RUN_DIR/10-host-sync-duplicate.json"
 
+echo "==> Pairing QR onboarding on a fresh second device (CLI)"
+QR_DB="$TMP/qr.sqlite"
+"$CLI" --cli import-qr --db "$QR_DB" --payload "$PAIR_PAYLOAD" > "$RUN_DIR/12b-qr-import.json"
+"$CLI" --cli relay-entries --db "$QR_DB" > "$RUN_DIR/12c-qr-relay-entries.json"
+"$CLI" --cli sync --db "$QR_DB" > "$RUN_DIR/12d-qr-sync.json"
+"$CLI" --cli list --db "$QR_DB" > "$RUN_DIR/12e-qr-list.json"
+python3 - "$RUN_DIR/12b-qr-import.json" "$RUN_DIR/12c-qr-relay-entries.json" "$RUN_DIR/12d-qr-sync.json" "$RUN_DIR/12e-qr-list.json" "$ALICE_NPUB" <<'PY'
+import json, sys
+imp = json.load(open(sys.argv[1]))
+relays = json.load(open(sys.argv[2]))
+syn = json.load(open(sys.argv[3]))
+notes = json.load(open(sys.argv[4]))
+npub = sys.argv[5]
+failures = []
+if imp.get("npub") != npub:
+    failures.append("QR import npub mismatch: %s" % imp.get("npub"))
+entries = relays.get("relay_entries") or []
+if len(entries) != 1 or entries[0].get("url") != "ws://127.0.0.1:7777" or not entries[0].get("read") or not entries[0].get("write"):
+    failures.append("QR relay hint not applied: %s" % entries)
+if syn.get("pending_remaining") != 0 or syn.get("invalid") != 0:
+    failures.append("QR device sync pending/invalid: %s" % syn)
+if not syn.get("relays") or not all(r.get("fetch_ok") for r in syn["relays"]):
+    failures.append("QR device relay fetch failed: %s" % syn.get("relays"))
+titles = {n.get("title") for n in notes}
+if titles != {"Host Note", "iOS Note", "Retry Note"}:
+    failures.append("QR device active titles mismatch: %s" % sorted(titles))
+by_title = {n.get("title"): n for n in notes}
+if "updated from iOS" not in by_title.get("Host Note", {}).get("body", ""):
+    failures.append("QR device did not receive iOS edit of Host Note")
+print("QR onboarding: npub=%s relays=%s synced_ops=%s notes=%s" % (imp.get("npub"), [e.get("url") for e in entries], syn.get("applied_ops"), sorted(titles)))
+if failures:
+    for f in failures:
+        print("  FAIL: " + f)
+    sys.exit(1)
+PY
+
 echo "==> Reverse-order offline ingest of captured wraps into a fresh DB"
 ORDER_DB="$TMP/order.sqlite"
 "$CLI" --cli import-identity --db "$ORDER_DB" --key "$ALICE_NSEC" > "$RUN_DIR/13-order-import-identity.json"
@@ -123,6 +167,8 @@ for line in open(cap):
     r = json.loads(line)
     if r.get("dir") == "in" and isinstance(r.get("raw"), str) and r["raw"].startswith('["EVENT"'):
         ev = json.loads(r["raw"])[1]
+        if ev.get("kind") != 1059:
+            continue
         if ev["id"] not in seen:
             seen.add(ev["id"])
             events.append(ev)

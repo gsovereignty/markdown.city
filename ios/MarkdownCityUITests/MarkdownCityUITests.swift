@@ -5,6 +5,7 @@ import Darwin
 class MarkdownCityUITestCase: XCTestCase {
     static let aliceNsec = "nsec1ree9kn0a3w9dq7h5y5yluxe5n57g7shut632d7vjg7xfsfny7fhqznq5t0"
     static let aliceNpub = "npub1r03r5k6yqyqu6zw28grzg8888yqxgzzrxa4at406jtxww0fs0zus38quyu"
+    static let alicePairingPayload = "markdowncity://pair/v1?nsec=\(aliceNsec)&relay=ws%3A%2F%2F127.0.0.1%3A7777"
     static let bobNsec = "nsec1p00jww0mng7kdsf9gzn4zgs02v9vujg0ygxys90takx5v85ve0ts7u2kpy"
     static let bobNpub = "npub1e5d75df6at6hguy7eu3qyevzkqwkk7p5vlqprrw9hfh0gv9p5w7qymz3vw"
 
@@ -65,22 +66,40 @@ class MarkdownCityUITestCase: XCTestCase {
     }
 
     func replaceText(_ element: XCUIElement, with text: String, app: XCUIApplication) {
-        UIPasteboard.general.string = text
-        element.tap()
-        element.press(forDuration: 1.0)
-        if tapMenu(app, "Select All") {
-            Thread.sleep(forTimeInterval: 0.3)
-            if tapMenu(app, "Paste") { return }
-            element.typeText(text)
-            return
+        func currentValue() -> String { (element.value as? String) ?? "" }
+        func isCleared() -> Bool {
+            let value = currentValue()
+            if value.isEmpty { return true }
+            // Empty XCUITest text fields report their placeholder as the value.
+            if let placeholder = element.placeholderValue, value == placeholder { return true }
+            return false
         }
-        // Fallback: delete what is there, then type.
-        let current = (element.value as? String) ?? ""
-        let count = min(current.count + 2, 400)
-        if count > 0 {
-            element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: count))
+        for attempt in 0..<5 {
+            element.tap()
+            // Give the text view time to become first responder before sending hardware select-all.
+            Thread.sleep(forTimeInterval: 0.35 + Double(attempt) * 0.15)
+            element.typeKey("a", modifierFlags: .command)
+            Thread.sleep(forTimeInterval: 0.2)
+            element.typeKey(XCUIKeyboardKey.delete, modifierFlags: [])
+            Thread.sleep(forTimeInterval: 0.15)
+            if !isCleared() && attempt >= 1 {
+                // Fallback: move the caret to the end (Cmd+Down), then delete the remaining length.
+                element.typeKey(XCUIKeyboardKey.downArrow, modifierFlags: .command)
+                Thread.sleep(forTimeInterval: 0.2)
+                let remaining = currentValue()
+                let count = min(remaining.count + 8, 4000)
+                if count > 0 {
+                    element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: count))
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+            }
+            if isCleared() {
+                if !text.isEmpty { element.typeText(text) }
+                Thread.sleep(forTimeInterval: 0.15)
+                if currentValue() == text { return }
+            }
         }
-        element.typeText(text)
+        XCTFail("replaceText could not replace text; final value: \(currentValue())")
     }
 
     func dismissKeyboard(_ app: XCUIApplication) {
@@ -550,6 +569,51 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
     }
 }
 
+final class QRAndRelayRoleUITests: MarkdownCityUITestCase {
+    func testPairingQRCodeSheetAndRelayRoleValidation() throws {
+        let app = launchApp(reset: true)
+        openSettings(app)
+        tapButton(app, "show-qr-button")
+        XCTAssertTrue(app.buttons["qr-close-button"].waitForExistence(timeout: 10), "Pairing QR sheet did not open")
+        XCTAssertTrue(anyElement(app, "qr-warning-text").waitForExistence(timeout: 5))
+        attach(app, "31-pairing-qr-sheet")
+        app.buttons["qr-close-button"].tap()
+        XCTAssertTrue(app.buttons["qr-close-button"].waitForNonExistence(timeout: 8))
+
+        let editor = app.textViews["relays-editor"]
+        if !editor.waitForExistence(timeout: 3) || !editor.isHittable { app.swipeUp() }
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        replaceText(editor, with: "wss://relay.example read", app: app)
+        dismissKeyboard(app)
+        tapButton(app, "save-relays-button")
+        waitForLabel(anyElement(app, "settings-status"), toContain: "write (outbox) relay is required")
+        replaceText(editor, with: "wss://relay-a.example read\nwss://relay-b.example write", app: app)
+        dismissKeyboard(app)
+        tapButton(app, "save-relays-button")
+        waitForLabel(anyElement(app, "settings-status"), toContain: "Relays saved (2)")
+        let value = (editor.value as? String) ?? ""
+        XCTAssertTrue(value.contains("wss://relay-a.example read"), "editor value: \(value)")
+        XCTAssertTrue(value.contains("wss://relay-b.example write"), "editor value: \(value)")
+        attach(app, "32-relay-roles-saved")
+        tapButton(app, "reset-relays-button")
+        waitForLabel(anyElement(app, "settings-status"), toContain: "Relays saved (10)")
+
+        // Scan button opens the scanner; on simulator decline any camera permission prompt.
+        tapButton(app, "scan-qr-button")
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        if app.alerts.buttons["Don't Allow"].waitForExistence(timeout: 2) {
+            app.alerts.buttons["Don't Allow"].tap()
+        } else if springboard.alerts.buttons["Don't Allow"].waitForExistence(timeout: 2) {
+            springboard.alerts.buttons["Don't Allow"].tap()
+        }
+        XCTAssertTrue(app.buttons["scanner-close-button"].waitForExistence(timeout: 10), "Scanner sheet did not open")
+        attach(app, "33-qr-scanner-sheet")
+        app.buttons["scanner-close-button"].tap()
+        XCTAssertTrue(app.buttons["scanner-close-button"].waitForNonExistence(timeout: 8))
+        closeSettings(app)
+    }
+}
+
 final class LocalRelayE2ETests: MarkdownCityUITestCase {
     private func localRelayReachable(port: UInt16 = 7777) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -583,18 +647,19 @@ final class LocalRelayE2ETests: MarkdownCityUITestCase {
         try XCTSkipUnless(localRelayReachable(), "local relay not running on ws://127.0.0.1:7777")
         var app = launchApp(reset: true)
         openSettings(app)
-        let editor = app.textViews["relays-editor"]
-        XCTAssertTrue(editor.waitForExistence(timeout: 5))
-        replaceText(editor, with: "ws://127.0.0.1:7777", app: app)
-        dismissKeyboard(app)
-        tapButton(app, "save-relays-button")
-        waitForLabel(anyElement(app, "settings-status"), toContain: "Relays saved (1)")
+        // Paste the exact pairing payload produced by the macOS host CLI: identity plus relay hint.
         let importField = app.textFields["import-nsec-field"]
-        pasteText(Self.aliceNsec, into: importField, app: app)
+        pasteText(Self.alicePairingPayload, into: importField, app: app)
         dismissKeyboard(app)
         tapButton(app, "import-nsec-button")
         waitForLabel(anyElement(app, "settings-status"), toContain: "Identity imported:")
         XCTAssertEqual(anyElement(app, "npub-value").label, Self.aliceNpub)
+        let editor = app.textViews["relays-editor"]
+        if !editor.exists || !editor.isHittable { app.swipeUp() }
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        let relayValue = (editor.value as? String) ?? ""
+        XCTAssertTrue(relayValue.contains("ws://127.0.0.1:7777"), "QR relay hint was not applied: \(relayValue)")
+        attach(app, "20-e2e-qr-imported-relays")
         closeSettings(app)
 
         // 1) Fetch the note created on the macOS side before this test started.

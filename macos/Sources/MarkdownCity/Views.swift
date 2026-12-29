@@ -330,6 +330,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) var dismiss
     @State private var importText = ""
     @State private var pendingImportText: String?
+    @State private var pendingImportIsQR = false
+    @State private var pairingSheet: PairingSheet?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -358,7 +360,7 @@ struct SettingsView: View {
                         }
                     }
                     HStack {
-                        TextField("Paste nsec1… or 64-char hex private key", text: $importText)
+                        TextField("Paste nsec1…, 64-char hex key, or pairing link", text: $importText)
                             .textFieldStyle(.roundedBorder)
                             .accessibilityIdentifier("import-nsec-field")
                         Button("Import") {
@@ -366,14 +368,23 @@ struct SettingsView: View {
                         }
                         .accessibilityIdentifier("import-nsec-button")
                     }
+                    HStack(spacing: 8) {
+                        Button("Show pairing QR") { pairingSheet = .showQR }
+                            .accessibilityIdentifier("show-qr-button")
+                        Button("Scan pairing QR") { pairingSheet = .scanQR }
+                            .accessibilityIdentifier("scan-qr-button")
+                    }
                 }
                 .padding(6)
             }
-            GroupBox(label: Text("Relays (one wss:// URL per line)")) {
+            GroupBox(label: Text("Relays (one wss:// URL per line; optional read/write role)")) {
                 VStack(alignment: .leading, spacing: 6) {
+                    Text("A plain URL is both inbox and outbox. Append read or write to set NIP-65 roles; the list is shared across devices.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                     TextEditor(text: $model.relaysText)
                         .font(.system(.body, design: .monospaced))
-                        .frame(minHeight: 100)
+                        .frame(minHeight: 80)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.2)))
                         .accessibilityIdentifier("relays-editor")
                     HStack {
@@ -399,19 +410,25 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 580, height: 480)
+        .frame(width: 600, height: 560)
         .alert(
             "Import new identity?",
-            isPresented: Binding(get: { pendingImportText != nil }, set: { if !$0 { pendingImportText = nil } })
+            isPresented: Binding(get: { pendingImportText != nil }, set: { if !$0 { pendingImportText = nil; pendingImportIsQR = false } })
         ) {
             Button("Import Identity") {
-                if let text = pendingImportText, model.importIdentity(text) {
-                    importText = ""
+                if let text = pendingImportText {
+                    if pendingImportIsQR {
+                        if model.importIdentityFromQR(text) { model.syncNow() }
+                    } else if model.importIdentity(text) {
+                        importText = ""
+                    }
                 }
                 pendingImportText = nil
+                pendingImportIsQR = false
             }
             Button("Cancel", role: .cancel) {
                 pendingImportText = nil
+                pendingImportIsQR = false
                 let msg = "Identity import cancelled; current identity unchanged."
                 model.statusMessage = msg
                 model.settingsMessage = msg
@@ -419,20 +436,63 @@ struct SettingsView: View {
         } message: {
             Text(pendingImportText.flatMap { _ in model.importWarningMessage() } ?? "Your local notes stay on this device. Queued changes remain addressed to the previous identity and will not be published under the new identity.")
         }
+        .sheet(item: $pairingSheet) { sheet in
+            switch sheet {
+            case .showQR:
+                PairingQRSheet(payload: model.identityQRPayload, onClose: { pairingSheet = nil })
+            case .scanQR:
+                QRScannerSheet(
+                    onClose: { pairingSheet = nil },
+                    onScanned: { code in
+                        pairingSheet = nil
+                        handleScanned(code)
+                    }
+                )
+            }
+        }
+    }
+
+    private func handleScanned(_ payload: String) {
+        do {
+            _ = try IdentityQR.parse(payload)
+        } catch {
+            let msg = "Import failed: \(error.localizedDescription)"
+            model.statusMessage = msg
+            model.settingsMessage = msg
+            return
+        }
+        if model.importWarningMessage() != nil {
+            pendingImportIsQR = true
+            pendingImportText = payload
+        } else if model.importIdentityFromQR(payload) {
+            model.syncNow()
+        }
     }
 
     /// Validates the key first so invalid input shows the existing inline error without a warning;
     /// valid imports over existing notes or pending outbox entries require confirmation (SYNC_SPEC §7).
     private func requestImport() {
+        let trimmed = importText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if IdentityQR.looksLikePairingPayload(trimmed) {
+            if model.importWarningMessage() != nil {
+                pendingImportIsQR = true
+                pendingImportText = trimmed
+            } else if model.importIdentityFromQR(trimmed) {
+                importText = ""
+                model.syncNow()
+            }
+            return
+        }
         do {
-            _ = try SyncEngine.parseIdentity(importText)
+            _ = try SyncEngine.parseIdentity(trimmed)
         } catch {
-            _ = model.importIdentity(importText)
+            _ = model.importIdentity(trimmed)
             return
         }
         if model.importWarningMessage() != nil {
-            pendingImportText = importText
-        } else if model.importIdentity(importText) {
+            pendingImportIsQR = false
+            pendingImportText = trimmed
+        } else if model.importIdentity(trimmed) {
             importText = ""
         }
     }

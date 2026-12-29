@@ -40,7 +40,13 @@ object SyncStatusJson {
             "\"resurrectedTitles\":$titles," +
             "\"duplicates\":${s.duplicates}," +
             "\"invalid\":${s.invalid}," +
-            "\"relays\":$relays}"
+            "\"relays\":$relays" +
+            s.replacedRelays?.takeIf { it.isNotEmpty() }?.let { rs ->
+                ",\"replacedRelays\":" + rs.joinToString(",", "[", "]") { r ->
+                    "{\"old\":${Json.escape(r.old)},\"new\":${Json.escape(r.new)}}"
+                }
+            }.orEmpty() +
+            "}"
     }
 
     fun parseRelay(obj: JsonObject): RelayStatus? {
@@ -75,6 +81,14 @@ object SyncStatusJson {
             val resurrected = (obj["resurrectedTitles"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                 ?: emptyList()
+            val replaced = (obj["replacedRelays"] as? JsonArray)
+                ?.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val old = (o["old"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                    val new = (o["new"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                    RelayReplacement(old, new)
+                }
+                ?.takeIf { it.isNotEmpty() }
             SyncSummary(
                 startedAt = startedAt,
                 finishedAt = finishedAt,
@@ -86,6 +100,7 @@ object SyncStatusJson {
                 duplicates = (obj["duplicates"] as? JsonPrimitive)?.intOrNull ?: 0,
                 invalid = (obj["invalid"] as? JsonPrimitive)?.intOrNull ?: 0,
                 relays = relays,
+                replacedRelays = replaced,
             )
         } catch (e: Exception) {
             null

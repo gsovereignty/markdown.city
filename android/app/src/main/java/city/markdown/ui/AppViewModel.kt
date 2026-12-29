@@ -95,7 +95,7 @@ class AppViewModel(
     init {
         val priv = SyncEngine.loadOrCreateIdentity(store)
         engine = SyncEngine(store, priv)
-        relaysText = engine.relayURLs.joinToString("\n")
+        relaysText = engine.relayText
         identityNsec = engine.nsec
         lastSummary = engine.loadLastSync()
         lastSummary?.let { statusMessage = summaryMessage(it) }
@@ -420,7 +420,17 @@ class AppViewModel(
             val more = if (s.resurrectedTitles.size > 3) " (+${s.resurrectedTitles.size - 3} more)" else ""
             msg += " · restored by newer edit: $shown$more"
         }
+        msg += relayReplacementSuffix(s)
         return msg
+    }
+
+    /** Compact suffix describing relays replaced by NIP-66 discovery during the sync. */
+    fun relayReplacementSuffix(s: SyncSummary): String {
+        val replacements = s.replacedRelays
+        if (replacements.isNullOrEmpty()) return ""
+        val shown = replacements.take(2).joinToString(", ") { "${it.old} → ${it.new}" }
+        val more = if (replacements.size > 2) " (+${replacements.size - 2} more)" else ""
+        return " · relay replaced: $shown$more"
     }
 
     fun syncNow(scope: CoroutineScope) {
@@ -428,10 +438,12 @@ class AppViewModel(
         syncing = true
         statusMessage = "Syncing with ${engine.relayURLs.size} relay(s)…"
         val openedId = if (screen == "editor") selectedId else null
+        val relaysBeforeSync = engine.relayText
         scope.launch {
             try {
                 val summary = withContext(Dispatchers.IO) { engine.sync() }
                 lastSummary = summary
+                if (relaysText == relaysBeforeSync) relaysText = engine.relayText
                 refresh()
                 var msg = summaryBase(summary)
                 if (openedId != null && store.getNote(openedId)?.deleted == true) {
@@ -442,6 +454,7 @@ class AppViewModel(
                     val more = if (summary.resurrectedTitles.size > 3) " (+${summary.resurrectedTitles.size - 3} more)" else ""
                     msg += " · restored by newer edit: $shown$more"
                 }
+                msg += relayReplacementSuffix(summary)
                 statusMessage = msg
             } catch (e: Exception) {
                 statusMessage = "Sync error: ${e.message}"
@@ -453,9 +466,8 @@ class AppViewModel(
 
     fun saveRelays() {
         try {
-            val urls = relaysText.split("\n", ",").map { it.trim() }.filter { it.isNotEmpty() }
-            engine.setRelays(urls)
-            relaysText = engine.relayURLs.joinToString("\n")
+            engine.setRelayText(relaysText)
+            relaysText = engine.relayText
             statusMessage = "Relays saved (${engine.relayURLs.size})"
         } catch (e: Exception) {
             statusMessage = "Relay update failed: ${e.message}"
@@ -486,6 +498,24 @@ class AppViewModel(
         return try {
             engine.importIdentity(text)
             identityNsec = engine.nsec
+            statusMessage = "Identity imported: ${engine.identityPubHex.take(12)}…"
+            refresh()
+            true
+        } catch (e: Exception) {
+            statusMessage = "Import failed: ${e.message}"
+            false
+        }
+    }
+
+    /** Pairing QR payload containing the versioned nsec URI and current relay hints. */
+    fun identityQRPayload(): String = engine.identityQRPayload()
+
+    /** Imports identity (and relay hints) decoded from a pairing QR code. */
+    fun importIdentityFromQR(text: String): Boolean {
+        return try {
+            engine.importIdentityFromQR(text)
+            identityNsec = engine.nsec
+            relaysText = engine.relayText
             statusMessage = "Identity imported: ${engine.identityPubHex.take(12)}…"
             refresh()
             true
