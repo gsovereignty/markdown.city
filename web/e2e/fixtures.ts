@@ -1,7 +1,7 @@
 import { test as base } from "@playwright/test";
-import { startRelay, startStaticServer, type LocalRelay, type StaticServer } from "./helpers";
+import { startBlossomServer, startRelay, startStaticServer, type LocalBlossom, type LocalRelay, type StaticServer } from "./helpers";
 
-export const test = base.extend<{ staticServer: StaticServer; relay: LocalRelay }>({
+export const test = base.extend<{ staticServer: StaticServer; relay: LocalRelay; blossom: LocalBlossom }>({
   staticServer: async ({}, use) => {
     const server = await startStaticServer();
     await use(server);
@@ -11,6 +11,11 @@ export const test = base.extend<{ staticServer: StaticServer; relay: LocalRelay 
     const relay = await startRelay();
     await use(relay);
     await relay.stop();
+  },
+  blossom: async ({}, use) => {
+    const blossom = await startBlossomServer();
+    await use(blossom);
+    await blossom.stop();
   },
 });
 

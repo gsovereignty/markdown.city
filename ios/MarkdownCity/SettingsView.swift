@@ -85,6 +85,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     identityCard
                     relaysCard
+                    mediaCard
                     metaCard
                     devicesCard
                     if !model.settingsMessage.isEmpty {
@@ -271,6 +272,84 @@ struct SettingsView: View {
             }
         }
         .padding(12)
+        .background(Color(uiColor: .secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var mediaSyncStatusText: String {
+        let synced = model.mediaLastSyncedAt.map { formatDate($0) } ?? "never"
+        return "kind 10063 last synced: \(synced)" + (model.mediaListDirty ? " · pending publish on next Sync" : "")
+    }
+
+    private var mediaCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Media servers (Blossom)")
+                .font(.headline)
+            Text("Ordered HTTPS Blossom servers used for image upload and mirroring. Markdown City has no default server: upload and mirroring stay disabled until you add one. The list is shared as a NIP-B7 kind 10063 event on the next Sync.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.mediaServersDraft.isEmpty {
+                Text("No Blossom servers configured.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .accessibilityIdentifier("media-server-empty")
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(model.mediaServersDraft.enumerated()), id: \.element) { index, server in
+                        HStack(spacing: 6) {
+                            Text(server)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                            Spacer(minLength: 0)
+                            Button("↑") { model.moveMediaServer(from: index, to: index - 1) }
+                                .disabled(index == 0)
+                                .accessibilityLabel("Move \(server) up")
+                                .accessibilityIdentifier("media-server-up-\(index)")
+                            Button("↓") { model.moveMediaServer(from: index, to: index + 1) }
+                                .disabled(index == model.mediaServersDraft.count - 1)
+                                .accessibilityLabel("Move \(server) down")
+                                .accessibilityIdentifier("media-server-down-\(index)")
+                            Button("Remove") { model.removeMediaServer(at: index) }
+                                .font(.caption)
+                                .accessibilityLabel("Remove \(server)")
+                                .accessibilityIdentifier("media-server-remove-\(index)")
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("media-server-row-\(index)")
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                TextField("Secure HTTPS origin of your Blossom server", text: $model.mediaServerInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.caption, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onSubmit { _ = model.addMediaServerFromInput() }
+                    .accessibilityIdentifier("media-server-url")
+                Button("Add server") { _ = model.addMediaServerFromInput() }
+                    .font(.caption)
+                    .disabled(model.mediaServerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("media-server-add-button")
+            }
+            HStack(spacing: 12) {
+                Button("Save media servers") { model.saveMediaServers() }
+                    .font(.caption)
+                    .accessibilityIdentifier("media-server-save-button")
+                Spacer(minLength: 0)
+            }
+            Text(mediaSyncStatusText)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .accessibilityIdentifier("media-server-status")
+            Text("Suggested public servers are documented in docs/PUBLIC_DOCUMENTS_IMPROVEMENTS.md. Server policies and limits vary; every upload or mirror still checks the server response and reports failures as retryable gaps.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }

@@ -16,7 +16,7 @@ const EXPECTED_CSP = [
   "style-src 'self'",
   "img-src 'self' data: blob:",
   "font-src 'self'",
-  "connect-src 'self' wss:",
+  "connect-src 'self' wss: https:",
   "worker-src 'self'",
   "manifest-src 'self'",
   "media-src 'self' blob:",
@@ -116,7 +116,7 @@ if (!existsSync(indexPath)) {
     if (/https?:\/\//.test(csp)) fail("CSP lists a third-party origin");
     if (/(^|[ ;])ws:/.test(csp) || csp.includes("ws://")) fail("production CSP allows plaintext ws://");
     if (csp.includes("frame-ancestors")) fail("frame-ancestors is ignored in meta CSP; set it as a response header instead");
-    for (const required of ["default-src 'self'", "script-src 'self'", "style-src 'self'", "connect-src 'self' wss:", "object-src 'none'", "base-uri 'self'", "form-action 'none'"]) {
+    for (const required of ["default-src 'self'", "script-src 'self'", "style-src 'self'", "connect-src 'self' wss: https:", "object-src 'none'", "base-uri 'self'", "form-action 'none'"]) {
       if (!csp.includes(required)) fail(`CSP missing required directive: ${required}`);
     }
   }

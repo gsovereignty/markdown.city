@@ -7,6 +7,8 @@ import { reachableRelayCount } from "../src/core/model/syncSummary";
 import { hexToBytes } from "../src/core/hex";
 import { makeUnsignedRumor, makeSeal, makeWrap, openWrap } from "../src/core/giftwrap";
 import { signedEventJSON, signEvent, parseNostrEvent } from "../src/core/event";
+import { makeSignedServerListEvent } from "../src/core/public/blossom";
+import { makeSignedRelayListEvent } from "../src/core/model/nip65";
 import type { NostrEvent } from "../src/core/types";
 
 const vectors = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync("../shared/vectors/vectors.json", "utf8")));
@@ -264,7 +266,7 @@ describe("sync engine cross-device", () => {
     expect(metaEvents).toHaveLength(1);
     expect(metaEvents[0].tags).toEqual([["r", "wss://relay-a.test"]]);
 
-    const B = await makeEngine("nip65-b", relay, { now: () => clockA + 5000, relays: ["wss://relay-a.test", "wss://relay-b.test"] });
+    const B = await makeEngine("nip65-b", relay, { now: () => clockA + 5000, relays: ["wss://relay-a.test"] });
     // mark B clean so it adopts remote metadata
     await B.store.setSetting("relay_list_dirty", "0");
     await B.store.setSetting("relay_list_last_seen_at", "0");
@@ -285,6 +287,25 @@ describe("sync engine cross-device", () => {
     expect(await B.store.getSetting("relay_list_dirty")).toBe("0");
     await A.store.close();
     await B.store.close();
+  });
+
+  it("NIP-65: a newer thinner remote relay list never drops local relays and is republished merged", async () => {
+    const relay = new FakeRelay();
+    const localUrls = ["wss://local1.test", "wss://local2.test", "wss://local3.test", "wss://local4.test"];
+    const A = await makeEngine("nip65-thin", relay, { relays: localUrls });
+    const thin = makeSignedRelayListEvent([{ url: "wss://remote.test", read: true, write: true }], PRIV, PUB, 1_700_000_100);
+    relay.addEvent("wss://local1.test", thin);
+    await A.engine.sync(relay);
+    const expected = ["wss://remote.test", ...localUrls];
+    expect(A.engine.relayEntries).toEqual(expected.map((url) => ({ url, read: true, write: true })));
+    expect(await A.store.getSetting("relay_list_dirty")).toBe("0");
+    const latest = relay
+      .eventsFor("wss://local1.test")
+      .filter((e) => e.kind === 10002)
+      .sort((a, b) => b.created_at - a.created_at)[0];
+    expect(latest.tags).toEqual(expected.map((url) => ["r", url]));
+    expect(latest.created_at).toBe(1_700_000_101);
+    await A.store.close();
   });
 
   it("health hysteresis only counts failures when a healthy quorum exists", async () => {
@@ -311,5 +332,108 @@ describe("sync engine cross-device", () => {
     expect(hb.firstFailureAt).toBeGreaterThan(0);
     await A.store.close();
     await B.store.close();
+  });
+
+  it("Blossom 10063: publishes on Sync, stays clean, and avoids duplicate events", async () => {
+    const relay = new FakeRelay();
+    const A = await makeEngine("media-publish", relay);
+    await A.engine.setMediaServers(["https://b.example", "https://a.example"]);
+    expect(await A.store.getSetting("media_list_dirty")).toBe("1");
+    await A.engine.sync(relay);
+    const events = relay.eventsFor("wss://relay.test").filter((e) => e.kind === 10063);
+    expect(events).toHaveLength(1);
+    expect(events[0].tags).toEqual([
+      ["server", "https://b.example"],
+      ["server", "https://a.example"],
+    ]);
+    expect(events[0].content).toBe("");
+    expect(await A.store.getSetting("media_list_dirty")).toBe("0");
+    expect(await A.store.getSetting("media_list_last_synced_at")).toBe("1700000000000");
+    await A.engine.sync(relay);
+    expect(relay.eventsFor("wss://relay.test").filter((e) => e.kind === 10063)).toHaveLength(1);
+    await A.store.close();
+  });
+
+  it("Blossom 10063: clearing the list publishes nothing and does not re-import a stale remote list", async () => {
+    const relay = new FakeRelay();
+    const A = await makeEngine("media-clear", relay);
+    const stale = makeSignedServerListEvent(["https://stale.example"], PRIV, PUB, 100, { allowLoopback: true });
+    relay.addEvent("wss://relay.test", stale);
+    await A.engine.setMediaServers([]);
+    expect(await A.store.getSetting("media_list_dirty")).toBe("0");
+    await A.engine.sync(relay);
+    expect(await A.engine.readMediaServers()).toEqual([]);
+    const publishedMedia = relay.publishLog
+      .map((entry) => parseNostrEvent(entry.json))
+      .filter((event) => event?.kind === 10063);
+    expect(publishedMedia).toHaveLength(0);
+    await A.store.close();
+  });
+
+  it("Blossom 10063: adopts a newer remote list from another device", async () => {
+    const relay = new FakeRelay();
+    const A = await makeEngine("media-a", relay);
+    await A.engine.setMediaServers(["https://x.example", "https://y.example"]);
+    await A.engine.sync(relay);
+    const B = await makeEngine("media-b", relay);
+    await B.engine.sync(relay);
+    expect(await B.engine.readMediaServers()).toEqual(["https://x.example", "https://y.example"]);
+    expect(await B.store.getSetting("media_list_dirty")).toBe("0");
+    await B.engine.setMediaServers(["https://z.example", "https://x.example"]);
+    await B.engine.sync(relay);
+    await A.engine.sync(relay);
+    expect(await A.engine.readMediaServers()).toEqual(["https://z.example", "https://x.example"]);
+    expect(await A.store.getSetting("media_list_dirty")).toBe("0");
+    await A.store.close();
+    await B.store.close();
+  });
+
+  it("Blossom 10063: a newer thinner remote list never drops local servers and is republished merged", async () => {
+    const relay = new FakeRelay();
+    const A = await makeEngine("media-thin", relay);
+    const local = ["https://local1.example", "https://local2.example", "https://local3.example", "https://local4.example"];
+    await A.engine.setMediaServers(local);
+    const thin = makeSignedServerListEvent(["https://remote.example"], PRIV, PUB, 1_700_000_100, { allowLoopback: true });
+    relay.addEvent("wss://relay.test", thin);
+    await A.engine.sync(relay);
+    const expected = ["https://remote.example", ...local];
+    expect(await A.engine.readMediaServers()).toEqual(expected);
+    expect(await A.store.getSetting("media_list_dirty")).toBe("0");
+    const latest = relay
+      .eventsFor("wss://relay.test")
+      .filter((e) => e.kind === 10063)
+      .sort((a, b) => b.created_at - a.created_at)[0];
+    expect(latest.tags).toEqual(expected.map((server) => ["server", server]));
+    expect(latest.created_at).toBe(1_700_000_101);
+    await A.store.close();
+  });
+
+  it("Blossom 10063: dirty local list newer than the remote list wins and republishes", async () => {
+    const relay = new FakeRelay();
+    const A = await makeEngine("media-local-wins", relay);
+    const oldRemote = makeSignedServerListEvent(["https://old.example"], PRIV, PUB, 1_600_000_000, { allowLoopback: true });
+    relay.addEvent("wss://relay.test", oldRemote);
+    await A.engine.setMediaServers(["https://new.example"]);
+    await A.engine.sync(relay);
+    expect(await A.engine.readMediaServers()).toEqual(["https://new.example"]);
+    expect(await A.store.getSetting("media_list_dirty")).toBe("0");
+    const latest = relay
+      .eventsFor("wss://relay.test")
+      .filter((e) => e.kind === 10063)
+      .sort((a, b) => b.created_at - a.created_at)[0];
+    expect(latest.tags).toEqual([["server", "https://new.example"]]);
+    await A.store.close();
+  });
+
+  it("Blossom 10063: rejects invalid server URLs and validates list bounds", async () => {
+    const relay = new FakeRelay();
+    const A = await makeEngine("media-validate", relay);
+    await expect(A.engine.setMediaServers(["http://blossom.example"])).rejects.toThrow(/Invalid Blossom server URL/);
+    await expect(
+      A.engine.setMediaServers(Array.from({ length: 17 }, (_, i) => "https://s" + i + ".example")),
+    ).rejects.toThrow(/At most 16/);
+    await A.engine.setMediaServers(["https://ok.example", "https://ok.example"]);
+    expect(await A.engine.readMediaServers()).toEqual(["https://ok.example"]);
+    await A.store.close();
   });
 });

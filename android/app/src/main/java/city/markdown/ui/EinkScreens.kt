@@ -3,7 +3,11 @@ package city.markdown.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -61,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import city.markdown.core.Blossom
 import city.markdown.core.ClientStateRules
 import city.markdown.core.DeletedNoteSummary
 import city.markdown.core.DeviceActor
@@ -69,6 +74,8 @@ import city.markdown.core.IdentityQR
 import city.markdown.core.Note
 import city.markdown.core.NoteDiff
 import city.markdown.core.NoteHistoryEntry
+import city.markdown.core.NoteVersion
+import city.markdown.core.PublicDocument
 import city.markdown.core.RelayStatus
 import city.markdown.core.SyncEngine
 import kotlinx.coroutines.CoroutineScope
@@ -614,6 +621,13 @@ private fun EinkRelayStatusRow(relay: RelayStatus, index: Int) {
 fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
     var confirmDelete by remember { mutableStateOf(false) }
     var showDisplayPanel by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val picked = readPickedImageBytes(context, uri) { message -> vm.statusMessage = message }
+            if (picked != null) vm.uploadImageForEditor(picked.first, picked.second, null)
+        }
+    }
     if (confirmDelete) {
         EinkDialogScreen(
             title = "Delete this note?",
@@ -659,6 +673,12 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
                         text = "History",
                         onClick = { vm.openHistory() },
                         modifier = Modifier.testTag("editor-history"),
+                    )
+                    EinkButton(
+                        text = "Publish",
+                        onClick = { vm.requestPublishPublic() },
+                        enabled = !vm.publishingPublicNote,
+                        modifier = Modifier.testTag("editor-publish"),
                     )
                     EinkButton(
                         text = "Edit",
@@ -751,6 +771,12 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
                         modifier = Modifier.testTag("editor-sync"),
                     )
                     EinkButton(
+                        text = "Publish",
+                        onClick = { vm.requestPublishPublic() },
+                        enabled = !vm.publishingPublicNote,
+                        modifier = Modifier.testTag("editor-publish"),
+                    )
+                    EinkButton(
                         text = "Delete",
                         onClick = { confirmDelete = true },
                         modifier = Modifier.testTag("editor-delete"),
@@ -821,12 +847,194 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (!vm.readingMode) {
+                    Spacer(Modifier.height(6.dp))
+                    EinkButton(
+                        text = if (vm.uploadingImage) "Uploading…" else "Upload image",
+                        onClick = { imagePicker.launch("image/*") },
+                        enabled = vm.selectedId != null && !vm.uploadingImage && vm.effectiveMediaServers.isNotEmpty(),
+                        modifier = Modifier.testTag("editor-image-upload"),
+                    )
+                    if (vm.effectiveMediaServers.isEmpty()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "Add a Blossom server in Settings → Media servers (Blossom) to upload images.",
+                            fontSize = 14.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.Black,
+                            modifier = Modifier.testTag("editor-image-guidance"),
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EinkMediaServersSection(vm: AppViewModel) {
+    var draft by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var servers by remember { mutableStateOf(vm.mediaServers) }
+    val allowLoopback = vm.engine.allowLoopbackBlossom
+    LaunchedEffect(vm.mediaServers.joinToString("\n")) {
+        servers = vm.mediaServers
+    }
+    fun addServer() {
+        error = null
+        val normalized = Blossom.normalizeServerURL(draft, Blossom.UrlOptions(allowLoopback))
+        if (normalized == null) {
+            error = "Enter an HTTPS Blossom server origin with no path, query, credentials, or fragment."
+            return
+        }
+        if (servers.contains(normalized)) {
+            error = "That Blossom server is already in the list."
+            return
+        }
+        if (servers.size >= Blossom.MAX_SERVERS) {
+            error = "At most " + Blossom.MAX_SERVERS + " Blossom servers are supported."
+            return
+        }
+        servers = servers + normalized
+        draft = ""
+    }
+    fun moveServer(index: Int, delta: Int) {
+        val target = index + delta
+        if (target < 0 || target >= servers.size) return
+        val copy = servers.toMutableList()
+        val item = copy.removeAt(index)
+        copy.add(target, item)
+        servers = copy
+        error = null
+    }
+    Column(Modifier.fillMaxWidth().testTag("media-servers-section")) {
+        Text("Media servers (Blossom)", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
+        Text(
+            "Ordered HTTPS Blossom servers used for image upload and mirroring. Markdown City has no default server: upload and mirroring stay disabled until you add one. The list is shared as a NIP-B7 kind 10063 event on the next Sync.",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+        )
+        Spacer(Modifier.height(8.dp))
+        if (servers.isEmpty()) {
+            Text(
+                "No Blossom servers configured.",
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+                modifier = Modifier.testTag("media-servers-empty"),
+            )
+        } else {
+            for ((index, server) in servers.withIndex()) {
+                Column(Modifier.fillMaxWidth().testTag("media-server-row-" + index)) {
+                    Text(
+                        server,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        EinkButton(
+                            text = "↑",
+                            onClick = { moveServer(index, -1) },
+                            enabled = index > 0,
+                            modifier = Modifier.testTag("media-server-up-" + index),
+                        )
+                        EinkButton(
+                            text = "↓",
+                            onClick = { moveServer(index, 1) },
+                            enabled = index < servers.size - 1,
+                            modifier = Modifier.testTag("media-server-down-" + index),
+                        )
+                        EinkButton(
+                            text = "Remove",
+                            onClick = {
+                                servers = servers.filterIndexed { i, _ -> i != index }
+                                error = null
+                            },
+                            modifier = Modifier.testTag("media-server-remove-" + index),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+        EinkTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            label = "Add Blossom server",
+            placeholder = "Secure HTTPS origin of your Blossom server",
+            singleLine = false,
+            textStyle = TextStyle(
+                color = Color.Black,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+            modifierForField = Modifier.testTag("media-server-url"),
+        )
+        Spacer(Modifier.height(8.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            EinkButton(
+                text = "Add server",
+                onClick = { addServer() },
+                enabled = draft.isNotBlank(),
+                modifier = Modifier.testTag("media-server-add"),
+            )
+            EinkButton(
+                text = "Save media servers",
+                onClick = {
+                    if (vm.saveMediaServers(servers)) error = null else error = vm.statusMessage
+                },
+                primary = true,
+                modifier = Modifier.testTag("media-server-save"),
+            )
+        }
+        val err = error
+        if (err != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                err,
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+                modifier = Modifier.testTag("media-settings-error"),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            vm.mediaSyncStatusText,
+            fontSize = 14.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+            modifier = Modifier.testTag("media-sync-status"),
+        )
+        Text(
+            "Suggested public servers are documented in docs/PUBLIC_DOCUMENTS_IMPROVEMENTS.md. Server policies and limits vary; every upload or mirror still checks the server response and reports failures as retryable gaps.",
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+        )
+    }
+}
+
 @Composable
 fun EinkSettingsScreen(vm: AppViewModel) {
     var importText by remember { mutableStateOf("") }
@@ -1112,6 +1320,10 @@ fun EinkSettingsScreen(vm: AppViewModel) {
                 EinkButton("Save relays", onClick = { vm.saveRelays() }, primary = true, modifier = Modifier.testTag("save-relays"))
                 EinkButton("Reset defaults", onClick = { vm.resetRelays() }, modifier = Modifier.testTag("reset-relays"))
             }
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = Color.Black, thickness = 1.dp)
+            Spacer(Modifier.height(12.dp))
+            EinkMediaServersSection(vm)
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = Color.Black, thickness = 1.dp)
             Spacer(Modifier.height(12.dp))
@@ -1625,6 +1837,491 @@ private fun EinkHistoryList(vm: AppViewModel, page: Int, onPageChange: (Int) -> 
                 )
             }
         }
+    }
+}
+
+@Composable
+fun EinkPublishConfirmDialog(vm: AppViewModel) {
+    val context = LocalContext.current
+    val state = vm.publishState
+    val comparison = vm.publishComparison
+    val preview = vm.publishImagePreview
+    var showDiff by remember { mutableStateOf(false) }
+    fun openPublicVersion(url: String) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            vm.statusMessage = "Couldn't open the public version link."
+        }
+    }
+    EinkDialogScreen(
+        title = "Publish note publicly?",
+        message = vm.publishConfirmMessage,
+        onBack = { vm.cancelPublishPublic() },
+        actions = listOf(
+            EinkDialogAction(label = "Cancel", onClick = { vm.cancelPublishPublic() }, testTag = "publish-cancel"),
+            EinkDialogAction(
+                label = "Publish",
+                onClick = { vm.confirmPublishPublic() },
+                primary = true,
+                enabled = vm.publishCanConfirm,
+                testTag = "publish-confirm",
+            ),
+        ),
+        extraContent = {
+            if (state != null) {
+                Text(
+                    "Last published " + formatDate(state.publishedLocallyAt) + " · event " + state.eventId.take(12),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-state-line"),
+                )
+                EinkButton(
+                    text = "View public version",
+                    onClick = { openPublicVersion(PublicDocument.shareUrl(state.naddr)) },
+                    modifier = Modifier.testTag("publish-view-public"),
+                )
+                if (comparison != null && comparison.changed) {
+                    Text(
+                        "Unpublished local changes: " + comparison.changes.joinToString(", ") + ".",
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black,
+                        modifier = Modifier.testTag("publish-local-changes"),
+                    )
+                    EinkButton(
+                        text = if (showDiff) "Hide comparison" else "Compare with published version (+" + comparison.addedLines + " / -" + comparison.removedLines + ")",
+                        onClick = { showDiff = !showDiff },
+                        modifier = Modifier.testTag("publish-diff-toggle"),
+                    )
+                    if (showDiff) {
+                        Column(Modifier.fillMaxWidth().testTag("publish-diff")) {
+                            for (line in comparison.diff.take(300)) {
+                                val prefix = when (line.kind) {
+                                    "added" -> "+ "
+                                    "removed" -> "- "
+                                    else -> "  "
+                                }
+                                Text(
+                                    prefix + line.text,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = Color.Black,
+                                    modifier = Modifier.testTag("publish-diff-line"),
+                                )
+                            }
+                            if (comparison.diff.size > 300) {
+                                Text(
+                                    "… " + (comparison.diff.size - 300) + " more line(s)",
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    color = Color.Black,
+                                )
+                            }
+                        }
+                    }
+                    EinkButton(
+                        text = "Load published version into editor",
+                        onClick = { vm.loadPublishedVersionIntoEditor() },
+                        modifier = Modifier.testTag("publish-load-published"),
+                    )
+                } else if (comparison != null && !comparison.changed && vm.publishMetaError == null) {
+                    Text(
+                        "Published version matches this saved note — no local changes.",
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black,
+                        modifier = Modifier.testTag("publish-local-unchanged"),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+            Text("Details (optional)", fontWeight = FontWeight.Bold, fontSize = 16.sp, lineHeight = 21.sp, color = Color.Black)
+            EinkTextField(
+                value = vm.publishSummary,
+                onValueChange = { vm.updatePublishMetadata(summary = it) },
+                label = "Summary",
+                placeholder = "Short summary for cards and previews",
+                singleLine = false,
+                modifier = Modifier.fillMaxWidth(),
+                modifierForField = Modifier.testTag("publish-summary"),
+            )
+            Spacer(Modifier.height(4.dp))
+            EinkTextField(
+                value = vm.publishCover,
+                onValueChange = { vm.updatePublishMetadata(cover = it) },
+                label = "Cover image address",
+                placeholder = "Hash-addressed Blossom image address",
+                singleLine = false,
+                textStyle = TextStyle(
+                    color = Color.Black,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+                modifierForField = Modifier.testTag("publish-cover"),
+            )
+            Spacer(Modifier.height(4.dp))
+            EinkTextField(
+                value = vm.publishLanguage,
+                onValueChange = { vm.updatePublishMetadata(language = it) },
+                label = "Language",
+                placeholder = "en",
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                modifierForField = Modifier.testTag("publish-language"),
+            )
+            Text(
+                "Two-letter ISO 639-1 code, e.g. en, de, ja. Leave empty to omit language tags.",
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+            )
+            val metaError = vm.publishMetaError
+            if (metaError != null) {
+                Text(
+                    metaError,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-meta-error"),
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text("Images", fontWeight = FontWeight.Bold, fontSize = 16.sp, lineHeight = 21.sp, color = Color.Black)
+            if (preview.blossom.isNotEmpty()) {
+                Text(
+                    preview.blossom.size.toString() + " hash-addressed Blossom image(s) detected.",
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-image-count"),
+                )
+                if (preview.servers.isNotEmpty()) {
+                    Text(
+                        "On publish they are mirrored to your Blossom servers:",
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black,
+                    )
+                    for (server in preview.servers) {
+                        Text(
+                            "· " + server,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            color = Color.Black,
+                            modifier = Modifier.testTag("publish-image-server"),
+                        )
+                    }
+                } else {
+                    Text(
+                        "No Blossom servers are configured. The document can still publish, but images are not uploaded or mirrored. Add HTTPS servers in Settings → Media servers (Blossom).",
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black,
+                        modifier = Modifier.testTag("publish-image-no-servers"),
+                    )
+                }
+                for ((index, ref) in preview.blossom.withIndex()) {
+                    val source = ref.sources.firstOrNull() ?: ""
+                    Text(
+                        ref.hash.take(12) + "… " + source,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = Color.Black,
+                        modifier = Modifier.testTag("publish-image-ref-" + index),
+                    )
+                }
+            }
+            if (preview.nonBlossom.isNotEmpty()) {
+                Text(
+                    preview.nonBlossom.size.toString() + " image reference(s) are not hash-addressed Blossom images. They will not be uploaded, mirrored, or copied to your Blossom servers, and readers show them as inert links.",
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-nonblossom-warning"),
+                )
+            }
+            if (preview.blossom.isEmpty() && preview.nonBlossom.isEmpty()) {
+                Text(
+                    "No images detected in the body or cover field.",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-image-none"),
+                )
+            }
+        },
+    )
+}
+
+@Composable
+fun EinkPublishBlockedDialog(vm: AppViewModel) {
+    EinkDialogScreen(
+        title = "Save your changes before publishing.",
+        message = "Save the note first, then publish it publicly.",
+        onBack = { vm.dismissPublishBlocked() },
+        actions = listOf(
+            EinkDialogAction(
+                label = "OK",
+                onClick = { vm.dismissPublishBlocked() },
+                primary = true,
+                testTag = "publish-blocked-ok",
+            ),
+        ),
+    )
+}
+
+@Composable
+fun EinkPublishResultDialog(vm: AppViewModel) {
+    val context = LocalContext.current
+    val result = vm.publishResult
+    if (vm.publishingPublicNote) {
+        EinkDialogScreen(
+            title = if (vm.publishRetryingFailed) "Retrying failed destinations…" else "Publishing publicly…",
+            message = vm.publishBusyMessage,
+            onBack = null,
+            actions = emptyList(),
+            extraContent = {
+                Text(
+                    vm.publishBusyMessage,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-busy"),
+                )
+                val rows = vm.publishProgressRows
+                if (rows.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Column(Modifier.fillMaxWidth().testTag("publish-progress-list")) {
+                        for (row in rows) {
+                            val suffix = when (row.status) {
+                                "pending" -> "…"
+                                "ok" -> " ✓"
+                                else -> " ✗ " + (row.error ?: "failed")
+                            }
+                            Text(
+                                row.label + suffix,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                color = Color.Black,
+                                modifier = Modifier.testTag("publish-progress-" + row.status),
+                            )
+                        }
+                    }
+                }
+            },
+        )
+        return
+    }
+    if (result == null) return
+    if (result.ok) {
+        val hasFailedRelays = !result.unchanged && result.relays.any { !it.ok }
+        val hasFailedMedia = result.media.any { !it.ok }
+        val actions = ArrayList<EinkDialogAction>()
+        actions.add(
+            EinkDialogAction(
+                label = "Copy link",
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Share link", result.shareUrl))
+                    vm.markShareLinkCopied()
+                },
+                testTag = "publish-copy-link",
+            )
+        )
+        if (hasFailedRelays || hasFailedMedia) {
+            actions.add(
+                EinkDialogAction(
+                    label = if (hasFailedRelays) "Retry failed relays" else "Retry failed media",
+                    onClick = { vm.retryFailedPublishRelays() },
+                    testTag = "publish-retry-failed-button",
+                )
+            )
+        }
+        actions.add(
+            EinkDialogAction(
+                label = "Close",
+                onClick = { vm.closePublishResult() },
+                primary = true,
+                testTag = "publish-close",
+            )
+        )
+        val summaryText = if (result.unchanged) {
+            "Already published — no changes."
+        } else {
+            "Published to " + result.okRelayCount + " of " + result.relays.size + " relay(s)."
+        }
+        EinkDialogScreen(
+            title = if (result.unchanged) "Already published" else "Published publicly",
+            message = summaryText,
+            onBack = { vm.closePublishResult() },
+            actions = actions,
+            extraContent = {
+                if (result.unchanged) {
+                    Text(
+                        "Already published — no changes.",
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        color = Color.Black,
+                        modifier = Modifier.testTag("publish-unchanged"),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                Column(Modifier.fillMaxWidth().testTag("publish-relay-list")) {
+                    for (outcome in result.relays) {
+                        Text(
+                            outcome.relay + if (outcome.ok) " ✓" else " ✗ " + (outcome.error ?: "failed"),
+                            fontSize = 14.sp,
+                            lineHeight = 19.sp,
+                            color = Color.Black,
+                        )
+                    }
+                }
+                if (result.media.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Media destinations (" + result.media.size + ")",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.Black,
+                    )
+                    Column(Modifier.fillMaxWidth().testTag("publish-media-list")) {
+                        for (outcome in result.media) {
+                            val tag = if (outcome.ok) "publish-media-ok" else "publish-media-fail"
+                            val suffix = if (outcome.ok) " ✓" else " ✗ " + (outcome.error ?: "failed")
+                            Text(
+                                outcome.server + " " + outcome.sha256.take(12) + suffix,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                color = Color.Black,
+                                modifier = Modifier.testTag(tag),
+                            )
+                        }
+                    }
+                }
+                if (hasFailedRelays || hasFailedMedia) {
+                    Spacer(Modifier.height(4.dp))
+                    val gapText = when {
+                        hasFailedRelays && hasFailedMedia ->
+                            "Some relays missed this document. Retry sends the same signed event only to failed relays and retries failed media destinations."
+                        hasFailedRelays ->
+                            "Some relays missed this document. Retry sends the same signed event only to failed relays."
+                        else ->
+                            "Some Blossom servers missed these images. Retry mirrors the same images again."
+                    }
+                    Text(
+                        gapText,
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        color = Color.Black,
+                        modifier = Modifier.testTag("publish-gap-hint"),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Share link", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+                Text(
+                    result.shareUrl,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-share-url"),
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "naddr: " + wrapLongToken(result.naddr),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-naddr"),
+                )
+                Text(
+                    "event: " + wrapLongToken(result.eventId),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("publish-event-id"),
+                )
+                val retryError = vm.publishRetryError
+                if (retryError != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        retryError,
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        color = Color.Black,
+                        modifier = Modifier.testTag("publish-retry-error"),
+                    )
+                }
+            },
+        )
+    } else {
+        EinkDialogScreen(
+            title = "Couldn't publish",
+            message = result.message,
+            onBack = { vm.closePublishResult() },
+            actions = listOf(
+                EinkDialogAction(label = "Close", onClick = { vm.closePublishResult() }, testTag = "publish-close"),
+                EinkDialogAction(
+                    label = "Try again",
+                    onClick = { vm.retryPublishPublic() },
+                    primary = true,
+                    testTag = "publish-retry",
+                ),
+            ),
+            extraContent = {
+                if (result.relays.isNotEmpty()) {
+                    Column(Modifier.fillMaxWidth().testTag("publish-relay-list")) {
+                        for (outcome in result.relays) {
+                            Text(
+                                outcome.relay + if (outcome.ok) " ✓" else " ✗ " + (outcome.error ?: "failed"),
+                                fontSize = 14.sp,
+                                lineHeight = 19.sp,
+                                color = Color.Black,
+                            )
+                        }
+                    }
+                }
+                if (result.media.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Column(Modifier.fillMaxWidth().testTag("publish-media-list")) {
+                        for (outcome in result.media) {
+                            val tag = if (outcome.ok) "publish-media-ok" else "publish-media-fail"
+                            val suffix = if (outcome.ok) " ✓" else " ✗ " + (outcome.error ?: "failed")
+                            Text(
+                                outcome.server + " " + outcome.sha256.take(12) + suffix,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                color = Color.Black,
+                                modifier = Modifier.testTag(tag),
+                            )
+                        }
+                    }
+                }
+            },
+        )
     }
 }
 

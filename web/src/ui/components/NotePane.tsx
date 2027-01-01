@@ -4,10 +4,13 @@ import type { Note, Sidecar } from "../../core/types";
 import { errorMessage } from "../../core/errors";
 import { parseCommaTags } from "../../core/model/search";
 import { displayTitle } from "../../core/model/title";
+import { MAX_BLOB_BYTES, normalizeImageMime, type AllowedImageMime } from "../../core/public/blossom";
+import type { UploadedImage } from "../../core/public/publish";
 import type { WorkerClient } from "../../worker/client";
 import type { DraftController } from "../types";
 import { MarkdownSourceEditor, type MarkdownSourceEditorHandle } from "./MarkdownSourceEditor";
 import { MarkdownView } from "./MarkdownView";
+import { PublishNoteDialog } from "./PublishNoteDialog";
 
 export interface OpenNoteOptions {
   startInEdit?: boolean;
@@ -19,6 +22,9 @@ interface NotePaneProps {
   noteId: string;
   note: Note | undefined;
   meta: Sidecar | null | undefined;
+  identityNpub: string;
+  writeRelays: string[];
+  mediaServers: string[];
   startInEdit: boolean;
   onBack: () => void;
   onOpenNote: (id: string, options?: OpenNoteOptions) => void;
@@ -27,6 +33,23 @@ interface NotePaneProps {
   onDirtyChange: (dirty: boolean) => void;
   controllerRef: MutableRefObject<DraftController | null>;
   onStatus: (message: string, isError?: boolean) => void;
+}
+
+function imageMimeForFile(file: File): AllowedImageMime | null {
+  const declared = normalizeImageMime(file.type);
+  if (declared) return declared;
+  const name = file.name.toLowerCase();
+  if (name.endsWith(".png")) return "image/png";
+  if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
+  if (name.endsWith(".webp")) return "image/webp";
+  if (name.endsWith(".gif")) return "image/gif";
+  if (name.endsWith(".avif")) return "image/avif";
+  return null;
+}
+
+function altTextForFile(file: File): string {
+  const base = (file.name || "image").replace(/\.[^.]+$/, "").replace(/[\[\]\r\n]/g, " ").trim();
+  return base || "image";
 }
 
 function sameTags(a: string[], b: string[]): boolean {
@@ -42,6 +65,9 @@ export function NotePane({
   noteId,
   note,
   meta,
+  identityNpub,
+  writeRelays,
+  mediaServers,
   startInEdit,
   onBack,
   onOpenNote,
@@ -62,10 +88,14 @@ export function NotePane({
   }));
   const [mode, setMode] = useState<"read" | "edit">(() => (startInEdit || !note ? "edit" : "read"));
   const [showPreview, setShowPreview] = useState(false);
+  const [showPublish, setShowPublish] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const editorRef = useRef<MarkdownSourceEditorHandle>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadingRef = useRef(false);
   const shouldFocusRef = useRef(startInEdit);
 
   const parsedTags = parseCommaTags(tagsText);
@@ -165,6 +195,81 @@ export function NotePane({
     }
   }, [body, tagsText, note, saving, client, onStatus, onDirtyChange, onOpenNote]);
 
+  const uploadImage = useCallback(
+    async (file: File) => {
+      if (uploadingRef.current) return;
+      if (mediaServers.length === 0) {
+        const message = "Add a Blossom server in Settings → Media servers before uploading images.";
+        setError(message);
+        setStatus("");
+        onStatus(message, true);
+        return;
+      }
+      const mime = imageMimeForFile(file);
+      if (!mime) {
+        const message = "Unsupported image type. Use PNG, JPEG, WebP, GIF, or AVIF.";
+        setError(message);
+        setStatus("");
+        onStatus(message, true);
+        return;
+      }
+      if (file.size === 0) {
+        const message = "The image file is empty.";
+        setError(message);
+        setStatus("");
+        onStatus(message, true);
+        return;
+      }
+      if (file.size > MAX_BLOB_BYTES) {
+        const message = "The image is larger than the 20 MiB limit.";
+        setError(message);
+        setStatus("");
+        onStatus(message, true);
+        return;
+      }
+      uploadingRef.current = true;
+      setUploading(true);
+      setError("");
+      setStatus("Uploading image…");
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const uploaded = await client.call<UploadedImage>("uploadPublicImage", {
+          bytes,
+          mime,
+          filename: file.name || undefined,
+        });
+        const markdown = "![" + altTextForFile(file) + "](" + uploaded.url + ")";
+        editorRef.current?.insertText(markdown);
+        const message = "Image uploaded to " + uploaded.server + " and inserted into the draft.";
+        setStatus(message);
+        onStatus(message, false);
+      } catch (err) {
+        const message = errorMessage(err);
+        setError(message);
+        setStatus("");
+        onStatus(message, true);
+      } finally {
+        uploadingRef.current = false;
+        setUploading(false);
+      }
+    },
+    [client, mediaServers.length, onStatus],
+  );
+
+  const openPublish = useCallback(() => {
+    if (!note || saving) return;
+    if (dirty) {
+      const message = "Save your changes before publishing.";
+      setError(message);
+      setStatus("");
+      onStatus(message, true);
+      return;
+    }
+    setError("");
+    setStatus("");
+    setShowPublish(true);
+  }, [note, saving, dirty, onStatus]);
+
   const toggleMode = useCallback(() => {
     setMode((m) => {
       if (m === "read") shouldFocusRef.current = true;
@@ -259,6 +364,16 @@ export function NotePane({
           </button>
           {note && (
             <>
+              <button
+                type="button"
+                className="btn"
+                onClick={openPublish}
+                disabled={saving}
+                aria-label="Publish note publicly"
+                title="Publish this note publicly"
+              >
+                Publish…
+              </button>
               <button type="button" className="btn" onClick={onOpenHistory}>
                 History
               </button>
@@ -337,6 +452,7 @@ export function NotePane({
             onChange={setBody}
             ariaLabel="Markdown body"
             placeholder="Write in Markdown…"
+            onImageFile={(file) => void uploadImage(file)}
           />
           <div className="editor-meta">
             <label htmlFor="note-tags">Tags (comma separated)</label>
@@ -349,10 +465,37 @@ export function NotePane({
               onChange={(ev) => setTagsText(ev.target.value)}
             />
           </div>
-          <div className="button-row">
+          <div className="button-row editor-image-bar">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+              className="visually-hidden"
+              onChange={(ev) => {
+                const file = ev.target.files?.[0];
+                ev.target.value = "";
+                if (file) void uploadImage(file);
+              }}
+              tabIndex={-1}
+              aria-hidden="true"
+            />
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploading || mediaServers.length === 0}
+              title={mediaServers.length === 0 ? "Add a Blossom server in Settings first" : "Upload an image and insert Markdown"}
+            >
+              {uploading ? "Uploading…" : "Insert image"}
+            </button>
             <button type="button" className="btn btn-small" onClick={() => setShowPreview((v) => !v)}>
               {showPreview ? "Hide preview" : "Preview draft"}
             </button>
+            <span className="hint">
+              {mediaServers.length === 0
+                ? "Add a Blossom server in Settings → Media servers to upload images."
+                : "PNG, JPEG, WebP, GIF, or AVIF up to 20 MiB. Paste or drop an image into the editor."}
+            </span>
           </div>
           {showPreview && (
             <section className="draft-preview" aria-label="Draft preview">
@@ -377,6 +520,36 @@ export function NotePane({
             Model: {meta.model || "unknown"} · generated {relativeTime(meta.generated_at)}
           </p>
         </aside>
+      )}
+
+      {showPublish && note && (
+        <PublishNoteDialog
+          client={client}
+          note={note}
+          identityNpub={identityNpub}
+          writeRelays={writeRelays}
+          mediaServers={mediaServers}
+          onClose={() => setShowPublish(false)}
+          onStatus={(message, isError = false) => {
+            onStatus(message, isError);
+            if (isError) {
+              setError(message);
+            } else {
+              setError("");
+              setStatus(message);
+            }
+          }}
+          onLoadPublished={(publishedBody, publishedTags) => {
+            setBody(publishedBody);
+            setTagsText(publishedTags.join(", "));
+            setMode("edit");
+            setShowPublish(false);
+            setError("");
+            const message = "Loaded the published version into the draft — save to keep it.";
+            setStatus(message);
+            onStatus(message, false);
+          }}
+        />
       )}
     </section>
   );

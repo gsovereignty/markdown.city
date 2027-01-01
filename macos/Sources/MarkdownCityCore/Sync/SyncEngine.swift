@@ -155,6 +155,14 @@ public final class SyncEngine {
     public static let relayListLastPublishedAtKey = "relay_list_last_published_at"
     public static let relayListLastSeenAtKey = "relay_list_last_seen_at"
     public static let relayListLastSeenIdKey = "relay_list_last_seen_id"
+    public static let mediaServersSettingKey = "media_servers"
+    public static let mediaListDirtyKey = "media_list_dirty"
+    public static let mediaListUpdatedAtKey = "media_list_updated_at"
+    public static let mediaListPendingEventKey = "media_list_pending_event"
+    public static let mediaListLastPublishedAtKey = "media_list_last_published_at"
+    public static let mediaListLastSeenAtKey = "media_list_last_seen_at"
+    public static let mediaListLastSeenIdKey = "media_list_last_seen_id"
+    public static let mediaListLastSyncedAtKey = "media_list_last_synced_at"
     public static let relayHealthKey = "relay_health"
     public static let relayDiscoveryLastAtKey = "relay_discovery_last_at"
     /// Explicit opt-in gate for publishing mc2 sidecars (default off).
@@ -176,6 +184,7 @@ public final class SyncEngine {
     public private(set) var relayEntries: [RelayEntry]
     public var relayURLs: [String] { relayEntries.map { $0.url } }
     public let discoveryConfig: RelayDiscoveryConfig
+    public let allowLoopbackBlossom: Bool
     public var now: () -> Int64
     private var relayHealth: [String: RelayHealth] = [:]
 
@@ -183,13 +192,15 @@ public final class SyncEngine {
         store: SQLiteStore,
         identityPriv: [UInt8],
         now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
-        discoveryConfig: RelayDiscoveryConfig = .default
+        discoveryConfig: RelayDiscoveryConfig = .default,
+        allowLoopbackBlossom: Bool = false
     ) throws {
         guard Secp256k1.isValidPrivateKey(identityPriv) else { throw StoreError.invalid("invalid identity private key") }
         self.store = store
         self.identityPriv = identityPriv
         self.now = now
         self.discoveryConfig = discoveryConfig
+        self.allowLoopbackBlossom = allowLoopbackBlossom
         if let d = try store.getSetting("device_id"), !d.isEmpty {
             self.deviceId = d
         } else {
@@ -417,6 +428,186 @@ public final class SyncEngine {
     public func setRelayText(_ text: String) throws {
         let entries = try RelayDirectory.parseRelayLines(text)
         try setRelayEntries(entries, markListDirty: true)
+    }
+
+    // MARK: Blossom media servers (BUD-03 kind 10063)
+
+    public var mediaListDirty: Bool {
+        settingString(SyncEngine.mediaListDirtyKey) == "1"
+    }
+
+    public var mediaLastSyncedAt: Int64? {
+        let value = settingInt(SyncEngine.mediaListLastSyncedAtKey)
+        return value > 0 ? value : nil
+    }
+
+    public func readMediaServers() -> [String] {
+        guard let raw = settingString(SyncEngine.mediaServersSettingKey), !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let arr = obj as? [String] else { return [] }
+        return Blossom.normalizeServerList(arr, allowLoopback: allowLoopbackBlossom)
+    }
+
+    @discardableResult
+    public func setMediaServers(_ servers: [String]) throws -> [String] {
+        var cleaned: [String] = []
+        for raw in servers {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let normalized = Blossom.normalizeServerURL(trimmed, allowLoopback: allowLoopbackBlossom) else {
+                throw StoreError.invalid("Invalid Blossom server URL: \(trimmed). Use a secure HTTPS server address (plain HTTP is only accepted for loopback local testing).")
+            }
+            if !cleaned.contains(normalized) { cleaned.append(normalized) }
+            if cleaned.count > Blossom.maxServers {
+                throw StoreError.invalid("At most 16 Blossom media servers are supported.")
+            }
+        }
+        let nowMs = now()
+        try store.setSetting(SyncEngine.mediaServersSettingKey, JsonUtil.stringArray(cleaned))
+        try store.setSetting(SyncEngine.mediaListUpdatedAtKey, "\(nowMs)")
+        try store.setSetting(SyncEngine.mediaListPendingEventKey, "")
+        if cleaned.isEmpty {
+            // Clearing the local list does not publish an empty kind-10063 event; mark the remote
+            // list as seen so a stale remote list is not immediately re-imported.
+            try store.setSetting(SyncEngine.mediaListDirtyKey, "0")
+            let existingSeen = settingInt(SyncEngine.mediaListLastSeenAtKey)
+            try store.setSetting(SyncEngine.mediaListLastSeenAtKey, "\(max(existingSeen, nowMs / 1000))")
+        } else {
+            try store.setSetting(SyncEngine.mediaListDirtyKey, "1")
+        }
+        return cleaned
+    }
+
+    /// Fetch newest kind-10063, reconcile local/remote with thin-list protection, and publish the
+    /// local list to write relays on the next explicit Sync.
+    private func syncMediaListMetadata(client: RelayTransport, nowMs: Int64) async {
+        let entries = relayEntries
+        let localList = readMediaServers()
+        let filter = "{\"kinds\":[\(Blossom.kindServerList)],\"authors\":[\(JsonUtil.escape(identityPubHex))],\"limit\":5}"
+        var rawEvents: [String] = []
+        await withTaskGroup(of: [String].self) { group in
+            for entry in entries {
+                group.addTask {
+                    (try? await client.fetch(filterJson: filter, from: entry.url)) ?? []
+                }
+            }
+            for await events in group { rawEvents.append(contentsOf: events) }
+        }
+        var best: NostrEvent? = nil
+        var seenIds = Set<String>()
+        for raw in rawEvents {
+            guard let ev = NostrEvent.parse(json: raw),
+                  ev.kind == Blossom.kindServerList,
+                  ev.pubkey == identityPubHex,
+                  ev.verify(),
+                  let id = ev.id else { continue }
+            if !seenIds.insert(id).inserted { continue }
+            if let current = best {
+                if ev.createdAt > current.createdAt || (ev.createdAt == current.createdAt && id < (current.id ?? "")) {
+                    best = ev
+                }
+            } else {
+                best = ev
+            }
+        }
+        var dirty = mediaListDirty
+        var lastSeenAt = settingInt(SyncEngine.mediaListLastSeenAtKey)
+        var lastSeenId = settingString(SyncEngine.mediaListLastSeenIdKey) ?? ""
+        let updatedAtMs = settingInt(SyncEngine.mediaListUpdatedAtKey)
+        var currentList = localList
+        if let remote = best, let remoteId = remote.id {
+            let beats = remote.createdAt > lastSeenAt || (remote.createdAt == lastSeenAt && (lastSeenId.isEmpty || remoteId < lastSeenId))
+            if beats {
+                let remoteList = Blossom.parseServerListEvent(remote, allowLoopback: allowLoopbackBlossom) ?? []
+                let localWins = dirty && updatedAtMs / 1000 >= remote.createdAt
+                if localWins {
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
+                    if let pendingRaw = settingString(SyncEngine.mediaListPendingEventKey), !pendingRaw.isEmpty,
+                       let pending = NostrEvent.parse(json: pendingRaw), pending.createdAt <= remote.createdAt {
+                        try? store.setSetting(SyncEngine.mediaListPendingEventKey, "")
+                    }
+                } else if !currentList.isEmpty && remoteList.count < currentList.count {
+                    // Thin list never overwrites a fuller one: keep the union in remote priority order
+                    // and mark the merged list for publication on this Sync.
+                    var merged = remoteList
+                    for server in currentList where !merged.contains(server) { merged.append(server) }
+                    currentList = Blossom.normalizeServerList(merged, allowLoopback: allowLoopbackBlossom)
+                    try? store.setSetting(SyncEngine.mediaServersSettingKey, JsonUtil.stringArray(currentList))
+                    try? store.setSetting(SyncEngine.mediaListDirtyKey, "1")
+                    try? store.setSetting(SyncEngine.mediaListUpdatedAtKey, "\(nowMs)")
+                    try? store.setSetting(SyncEngine.mediaListPendingEventKey, "")
+                    dirty = true
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
+                } else {
+                    currentList = remoteList
+                    try? store.setSetting(SyncEngine.mediaServersSettingKey, JsonUtil.stringArray(currentList))
+                    try? store.setSetting(SyncEngine.mediaListDirtyKey, "0")
+                    try? store.setSetting(SyncEngine.mediaListPendingEventKey, "")
+                    try? store.setSetting(SyncEngine.mediaListUpdatedAtKey, "\(remote.createdAt * 1000)")
+                    dirty = false
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
+                }
+            }
+        }
+        try? store.setSetting(SyncEngine.mediaListLastSeenAtKey, "\(lastSeenAt)")
+        try? store.setSetting(SyncEngine.mediaListLastSeenIdKey, lastSeenId)
+        guard dirty else { return }
+        if currentList.isEmpty {
+            try? store.setSetting(SyncEngine.mediaListDirtyKey, "0")
+            try? store.setSetting(SyncEngine.mediaListPendingEventKey, "")
+            return
+        }
+        let lastPublishedAt = settingInt(SyncEngine.mediaListLastPublishedAtKey)
+        let nowSec = nowMs / 1000
+        var pendingEvent: NostrEvent? = nil
+        if let pendingRaw = settingString(SyncEngine.mediaListPendingEventKey), !pendingRaw.isEmpty,
+           let ev = NostrEvent.parse(json: pendingRaw),
+           let pendingList = Blossom.parseServerListEvent(ev, allowLoopback: allowLoopbackBlossom),
+           ev.kind == Blossom.kindServerList,
+           ev.pubkey == identityPubHex,
+           ev.verify(),
+           ev.createdAt > lastSeenAt,
+           ev.createdAt > lastPublishedAt,
+           pendingList == currentList {
+            pendingEvent = ev
+        }
+        if pendingEvent == nil {
+            let createdAt = max(nowSec, max(lastSeenAt, lastPublishedAt) + 1)
+            guard let ev = try? Blossom.makeSignedServerListEvent(
+                servers: currentList,
+                identityPriv: identityPriv,
+                identityPubHex: identityPubHex,
+                createdAt: createdAt,
+                allowLoopback: allowLoopbackBlossom
+            ) else { return }
+            pendingEvent = ev
+            try? store.setSetting(SyncEngine.mediaListPendingEventKey, ev.signedJSON())
+        }
+        guard let event = pendingEvent, let eventId = event.id else { return }
+        let writeRelays = relayEntries.filter { $0.write }.map { $0.url }
+        if writeRelays.isEmpty { return }
+        let eventJson = event.signedJSON()
+        var acked = false
+        await withTaskGroup(of: Bool.self) { group in
+            for relay in writeRelays {
+                group.addTask {
+                    (try? await client.publish(eventJson: eventJson, to: relay)) != nil
+                }
+            }
+            for await ok in group { if ok { acked = true } }
+        }
+        if acked {
+            try? store.setSetting(SyncEngine.mediaListDirtyKey, "0")
+            try? store.setSetting(SyncEngine.mediaListPendingEventKey, "")
+            try? store.setSetting(SyncEngine.mediaListLastPublishedAtKey, "\(event.createdAt)")
+            try? store.setSetting(SyncEngine.mediaListLastSeenAtKey, "\(max(lastSeenAt, event.createdAt))")
+            try? store.setSetting(SyncEngine.mediaListLastSeenIdKey, eventId)
+            try? store.setSetting(SyncEngine.mediaListLastSyncedAtKey, "\(nowMs)")
+        }
     }
 
     private func settingString(_ key: String) -> String? {
@@ -1079,6 +1270,25 @@ public final class SyncEngine {
                        let pending = NostrEvent.parse(json: pendingRaw), pending.createdAt <= remote.createdAt {
                         try? store.setSetting(SyncEngine.relayListPendingEventKey, "")
                     }
+                } else if !relayEntries.isEmpty && remoteEntries.count < relayEntries.count {
+                    // Thin list never overwrites a fuller one: keep the union in remote priority order
+                    // and mark the merged list for publication on this Sync.
+                    var merged = remoteEntries
+                    var seenKeys = Set(merged.map { RelayDirectory.normalizeRelayURL($0.url) })
+                    for entry in relayEntries {
+                        let key = RelayDirectory.normalizeRelayURL(entry.url)
+                        if seenKeys.insert(key).inserted { merged.append(entry) }
+                    }
+                    relayEntries = merged
+                    try? persistEntries(merged)
+                    pruneHealth()
+                    saveHealth()
+                    try? store.setSetting(SyncEngine.relayListDirtyKey, "1")
+                    try? store.setSetting(SyncEngine.relayListUpdatedAtKey, "\(nowMs)")
+                    try? store.setSetting(SyncEngine.relayListPendingEventKey, "")
+                    dirty = true
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
                 } else {
                     relayEntries = remoteEntries
                     try? persistEntries(remoteEntries)
@@ -1314,6 +1524,8 @@ public final class SyncEngine {
         let replaced = await discoverReplacementIfNeeded(client: client, statuses: statuses, nowMs: healthNow)
         // Reconcile/advertise the shared NIP-65 relay list (includes any discovery replacement).
         await syncRelayListMetadata(client: client, nowMs: now())
+        // Reconcile/advertise the shared Blossom media server list (kind 10063).
+        await syncMediaListMetadata(client: client, nowMs: now())
 
         let remaining = (try? store.outboxPendingCount()) ?? 0
         let finished = now()

@@ -13,4 +13,5 @@ export type RpcResponse =
 export type WorkerMessage =
   | RpcResponse
   | { type: "snapshot"; snapshot: AppSnapshot }
+  | { type: "progress"; id: number; progress: unknown }
   | { type: "reload" };

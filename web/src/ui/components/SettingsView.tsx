@@ -5,6 +5,7 @@ import type { ThemePref } from "../theme";
 import { isIosSafari, promptInstall, useInstallState } from "../install";
 import type { WorkerClient } from "../../worker/client";
 import { IdentitySettings } from "./IdentitySettings";
+import { MediaSettings } from "./MediaSettings";
 import { RelaySettings } from "./RelaySettings";
 import { StorageSettings } from "./StorageSettings";
 import { VaultSettings } from "./VaultSettings";
@@ -92,6 +93,8 @@ export function SettingsView({
         />
 
         <RelaySettings client={client} snapshot={snapshot} onStatus={onStatus} />
+
+        <MediaSettings client={client} snapshot={snapshot} onStatus={onStatus} />
 
         <section className="settings-section" aria-label="Metadata sharing">
           <h2>AI metadata sharing (Note Summary Sidecars)</h2>

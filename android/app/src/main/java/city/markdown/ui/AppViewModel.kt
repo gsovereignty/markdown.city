@@ -6,7 +6,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import city.markdown.core.AndroidSQLiteStore
 import city.markdown.core.AppUpdater
+import city.markdown.core.Blossom
 import city.markdown.core.ClientGateResult
+import city.markdown.core.PublicCompare
+import city.markdown.core.PublicPublishState
+import city.markdown.core.PublicPublishStore
 import city.markdown.core.ClientStateRules
 import city.markdown.core.DeletedNoteSummary
 import city.markdown.core.DeviceActor
@@ -15,7 +19,11 @@ import city.markdown.core.NoteDiff
 import city.markdown.core.NoteDiffBuilder
 import city.markdown.core.NoteHistory
 import city.markdown.core.NoteHistoryEntry
+import city.markdown.core.NoteVersion
+import city.markdown.core.PublicDocument
+import city.markdown.core.RelayClient
 import city.markdown.core.RelayStatus
+import city.markdown.core.RelayTransport
 import city.markdown.core.Sidecar
 import city.markdown.core.SyncEngine
 import city.markdown.core.SyncSettings
@@ -40,11 +48,20 @@ sealed interface UpdateUiState {
     data class Failed(val release: UpdateRelease, val message: String) : UpdateUiState
 }
 
+/** One live delivery progress row (pending/ok/error) summarised from publish progress events. */
+data class PublishProgressRow(
+    val key: String,
+    val label: String,
+    val status: String,
+    val error: String? = null,
+)
+
 class AppViewModel(
     private val store: AndroidSQLiteStore,
     private val prefs: DisplayPrefs,
     private val updater: AppUpdater,
     private val einkDetected: Boolean = EinkDetector.autoDetect(),
+    private val publicTransport: RelayTransport? = null,
 ) : ViewModel() {
     val engine: SyncEngine
     var notes by mutableStateOf<List<Note>>(emptyList())
@@ -112,6 +129,44 @@ class AppViewModel(
     var showNsec by mutableStateOf(false)
     var showUnsavedDialog by mutableStateOf(false)
         private set
+    var showPublishConfirm by mutableStateOf(false)
+        private set
+    var publishingPublicNote by mutableStateOf(false)
+        private set
+    var publishRetryingFailed by mutableStateOf(false)
+        private set
+    var publishResult by mutableStateOf<PublicDocument.PublishResult?>(null)
+        private set
+    var showPublishResult by mutableStateOf(false)
+        private set
+    var showPublishBlocked by mutableStateOf(false)
+        private set
+    var publishSummary by mutableStateOf("")
+    var publishCover by mutableStateOf("")
+    var publishLanguage by mutableStateOf("")
+    var publishMetaError by mutableStateOf<String?>(null)
+        private set
+    var publishNormalizedMetadata by mutableStateOf<PublicDocument.PublishMetadata?>(null)
+        private set
+    var publishState by mutableStateOf<PublicPublishState?>(null)
+        private set
+    var publishComparison by mutableStateOf<PublicCompare.PublishedDiffSummary?>(null)
+        private set
+    var publishProgress by mutableStateOf<List<PublicDocument.PublishProgress>>(emptyList())
+        private set
+    var publishRetryError by mutableStateOf<String?>(null)
+        private set
+    var uploadingImage by mutableStateOf(false)
+        private set
+    var mediaServers by mutableStateOf<List<String>>(emptyList())
+        private set
+    var mediaListDirty by mutableStateOf(false)
+        private set
+    var mediaListLastSyncedAt by mutableStateOf<Long?>(null)
+        private set
+    private val publishProgressLock = Any()
+    private var publishProgressEvents = ArrayList<PublicDocument.PublishProgress>()
+    private var publishingNoteId: String? = null
     var importedRelays by mutableStateOf<List<String>>(emptyList())
         private set
     /** Winning mc2 sidecar (AI summary/keywords) for the selected note's current saved revision. */
@@ -147,6 +202,7 @@ class AppViewModel(
         relaysText = engine.relayText
         identityNsec = engine.nsec
         metaSharingEnabled = engine.metaSharingEnabled
+        refreshMediaState()
         lastSummary = engine.loadLastSync()
         lastSummary?.let { statusMessage = summaryMessage(it) }
         refresh()
@@ -503,6 +559,472 @@ class AppViewModel(
         }
     }
 
+    // MARK: public document publishing (NIP-23, signed with the app identity key)
+
+    /** Write relays targeted by a public publish (the app's configured outbox relays). */
+    val publishWriteRelays: List<String>
+        get() = engine.relayEntries.filter { it.write }.map { it.url }
+
+    val publishBusyMessage: String
+        get() = if (publishRetryingFailed) {
+            "Retrying failed relays and media servers with the same signed event…"
+        } else {
+            "Publishing to ${publishWriteRelays.size} relay(s)…"
+        }
+
+    val publishDisplayTitle: String
+        get() = versionDisplayTitle(draftBody, draftTitle)
+
+    val publishConfirmMessage: String
+        get() {
+            val relays = publishWriteRelays
+            val relaysText = if (relays.isEmpty()) {
+                "No write relays are configured; add one in Settings before publishing."
+            } else {
+                "Write relays: " + relays.joinToString(", ")
+            }
+            return "Publishing “$publishDisplayTitle” makes its title, body, and tags public to anyone who has the link or queries public relays. It will be signed with this app's identity key ${engine.npub}. $relaysText Public posts can be copied and cached by relays; deleting the note in Markdown City does not remove published copies."
+        }
+
+    /** Live publish progress rows in arrival order (pending/ok/error per relay and media destination). */
+    val publishProgressRows: List<PublishProgressRow>
+        get() {
+            val events = publishProgress
+            val rows = ArrayList<PublishProgressRow>()
+            val index = HashMap<String, Int>()
+            fun setRow(key: String, label: String, status: String, error: String?) {
+                val at = index[key]
+                if (at != null) {
+                    rows[at] = PublishProgressRow(key, label, status, error)
+                    return
+                }
+                index[key] = rows.size
+                rows.add(PublishProgressRow(key, label, status, error))
+            }
+            for (event in events) {
+                when (event) {
+                    is PublicDocument.PublishProgress.Relay -> {
+                        val status = if (event.status == "start") "pending" else event.status
+                        setRow("relay:" + event.relay, event.relay, status, if (event.status == "error") event.error else null)
+                    }
+                    is PublicDocument.PublishProgress.Media -> {
+                        val status = if (event.status == "start") "pending" else event.status
+                        setRow(
+                            "media:" + event.server + ":" + event.sha256,
+                            event.server + " · " + event.sha256.take(12),
+                            status,
+                            if (event.status == "error") event.error else null,
+                        )
+                    }
+                    is PublicDocument.PublishProgress.LookupDone -> {}
+                }
+            }
+            return rows
+        }
+
+    /** True when the confirm dialog may publish (metadata valid and a note is open). */
+    val publishCanConfirm: Boolean
+        get() = publishNormalizedMetadata != null && selectedId != null
+
+    /** Normalized Blossom servers used for upload and mirroring. */
+    val effectiveMediaServers: List<String>
+        get() = Blossom.normalizeServerList(mediaServers, Blossom.UrlOptions(engine.allowLoopbackBlossom))
+
+    /** Image references detected in the body and cover field for the publish confirmation preview. */
+    data class PublishImagePreview(
+        val blossom: List<Blossom.ImageReference>,
+        val nonBlossom: List<String>,
+        val servers: List<String>,
+    )
+
+    val publishImagePreview: PublishImagePreview
+        get() {
+            val cover = publishCover.trim()
+            val refs = try {
+                Blossom.extractImageReferences(draftBody, if (cover.isNotEmpty()) listOf(cover) else emptyList())
+            } catch (e: Exception) {
+                Blossom.ExtractedImageReferences(emptyList(), emptyList())
+            }
+            return PublishImagePreview(refs.blossom, refs.nonBlossom, effectiveMediaServers)
+        }
+
+    private fun revalidatePublishMetadata() {
+        val input = PublicDocument.PublishMetadataInput(publishSummary, publishCover, publishLanguage)
+        val allow = engine.allowLoopbackBlossom
+        try {
+            val meta = PublicDocument.normalizePublishMetadata(input, allow)
+            publishMetaError = null
+            publishNormalizedMetadata = meta
+        } catch (e: PublicDocument.PublicPublishException) {
+            publishMetaError = e.message
+            publishNormalizedMetadata = null
+        }
+        val snapshot = publishState
+        publishComparison = if (snapshot != null) {
+            try {
+                PublicCompare.comparePublishedState(snapshot, draftTitle, draftBody, parsedTags(), input, allow)
+            } catch (e: Exception) {
+                try {
+                    PublicCompare.comparePublishedState(snapshot, draftTitle, draftBody, parsedTags(), null, allow)
+                } catch (e2: Exception) {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+    }
+
+    /** Updates optional publish metadata fields and re-validates them live. */
+    fun updatePublishMetadata(summary: String? = null, cover: String? = null, language: String? = null) {
+        if (summary != null) publishSummary = summary
+        if (cover != null) publishCover = cover
+        if (language != null) publishLanguage = language.lowercase()
+        revalidatePublishMetadata()
+    }
+
+    /** Asks to publish the open note publicly. Dirty drafts must be saved first. */
+    fun requestPublishPublic() {
+        val id = selectedId
+        val note = id?.let { store.getNote(it) }
+        if (id == null || note == null || note.deleted) {
+            statusMessage = "This note can't be published."
+            return
+        }
+        if (isDirty) {
+            statusMessage = "Save your changes before publishing."
+            showPublishBlocked = true
+            return
+        }
+        val stored = PublicPublishStore.getMetadata(store, id, engine.allowLoopbackBlossom)
+        publishSummary = stored.summary
+        publishCover = stored.image
+        publishLanguage = stored.language
+        publishState = PublicPublishStore.getState(store, id)
+        publishRetryError = null
+        synchronized(publishProgressLock) {
+            publishProgressEvents = ArrayList()
+            publishProgress = emptyList()
+        }
+        revalidatePublishMetadata()
+        showPublishConfirm = true
+    }
+
+    fun dismissPublishBlocked() {
+        showPublishBlocked = false
+    }
+
+    fun cancelPublishPublic() {
+        showPublishConfirm = false
+    }
+
+    /** Restores the last published body/tags into the editable draft and closes the dialog (not saved). */
+    fun loadPublishedVersionIntoEditor() {
+        val snapshot = publishState ?: return
+        if (selectedId == null) return
+        draftBody = snapshot.body
+        draftTags = snapshot.tags.joinToString(", ")
+        readingMode = false
+        showPublishConfirm = false
+        statusMessage = "Loaded the published version into the draft — save to keep it."
+    }
+
+    fun confirmPublishPublic() {
+        val id = selectedId ?: return
+        val meta = publishNormalizedMetadata
+        if (meta == null) {
+            statusMessage = publishMetaError ?: "Publish details are invalid."
+            return
+        }
+        showPublishConfirm = false
+        startPublishPublic(id, PublicDocument.PublishMetadataInput(meta.summary, meta.image, meta.language))
+    }
+
+    private fun currentPublishMetadataInput(): PublicDocument.PublishMetadataInput {
+        val meta = publishNormalizedMetadata
+        if (meta != null) return PublicDocument.PublishMetadataInput(meta.summary, meta.image, meta.language)
+        val id = publishingNoteId ?: selectedId
+        val stored = if (id != null) PublicPublishStore.getMetadata(store, id, engine.allowLoopbackBlossom) else PublicDocument.PublishMetadata()
+        return PublicDocument.PublishMetadataInput(stored.summary, stored.image, stored.language)
+    }
+
+    fun retryPublishPublic() {
+        if (publishingPublicNote) return
+        val id = publishingNoteId ?: selectedId ?: return
+        startPublishPublic(id, currentPublishMetadataInput())
+    }
+
+    private fun progressHandler(): (PublicDocument.PublishProgress) -> Unit = { event ->
+        synchronized(publishProgressLock) { publishProgressEvents.add(event) }
+        updateScope.launch(Dispatchers.Main.immediate) {
+            publishProgress = synchronized(publishProgressLock) { publishProgressEvents.toList() }
+        }
+    }
+
+    private fun startPublishPublic(noteId: String, metadataInput: PublicDocument.PublishMetadataInput) {
+        if (publishingPublicNote) return
+        val note = store.getNote(noteId)
+        if (note == null || note.deleted) {
+            val result = PublicDocument.failure("invalid-note", "This note was deleted or is no longer available.")
+            publishResult = result
+            showPublishResult = true
+            statusMessage = result.message
+            return
+        }
+        publishingNoteId = noteId
+        publishingPublicNote = true
+        publishRetryingFailed = false
+        showPublishResult = false
+        publishResult = null
+        publishRetryError = null
+        synchronized(publishProgressLock) {
+            publishProgressEvents = ArrayList()
+            publishProgress = emptyList()
+        }
+        statusMessage = "Publishing publicly…"
+        val identityPriv = engine.identityPriv
+        val relays = publishWriteRelays
+        val transport = publicTransport ?: RelayClient()
+        val nowMs = System.currentTimeMillis()
+        val allowLoopback = engine.allowLoopbackBlossom
+        val mediaServersSnapshot = engine.readMediaServers()
+        val onProgress = progressHandler()
+        updateScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val meta = try {
+                        PublicPublishStore.setMetadata(store, noteId, metadataInput, allowLoopback)
+                    } catch (e: PublicDocument.PublicPublishException) {
+                        return@withContext PublicDocument.failure(e.code, e.message)
+                    }
+                    val res = PublicDocument.publish(
+                        note = note,
+                        identityPriv = identityPriv,
+                        writeRelays = relays,
+                        transport = transport,
+                        nowMs = nowMs,
+                        metadata = PublicDocument.PublishMetadataInput(meta.summary, meta.image, meta.language),
+                        mediaServers = mediaServersSnapshot,
+                        allowLoopback = allowLoopback,
+                        onProgress = onProgress,
+                    )
+                    if (res.ok) {
+                        PublicPublishStore.saveState(
+                            store = store,
+                            noteId = noteId,
+                            title = note.title,
+                            body = note.body,
+                            tags = note.tags,
+                            metadata = meta,
+                            result = res,
+                            publishedLocallyAt = System.currentTimeMillis(),
+                        )
+                    }
+                    res
+                }
+                publishResult = result
+                showPublishResult = true
+                if (result.ok) {
+                    publishState = PublicPublishStore.getState(store, noteId)
+                    val failedRelays = result.relays.count { !it.ok }
+                    val failedMedia = result.media.count { !it.ok }
+                    statusMessage = when {
+                        result.unchanged -> "Already published — no changes."
+                        failedRelays > 0 || failedMedia > 0 -> "Published publicly, but some destinations missed it."
+                        else -> "Published publicly — copy the share link."
+                    }
+                } else {
+                    statusMessage = result.message
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val result = PublicDocument.failure("publish-failed", e.message ?: "Couldn't publish to any relay.")
+                publishResult = result
+                showPublishResult = true
+                statusMessage = result.message
+            } finally {
+                publishingPublicNote = false
+                publishRetryingFailed = false
+            }
+        }
+    }
+
+    /** Retries only the failed relay and media destinations of a successful publish with the exact same event. */
+    fun retryFailedPublishRelays() {
+        if (publishingPublicNote) return
+        val result = publishResult ?: return
+        if (!result.ok || result.unchanged) return
+        val failedRelays = result.relays.any { !it.ok }
+        val failedMedia = result.media.any { !it.ok }
+        if (!failedRelays && !failedMedia) return
+        publishingPublicNote = true
+        publishRetryingFailed = true
+        publishRetryError = null
+        synchronized(publishProgressLock) {
+            publishProgressEvents = ArrayList()
+            publishProgress = emptyList()
+        }
+        statusMessage = if (failedRelays) "Retrying failed relays…" else "Retrying failed media…"
+        val transport = publicTransport ?: RelayClient()
+        val eventJson = result.eventJson
+        val previous = result.relays
+        val previousMedia = result.media
+        val expectedD = result.d
+        val expectedPubkey = engine.identityPubHex
+        val identityPriv = engine.identityPriv
+        val allowLoopback = engine.allowLoopbackBlossom
+        val onProgress = progressHandler()
+        updateScope.launch {
+            try {
+                val next = withContext(Dispatchers.IO) {
+                    PublicDocument.retry(
+                        eventJson = eventJson,
+                        previousRelays = previous,
+                        transport = transport,
+                        expectedPubkey = expectedPubkey,
+                        expectedD = expectedD,
+                        previousMedia = previousMedia,
+                        identityPriv = identityPriv,
+                        allowLoopback = allowLoopback,
+                        onProgress = onProgress,
+                    )
+                }
+                publishResult = next
+                showPublishResult = true
+                if (next.ok) {
+                    val noteId = expectedD
+                    val updatedState = withContext(Dispatchers.IO) {
+                        val note = store.getNote(noteId)
+                        val existing = PublicPublishStore.getState(store, noteId)
+                        val metadata = PublicPublishStore.getMetadata(store, noteId, allowLoopback)
+                        if (note != null && !note.deleted) {
+                            PublicPublishStore.saveState(
+                                store, noteId, note.title, note.body, note.tags, metadata, next, System.currentTimeMillis(),
+                            )
+                        } else if (existing != null) {
+                            PublicPublishStore.saveState(
+                                store, noteId, existing.title, existing.body, existing.tags,
+                                existing.metadata, next, System.currentTimeMillis(),
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                    if (updatedState != null) publishState = updatedState
+                    val remainingRelays = next.relays.count { !it.ok }
+                    val remainingMedia = next.media.count { !it.ok }
+                    statusMessage = if (remainingRelays == 0 && remainingMedia == 0) {
+                        "All relays and media servers received this document."
+                    } else {
+                        val parts = ArrayList<String>()
+                        if (remainingRelays > 0) parts.add("$remainingRelays relay(s)")
+                        if (remainingMedia > 0) parts.add("$remainingMedia media destination(s)")
+                        "Still missing " + parts.joinToString(" and ") + "."
+                    }
+                } else {
+                    statusMessage = next.message
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                publishRetryError = e.message ?: "Couldn't retry this publish."
+                statusMessage = publishRetryError ?: "Couldn't retry this publish."
+            } finally {
+                publishingPublicNote = false
+                publishRetryingFailed = false
+            }
+        }
+    }
+
+    fun closePublishResult() {
+        if (publishingPublicNote) return
+        showPublishResult = false
+        publishResult = null
+        publishRetryError = null
+    }
+
+    // MARK: Blossom media servers and editor image upload
+
+    fun refreshMediaState() {
+        mediaServers = try { engine.readMediaServers() } catch (e: Exception) { emptyList() }
+        mediaListDirty = engine.mediaListDirty
+        mediaListLastSyncedAt = engine.mediaListLastSyncedAt
+    }
+
+    /** Last-synced/pending status for the ordered Blossom server list. */
+    val mediaSyncStatusText: String
+        get() = when {
+            mediaListDirty -> "Pending Sync — your media server list publishes on the next Sync."
+            mediaListLastSyncedAt != null -> "Last synced: ${formatDate(mediaListLastSyncedAt!!)}"
+            else -> "Not synced yet. Sync to share your media server list."
+        }
+
+    /** Saves the ordered Blossom server list through the engine (validates URLs and bounds). */
+    fun saveMediaServers(servers: List<String>): Boolean {
+        return try {
+            val cleaned = engine.setMediaServers(servers)
+            refreshMediaState()
+            statusMessage = if (cleaned.isEmpty()) "Media servers cleared." else "Media servers saved (${cleaned.size})"
+            true
+        } catch (e: Exception) {
+            statusMessage = "Media server update failed: ${e.message}"
+            refreshMediaState()
+            false
+        }
+    }
+
+    /** Uploads picked image bytes to the configured Blossom servers and inserts Markdown at [cursor]. */
+    fun uploadImageForEditor(bytes: ByteArray, mime: String?, cursor: Int?) {
+        if (uploadingImage) return
+        val noteId = selectedId
+        if (noteId == null) {
+            statusMessage = "Open a note before adding an image."
+            return
+        }
+        val servers = engine.readMediaServers()
+        if (servers.isEmpty()) {
+            statusMessage = "No Blossom media servers are configured. Add an HTTPS Blossom server in Settings → Media servers (Blossom)."
+            return
+        }
+        val identityPriv = engine.identityPriv
+        val allowLoopback = engine.allowLoopbackBlossom
+        // Android providers may omit or non-canonicalize the MIME type; fall back to magic bytes.
+        val resolvedMime = Blossom.normalizeImageMime(mime) ?: Blossom.detectImageMime(bytes)
+        uploadingImage = true
+        statusMessage = "Uploading image…"
+        updateScope.launch {
+            try {
+                val uploaded = withContext(Dispatchers.IO) {
+                    Blossom.uploadToAnyServer(
+                        servers = servers,
+                        bytes = bytes,
+                        declaredMime = resolvedMime,
+                        identityPriv = identityPriv,
+                        options = Blossom.RequestOptions(allowLoopback = allowLoopback),
+                    )
+                }
+                if (selectedId == noteId) {
+                    val text = draftBody
+                    val markdown = "![image](${uploaded.url})"
+                    val pos = (cursor ?: text.length).coerceIn(0, text.length)
+                    draftBody = text.substring(0, pos) + markdown + text.substring(pos)
+                    statusMessage = "Image uploaded to ${uploaded.server} and inserted into the draft."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                statusMessage = e.message ?: "Couldn't upload the image."
+            } finally {
+                uploadingImage = false
+            }
+        }
+    }
+
+    fun markShareLinkCopied() {
+        statusMessage = "Share link copied to clipboard."
+    }
+
     /** Persisted time of the last completed sync, or "Never" before the first sync. */
     val lastSyncedText: String get() = lastSummary?.let { formatDate(it.finishedAt) } ?: "Never"
 
@@ -554,6 +1076,7 @@ class AppViewModel(
                 val summary = withContext(Dispatchers.IO) { engine.sync() }
                 lastSummary = summary
                 if (relaysText == relaysBeforeSync) relaysText = engine.relayText
+                refreshMediaState()
                 refresh()
                 var msg = summaryBase(summary)
                 if (openedId != null && store.getNote(openedId)?.deleted == true) {

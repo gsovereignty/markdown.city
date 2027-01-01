@@ -3,7 +3,11 @@ package city.markdown.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.animation.core.LinearEasing
@@ -60,6 +64,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,11 +77,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import city.markdown.core.Blossom
 import city.markdown.core.ClientBuildInfo
 import city.markdown.core.ClientGateResult
 import city.markdown.core.ClientStateRules
@@ -87,6 +95,8 @@ import city.markdown.core.IdentityQR
 import city.markdown.core.Note
 import city.markdown.core.NoteDiff
 import city.markdown.core.NoteHistoryEntry
+import city.markdown.core.NoteVersion
+import city.markdown.core.PublicDocument
 import city.markdown.core.RelayStatus
 import city.markdown.core.SyncEngine
 import java.text.SimpleDateFormat
@@ -102,6 +112,42 @@ fun formatDate(ms: Long): String {
 fun formatDateWithZone(ms: Long): String {
     val f = SimpleDateFormat("MMM d, HH:mm ZZZ", Locale.US)
     return f.format(Date(ms))
+}
+
+/** Reads picked image bytes from a content URI, enforcing the 20 MiB upload limit. Returns
+ *  null after reporting a human-readable message through [onError]. */
+fun readPickedImageBytes(context: Context, uri: Uri, onError: (String) -> Unit): Pair<ByteArray, String?>? {
+    val mime = try { context.contentResolver.getType(uri) } catch (e: Exception) { null }
+    return try {
+        val stream = context.contentResolver.openInputStream(uri)
+        if (stream == null) {
+            onError("Couldn't open the selected image.")
+            return null
+        }
+        stream.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > Blossom.MAX_BLOB_BYTES) {
+                    onError("The image is larger than the 20 MiB limit.")
+                    return null
+                }
+                out.write(buffer, 0, read)
+            }
+            if (total == 0) {
+                onError("The image file is empty.")
+                return null
+            }
+            out.toByteArray() to mime
+        }
+    } catch (e: Exception) {
+        onError(e.message ?: "Couldn't read the selected image.")
+        null
+    }
 }
 
 /** Build label (app version + short git hash) for a device roster row (Device Roster Record informational metadata). */
@@ -219,10 +265,20 @@ fun AppRoot(vm: AppViewModel) {
     val scope = rememberCoroutineScope()
     val eink = LocalEinkMode.current
     // System Back navigates within the app instead of finishing the activity and losing state.
-    val einkDialogOpen = eink && (vm.showUnsavedDialog || vm.updateState !is UpdateUiState.None)
+    val einkDialogOpen = eink && (
+        vm.showUnsavedDialog ||
+            vm.showPublishConfirm ||
+            vm.showPublishBlocked ||
+            vm.publishingPublicNote ||
+            vm.showPublishResult ||
+            vm.updateState !is UpdateUiState.None
+    )
     BackHandler(enabled = vm.screen != "list" && !einkDialogOpen) { vm.handleSystemBack() }
     if (eink) {
         when {
+            vm.showPublishConfirm -> EinkPublishConfirmDialog(vm)
+            vm.showPublishBlocked -> EinkPublishBlockedDialog(vm)
+            vm.publishingPublicNote || vm.showPublishResult -> EinkPublishResultDialog(vm)
             vm.showUnsavedDialog -> EinkUnsavedDialog(vm)
             vm.updateState !is UpdateUiState.None -> EinkUpdateDialog(vm)
             else -> when (vm.screen) {
@@ -240,7 +296,13 @@ fun AppRoot(vm: AppViewModel) {
         "settings" -> SettingsScreen(vm)
         else -> ListScreen(vm, scope)
     }
-    if (vm.showUnsavedDialog) {
+    if (vm.showPublishConfirm) {
+        PublishConfirmDialog(vm)
+    } else if (vm.showPublishBlocked) {
+        PublishBlockedDialog(vm)
+    } else if (vm.publishingPublicNote || vm.showPublishResult) {
+        PublishResultDialog(vm)
+    } else if (vm.showUnsavedDialog) {
         AlertDialog(
             onDismissRequest = { vm.cancelPending() },
             title = { Text("Unsaved changes") },
@@ -263,6 +325,446 @@ fun AppRoot(vm: AppViewModel) {
 fun apkSizeSuffix(bytes: Long): String {
     if (bytes <= 0) return ""
     return " (%.1f MB)".format(Locale.US, bytes / 1048576.0)
+}
+
+@Composable
+fun PublishConfirmDialog(vm: AppViewModel) {
+    val context = LocalContext.current
+    val state = vm.publishState
+    val comparison = vm.publishComparison
+    val preview = vm.publishImagePreview
+    var showDiff by remember { mutableStateOf(false) }
+    fun openPublicVersion(url: String) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            vm.statusMessage = "Couldn't open the public version link."
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { vm.cancelPublishPublic() },
+        modifier = Modifier.testTag("publish-confirm-dialog"),
+        title = { Text("Publish note publicly?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(vm.publishConfirmMessage)
+                if (state != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Last published " + formatDate(state.publishedLocallyAt) + " · event " + state.eventId.take(12),
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("publish-state-line"),
+                    )
+                    TextButton(
+                        onClick = { openPublicVersion(PublicDocument.shareUrl(state.naddr)) },
+                        modifier = Modifier.testTag("publish-view-public"),
+                    ) { Text("View public version") }
+                    if (comparison != null && comparison.changed) {
+                        Text(
+                            "Unpublished local changes: " + comparison.changes.joinToString(", ") + ".",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("publish-local-changes"),
+                        )
+                        TextButton(
+                            onClick = { showDiff = !showDiff },
+                            modifier = Modifier.testTag("publish-diff-toggle"),
+                        ) {
+                            Text(
+                                "Compare with published version (+" + comparison.addedLines + " / -" + comparison.removedLines + ")",
+                                fontSize = 11.sp,
+                            )
+                        }
+                        if (showDiff) {
+                            Column(Modifier.fillMaxWidth().testTag("publish-diff")) {
+                                for (line in comparison.diff.take(300)) {
+                                    val prefix = when (line.kind) {
+                                        "added" -> "+ "
+                                        "removed" -> "- "
+                                        else -> "  "
+                                    }
+                                    Text(
+                                        prefix + line.text,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = when (line.kind) {
+                                            "added" -> Color(0xFF1B5E20)
+                                            "removed" -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.testTag("publish-diff-line"),
+                                    )
+                                }
+                                if (comparison.diff.size > 300) {
+                                    Text(
+                                        "… " + (comparison.diff.size - 300) + " more line(s)",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                        TextButton(
+                            onClick = { vm.loadPublishedVersionIntoEditor() },
+                            modifier = Modifier.testTag("publish-load-published"),
+                        ) { Text("Load published version into editor") }
+                    } else if (comparison != null && !comparison.changed && vm.publishMetaError == null) {
+                        Text(
+                            "Published version matches this saved note — no local changes.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("publish-local-unchanged"),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Details (optional)", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                OutlinedTextField(
+                    value = vm.publishSummary,
+                    onValueChange = { vm.updatePublishMetadata(summary = it) },
+                    label = { Text("Summary") },
+                    placeholder = { Text("Short summary for cards and previews") },
+                    modifier = Modifier.fillMaxWidth().testTag("publish-summary"),
+                    textStyle = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = vm.publishCover,
+                    onValueChange = { vm.updatePublishMetadata(cover = it) },
+                    label = { Text("Cover image address") },
+                    placeholder = { Text("Hash-addressed Blossom image address") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("publish-cover"),
+                    textStyle = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = vm.publishLanguage,
+                    onValueChange = { vm.updatePublishMetadata(language = it) },
+                    label = { Text("Language") },
+                    placeholder = { Text("en") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("publish-language"),
+                    textStyle = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Two-letter ISO 639-1 code, e.g. en, de, ja. Leave empty to omit language tags.",
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val metaError = vm.publishMetaError
+                if (metaError != null) {
+                    Text(
+                        metaError,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("publish-meta-error"),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Images", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                if (preview.blossom.isNotEmpty()) {
+                    Text(
+                        preview.blossom.size.toString() + " hash-addressed Blossom image(s) detected.",
+                        fontSize = 11.sp,
+                        modifier = Modifier.testTag("publish-image-count"),
+                    )
+                    if (preview.servers.isNotEmpty()) {
+                        Text("On publish they are mirrored to your Blossom servers:", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(Modifier.fillMaxWidth().testTag("publish-image-servers")) {
+                            for (server in preview.servers) {
+                                Text(
+                                    "· " + server,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.testTag("publish-image-server"),
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            "No Blossom servers are configured. The document can still publish, but images are not uploaded or mirrored. Add HTTPS servers in Settings → Media servers (Blossom).",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("publish-image-no-servers"),
+                        )
+                    }
+                    for ((index, ref) in preview.blossom.withIndex()) {
+                        val source = ref.sources.firstOrNull() ?: ""
+                        Text(
+                            ref.hash.take(12) + "… " + source,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("publish-image-ref-" + index),
+                        )
+                    }
+                }
+                if (preview.nonBlossom.isNotEmpty()) {
+                    Text(
+                        preview.nonBlossom.size.toString() + " image reference(s) are not hash-addressed Blossom images. They will not be uploaded, mirrored, or copied to your Blossom servers, and readers show them as inert links.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("publish-nonblossom-warning"),
+                    )
+                }
+                if (preview.blossom.isEmpty() && preview.nonBlossom.isEmpty()) {
+                    Text(
+                        "No images detected in the body or cover field.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("publish-image-none"),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = { vm.cancelPublishPublic() },
+                    modifier = Modifier.testTag("publish-cancel"),
+                ) { Text("Cancel") }
+                TextButton(
+                    onClick = { vm.confirmPublishPublic() },
+                    enabled = vm.publishCanConfirm,
+                    modifier = Modifier.testTag("publish-confirm"),
+                ) { Text("Publish") }
+            }
+        },
+        dismissButton = {},
+    )
+}
+
+@Composable
+fun PublishBlockedDialog(vm: AppViewModel) {
+    AlertDialog(
+        onDismissRequest = { vm.dismissPublishBlocked() },
+        modifier = Modifier.testTag("publish-blocked-dialog"),
+        title = { Text("Save your changes before publishing.") },
+        text = { Text("Save the note first, then publish it publicly.") },
+        confirmButton = {
+            TextButton(
+                onClick = { vm.dismissPublishBlocked() },
+                modifier = Modifier.testTag("publish-blocked-ok"),
+            ) { Text("OK") }
+        },
+    )
+}
+
+@Composable
+fun PublishResultDialog(vm: AppViewModel) {
+    val context = LocalContext.current
+    val result = vm.publishResult
+    val hasFailedRelays = result?.ok == true && !result.unchanged && result.relays.any { !it.ok }
+    val hasFailedMedia = result?.ok == true && result.media.any { !it.ok }
+    fun copyShareLink(url: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Share link", url))
+        vm.markShareLinkCopied()
+    }
+    AlertDialog(
+        onDismissRequest = { if (!vm.publishingPublicNote) vm.closePublishResult() },
+        modifier = Modifier.testTag("publish-result-dialog"),
+        title = {
+            Text(
+                when {
+                    vm.publishingPublicNote -> if (vm.publishRetryingFailed) "Retrying failed destinations…" else "Publishing publicly…"
+                    result?.ok == true -> if (result.unchanged) "Already published" else "Published publicly"
+                    else -> "Couldn't publish"
+                }
+            )
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (vm.publishingPublicNote) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LinearProgressIndicator(modifier = Modifier.width(60.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(vm.publishBusyMessage, modifier = Modifier.testTag("publish-busy"))
+                    }
+                    val rows = vm.publishProgressRows
+                    if (rows.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Column(Modifier.fillMaxWidth().testTag("publish-progress-list")) {
+                            for (row in rows) {
+                                val suffix = when (row.status) {
+                                    "pending" -> "…"
+                                    "ok" -> " ✓"
+                                    else -> " ✗ " + (row.error ?: "failed")
+                                }
+                                Text(
+                                    row.label + suffix,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (row.status == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("publish-progress-" + row.status),
+                                )
+                            }
+                        }
+                    }
+                } else if (result != null) {
+                    if (result.ok) {
+                        if (result.unchanged) {
+                            Text(
+                                "Already published — no changes.",
+                                modifier = Modifier.testTag("publish-unchanged"),
+                            )
+                        } else {
+                            Text(
+                                "Published to ${result.okRelayCount} of ${result.relays.size} relay(s).",
+                                modifier = Modifier.testTag("publish-result-summary"),
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        PublishRelayOutcomeList(result.relays)
+                        if (result.media.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Media destinations (" + result.media.size + ")",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Column(Modifier.fillMaxWidth().testTag("publish-media-list")) {
+                                for (outcome in result.media) {
+                                    val tag = if (outcome.ok) "publish-media-ok" else "publish-media-fail"
+                                    val suffix = if (outcome.ok) " ✓" else " ✗ " + (outcome.error ?: "failed")
+                                    Text(
+                                        outcome.server + " " + outcome.sha256.take(12) + suffix,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (outcome.ok) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.testTag(tag),
+                                    )
+                                }
+                            }
+                        }
+                        if (hasFailedRelays || hasFailedMedia) {
+                            Spacer(Modifier.height(4.dp))
+                            val gapText = when {
+                                hasFailedRelays && hasFailedMedia ->
+                                    "Some relays missed this document. Retry sends the same signed event only to failed relays and retries failed media destinations."
+                                hasFailedRelays ->
+                                    "Some relays missed this document. Retry sends the same signed event only to failed relays."
+                                else ->
+                                    "Some Blossom servers missed these images. Retry mirrors the same images again."
+                            }
+                            Text(
+                                gapText,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("publish-gap-hint"),
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("Share link", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            result.shareUrl,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.testTag("publish-share-url"),
+                        )
+                        TextButton(
+                            onClick = { copyShareLink(result.shareUrl) },
+                            modifier = Modifier.testTag("publish-copy-link"),
+                        ) { Text("Copy link") }
+                        Text(
+                            "naddr: ${result.naddr}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.testTag("publish-naddr"),
+                        )
+                        Text(
+                            "event ${result.eventId}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.testTag("publish-event-id"),
+                        )
+                        val retryError = vm.publishRetryError
+                        if (retryError != null) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                retryError,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("publish-retry-error"),
+                            )
+                        }
+                    } else {
+                        Text(
+                            result.message,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("publish-error"),
+                        )
+                        if (result.relays.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            PublishRelayOutcomeList(result.relays)
+                        }
+                        if (result.media.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Column(Modifier.fillMaxWidth().testTag("publish-media-list")) {
+                                for (outcome in result.media) {
+                                    val tag = if (outcome.ok) "publish-media-ok" else "publish-media-fail"
+                                    val suffix = if (outcome.ok) " ✓" else " ✗ " + (outcome.error ?: "failed")
+                                    Text(
+                                        outcome.server + " " + outcome.sha256.take(12) + suffix,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (outcome.ok) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.testTag(tag),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                vm.publishingPublicNote -> {}
+                result?.ok == true -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (hasFailedRelays || hasFailedMedia) {
+                            TextButton(
+                                onClick = { vm.retryFailedPublishRelays() },
+                                modifier = Modifier.testTag("publish-retry-failed-button"),
+                            ) { Text(if (hasFailedRelays) "Retry failed relays" else "Retry failed media") }
+                        }
+                        TextButton(
+                            onClick = { vm.closePublishResult() },
+                            modifier = Modifier.testTag("publish-close"),
+                        ) { Text("Close") }
+                    }
+                }
+                else -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { vm.closePublishResult() },
+                            modifier = Modifier.testTag("publish-close"),
+                        ) { Text("Close") }
+                        Button(
+                            onClick = { vm.retryPublishPublic() },
+                            modifier = Modifier.testTag("publish-retry"),
+                        ) { Text("Try again") }
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+fun PublishRelayOutcomeList(outcomes: List<city.markdown.core.PublicDocument.RelayOutcome>) {
+    Column(Modifier.fillMaxWidth().testTag("publish-relay-list")) {
+        for (outcome in outcomes) {
+            Text(
+                outcome.relay + if (outcome.ok) " ✓" else " ✗ " + (outcome.error ?: "failed"),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = if (outcome.ok) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+            )
+        }
+    }
 }
 
 @Composable
@@ -625,6 +1127,23 @@ fun NoteCard(note: Note, onClick: () -> Unit) {
 @Composable
 fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
     var confirmDelete by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var bodyField by remember { mutableStateOf(TextFieldValue(vm.draftBody, TextRange(vm.draftBody.length))) }
+    var pickCursor by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(vm.selectedId) {
+        bodyField = TextFieldValue(vm.draftBody, TextRange(vm.draftBody.length))
+    }
+    LaunchedEffect(vm.draftBody) {
+        if (bodyField.text != vm.draftBody) {
+            bodyField = TextFieldValue(vm.draftBody, TextRange(vm.draftBody.length))
+        }
+    }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val picked = readPickedImageBytes(context, uri) { message -> vm.statusMessage = message }
+            if (picked != null) vm.uploadImageForEditor(picked.first, picked.second, pickCursor)
+        }
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -713,12 +1232,24 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
-                    value = vm.draftBody,
-                    onValueChange = { vm.draftBody = it },
+                    value = bodyField,
+                    onValueChange = {
+                        bodyField = it
+                        vm.draftBody = it.text
+                    },
                     label = { Text("Markdown body") },
                     modifier = Modifier.fillMaxWidth().weight(1f).testTag("body-field"),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, fontSize = 14.sp),
                 )
+                if (vm.effectiveMediaServers.isEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Add a Blossom server in Settings → Media servers (Blossom) to upload images.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("editor-image-guidance"),
+                    )
+                }
             }
             Spacer(Modifier.height(6.dp))
             Row(
@@ -744,6 +1275,25 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                TextButton(
+                    onClick = {
+                        if (!vm.readingMode) {
+                            pickCursor = bodyField.selection.start
+                            imagePicker.launch("image/*")
+                        }
+                    },
+                    enabled = !vm.readingMode && vm.selectedId != null && !vm.uploadingImage && vm.effectiveMediaServers.isNotEmpty(),
+                    modifier = Modifier.testTag("editor-image-upload"),
+                ) {
+                    Text(if (vm.uploadingImage) "Uploading…" else "Image", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                }
+                TextButton(
+                    onClick = { vm.requestPublishPublic() },
+                    enabled = vm.selectedId != null && !vm.publishingPublicNote,
+                    modifier = Modifier.testTag("editor-publish"),
+                ) {
+                    Text("Publish", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                 }
                 TextButton(
                     onClick = { vm.openHistory() },
@@ -1073,6 +1623,138 @@ private fun HistoryCard(entry: NoteHistoryEntry, actor: DeviceActor, onClick: ()
     }
 }
 
+@Composable
+fun MediaServersSection(vm: AppViewModel) {
+    var draft by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var servers by remember { mutableStateOf(vm.mediaServers) }
+    val allowLoopback = vm.engine.allowLoopbackBlossom
+    LaunchedEffect(vm.mediaServers.joinToString("\n")) {
+        servers = vm.mediaServers
+    }
+    fun addServer() {
+        error = null
+        val normalized = Blossom.normalizeServerURL(draft, Blossom.UrlOptions(allowLoopback))
+        if (normalized == null) {
+            error = "Enter an HTTPS Blossom server origin with no path, query, credentials, or fragment."
+            return
+        }
+        if (servers.contains(normalized)) {
+            error = "That Blossom server is already in the list."
+            return
+        }
+        if (servers.size >= Blossom.MAX_SERVERS) {
+            error = "At most " + Blossom.MAX_SERVERS + " Blossom servers are supported."
+            return
+        }
+        servers = servers + normalized
+        draft = ""
+    }
+    fun moveServer(index: Int, delta: Int) {
+        val target = index + delta
+        if (target < 0 || target >= servers.size) return
+        val copy = servers.toMutableList()
+        val item = copy.removeAt(index)
+        copy.add(target, item)
+        servers = copy
+        error = null
+    }
+    Column(Modifier.fillMaxWidth().testTag("media-servers-section")) {
+        Text("Media servers (Blossom)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Text(
+            "Ordered HTTPS Blossom servers used for image upload and mirroring. Markdown City has no default server: upload and mirroring stay disabled until you add one. The list is shared as a NIP-B7 kind 10063 event on the next Sync.",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(6.dp))
+        if (servers.isEmpty()) {
+            Text(
+                "No Blossom servers configured.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("media-servers-empty"),
+            )
+        } else {
+            for ((index, server) in servers.withIndex()) {
+                Row(
+                    Modifier.fillMaxWidth().testTag("media-server-row-" + index),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        server,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { moveServer(index, -1) },
+                        enabled = index > 0,
+                        modifier = Modifier.testTag("media-server-up-" + index),
+                    ) { Text("↑") }
+                    TextButton(
+                        onClick = { moveServer(index, 1) },
+                        enabled = index < servers.size - 1,
+                        modifier = Modifier.testTag("media-server-down-" + index),
+                    ) { Text("↓") }
+                    TextButton(
+                        onClick = {
+                            servers = servers.filterIndexed { i, _ -> i != index }
+                            error = null
+                        },
+                        modifier = Modifier.testTag("media-server-remove-" + index),
+                    ) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            label = { Text("Add Blossom server") },
+            placeholder = { Text("Secure HTTPS origin of your Blossom server") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("media-server-url"),
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                onClick = { addServer() },
+                enabled = draft.isNotBlank(),
+                modifier = Modifier.testTag("media-server-add"),
+            ) { Text("Add server") }
+            Button(
+                onClick = {
+                    if (vm.saveMediaServers(servers)) error = null else error = vm.statusMessage
+                },
+                modifier = Modifier.testTag("media-server-save"),
+            ) { Text("Save media servers") }
+        }
+        val err = error
+        if (err != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                err,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.testTag("media-settings-error"),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            vm.mediaSyncStatusText,
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("media-sync-status"),
+        )
+        Text(
+            "Suggested public servers are documented in docs/PUBLIC_DOCUMENTS_IMPROVEMENTS.md. Server policies and limits vary; every upload or mirror still checks the server response and reports failures as retryable gaps.",
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
@@ -1211,6 +1893,10 @@ fun SettingsScreen(vm: AppViewModel) {
                     Button(onClick = { vm.saveRelays() }) { Text("Save relays") }
                     OutlinedButton(onClick = { vm.resetRelays() }) { Text("Reset defaults") }
                 }
+                Spacer(Modifier.height(16.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
+                MediaServersSection(vm)
                 Spacer(Modifier.height(16.dp))
                 HorizontalDivider()
                 Spacer(Modifier.height(12.dp))

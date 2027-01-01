@@ -29,6 +29,13 @@ import {
   validateSecureRelays,
 } from "../relay";
 import { makeSignedRelayListEvent, NIP65_KIND, parseRelayListEntries, relayListTags } from "../model/nip65";
+import {
+  BLOSSOM_KIND_SERVER_LIST,
+  makeSignedServerListEvent,
+  normalizeBlossomServerList,
+  normalizeBlossomServerURL,
+  parseServerListEvent,
+} from "../public/blossom";
 import { DEFAULT_DISCOVERY_CONFIG, selectRelayCandidates, type RelayDiscoveryConfig } from "../model/nip66";
 import type { MarkdownCityStore } from "../store/store";
 import { RelayClient, type RelayTransport } from "./relayClient";
@@ -36,6 +43,7 @@ import { RelayClient, type RelayTransport } from "./relayClient";
 export interface SyncEngineOptions {
   now?: () => number;
   discoveryConfig?: RelayDiscoveryConfig;
+  allowLoopbackBlossom?: boolean;
 }
 
 export class SyncEngine {
@@ -45,6 +53,7 @@ export class SyncEngine {
   public readonly deviceId: string;
   public relayEntries: RelayEntry[];
   public readonly discoveryConfig: RelayDiscoveryConfig;
+  public readonly allowLoopbackBlossom: boolean;
   public now: () => number;
   private relayHealth: Map<string, RelayHealth> = new Map();
 
@@ -55,6 +64,7 @@ export class SyncEngine {
     this.deviceId = deviceId;
     this.relayEntries = relayEntries;
     this.discoveryConfig = options.discoveryConfig ?? DEFAULT_DISCOVERY_CONFIG;
+    this.allowLoopbackBlossom = options.allowLoopbackBlossom === true;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -209,6 +219,195 @@ export class SyncEngine {
 
   async resetRelays(secureOnly: boolean = false): Promise<void> {
     await this.setRelayEntries(entriesFromURLs([...DEFAULT_RELAYS]), true, secureOnly);
+  }
+
+  // MARK: Blossom media servers (BUD-03 kind 10063)
+
+  async readMediaServers(): Promise<string[]> {
+    const raw = await this.store.getSetting("media_servers");
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      return normalizeBlossomServerList(
+        arr.filter((item): item is string => typeof item === "string"),
+        { allowLoopback: this.allowLoopbackBlossom },
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  async setMediaServers(servers: readonly string[]): Promise<string[]> {
+    const cleaned: string[] = [];
+    for (const raw of servers) {
+      if (typeof raw !== "string") throw new Error("Invalid Blossom server URL.");
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const normalized = normalizeBlossomServerURL(trimmed, { allowLoopback: this.allowLoopbackBlossom });
+      if (!normalized) {
+        throw new Error("Invalid Blossom server URL: " + trimmed + ". Use a secure HTTPS server address (plain HTTP is only accepted for loopback local testing).");
+      }
+      if (!cleaned.includes(normalized)) cleaned.push(normalized);
+      if (cleaned.length > 16) throw new Error("At most 16 Blossom media servers are supported.");
+    }
+    const nowMs = this.now();
+    await this.store.setSetting("media_servers", JSON.stringify(cleaned));
+    await this.store.setSetting("media_list_updated_at", String(nowMs));
+    await this.store.setSetting("media_list_pending_event", "");
+    if (cleaned.length === 0) {
+      // Clearing the local list does not publish an empty kind-10063 event; mark the remote
+      // list as seen so a stale remote list is not immediately re-imported.
+      await this.store.setSetting("media_list_dirty", "0");
+      const existingSeen = await this.settingInt("media_list_last_seen_at");
+      await this.store.setSetting("media_list_last_seen_at", String(Math.max(existingSeen, Math.floor(nowMs / 1000))));
+    } else {
+      await this.store.setSetting("media_list_dirty", "1");
+    }
+    return cleaned;
+  }
+
+  private async syncMediaListMetadata(client: RelayTransport, nowMs: number): Promise<void> {
+    const entries = [...this.relayEntries];
+    const localList = await this.readMediaServers();
+    const filter = JSON.stringify({ kinds: [BLOSSOM_KIND_SERVER_LIST], authors: [this.identityPubHex], limit: 5 });
+    const batches = await Promise.all(
+      entries.map(async (entry) => {
+        try {
+          return await client.fetch(filter, entry.url);
+        } catch {
+          return [] as string[];
+        }
+      }),
+    );
+    let best: NostrEvent | null = null;
+    const seenIds = new Set<string>();
+    for (const batch of batches) {
+      for (const raw of batch) {
+        const ev = parseNostrEvent(raw);
+        if (!ev || ev.kind !== BLOSSOM_KIND_SERVER_LIST || ev.pubkey !== this.identityPubHex || !verifyEvent(ev) || !ev.id) continue;
+        if (seenIds.has(ev.id)) continue;
+        seenIds.add(ev.id);
+        if (!best) {
+          best = ev;
+        } else if (ev.created_at > best.created_at || (ev.created_at === best.created_at && ev.id < (best.id ?? ""))) {
+          best = ev;
+        }
+      }
+    }
+    let dirty = (await this.store.getSetting("media_list_dirty")) === "1";
+    let lastSeenAt = await this.settingInt("media_list_last_seen_at");
+    let lastSeenId = (await this.settingString("media_list_last_seen_id")) ?? "";
+    const updatedAtMs = await this.settingInt("media_list_updated_at");
+    let currentList = localList;
+    if (best && best.id) {
+      const remote = best;
+      const remoteId = remote.id!;
+      const beats = remote.created_at > lastSeenAt || (remote.created_at === lastSeenAt && (lastSeenId === "" || remoteId < lastSeenId));
+      if (beats) {
+        const remoteList = parseServerListEvent(remote, { allowLoopback: this.allowLoopbackBlossom }) ?? [];
+        const localWins = dirty && Math.floor(updatedAtMs / 1000) >= remote.created_at;
+        if (localWins) {
+          lastSeenAt = remote.created_at;
+          lastSeenId = remoteId;
+          const pendingRaw = await this.store.getSetting("media_list_pending_event");
+          if (pendingRaw) {
+            const pending = parseNostrEvent(pendingRaw);
+            if (pending && pending.created_at <= remote.created_at) {
+              await this.store.setSetting("media_list_pending_event", "");
+            }
+          }
+        } else if (currentList.length > 0 && remoteList.length < currentList.length) {
+          // Thin list never overwrites a fuller one: keep the union in remote priority order and
+          // mark the merged list for publication on this Sync.
+          const merged: string[] = [...remoteList];
+          for (const server of currentList) {
+            if (!merged.includes(server)) merged.push(server);
+          }
+          currentList = normalizeBlossomServerList(merged, { allowLoopback: this.allowLoopbackBlossom });
+          await this.store.setSetting("media_servers", JSON.stringify(currentList));
+          await this.store.setSetting("media_list_dirty", "1");
+          await this.store.setSetting("media_list_updated_at", String(nowMs));
+          await this.store.setSetting("media_list_pending_event", "");
+          dirty = true;
+          lastSeenAt = remote.created_at;
+          lastSeenId = remoteId;
+        } else {
+          currentList = remoteList;
+          await this.store.setSetting("media_servers", JSON.stringify(currentList));
+          await this.store.setSetting("media_list_dirty", "0");
+          await this.store.setSetting("media_list_pending_event", "");
+          await this.store.setSetting("media_list_updated_at", String(remote.created_at * 1000));
+          dirty = false;
+          lastSeenAt = remote.created_at;
+          lastSeenId = remoteId;
+        }
+      }
+    }
+    await this.store.setSetting("media_list_last_seen_at", String(lastSeenAt));
+    await this.store.setSetting("media_list_last_seen_id", lastSeenId);
+    if (!dirty) return;
+    if (currentList.length === 0) {
+      await this.store.setSetting("media_list_dirty", "0");
+      await this.store.setSetting("media_list_pending_event", "");
+      return;
+    }
+    const lastPublishedAt = await this.settingInt("media_list_last_published_at");
+    const nowSec = Math.floor(nowMs / 1000);
+    let pendingEvent: NostrEvent | null = null;
+    const pendingRaw = await this.store.getSetting("media_list_pending_event");
+    if (pendingRaw) {
+      const ev = parseNostrEvent(pendingRaw);
+      const pendingList = ev ? parseServerListEvent(ev, { allowLoopback: this.allowLoopbackBlossom }) : null;
+      if (
+        ev &&
+        ev.kind === BLOSSOM_KIND_SERVER_LIST &&
+        ev.pubkey === this.identityPubHex &&
+        verifyEvent(ev) &&
+        ev.created_at > lastSeenAt &&
+        ev.created_at > lastPublishedAt &&
+        pendingList !== null &&
+        JSON.stringify(pendingList) === JSON.stringify(currentList)
+      ) {
+        pendingEvent = ev;
+      }
+    }
+    if (!pendingEvent) {
+      const createdAt = Math.max(nowSec, Math.max(lastSeenAt, lastPublishedAt) + 1);
+      let ev: NostrEvent;
+      try {
+        ev = makeSignedServerListEvent(currentList, this.identityPriv, this.identityPubHex, createdAt, { allowLoopback: this.allowLoopbackBlossom });
+      } catch {
+        return;
+      }
+      pendingEvent = ev;
+      await this.store.setSetting("media_list_pending_event", signedEventJSON(ev));
+    }
+    const event = pendingEvent;
+    const eventId = event.id;
+    if (!eventId) return;
+    const writeRelays = this.relayEntries.filter((e) => e.write).map((e) => e.url);
+    if (writeRelays.length === 0) return;
+    const eventJson = signedEventJSON(event);
+    let acked = false;
+    await Promise.all(
+      writeRelays.map(async (relay) => {
+        try {
+          await client.publish(eventJson, relay);
+          acked = true;
+        } catch {
+          /* per-relay metadata publish failures are non-fatal */
+        }
+      }),
+    );
+    if (acked) {
+      await this.store.setSetting("media_list_dirty", "0");
+      await this.store.setSetting("media_list_pending_event", "");
+      await this.store.setSetting("media_list_last_published_at", String(event.created_at));
+      await this.store.setSetting("media_list_last_seen_at", String(Math.max(lastSeenAt, event.created_at)));
+      await this.store.setSetting("media_list_last_seen_id", eventId);
+      await this.store.setSetting("media_list_last_synced_at", String(nowMs));
+    }
   }
 
   relayHealthFor(url: string): RelayHealth | undefined {
@@ -625,6 +824,24 @@ export class SyncEngine {
                 await this.store.setSetting("relay_list_pending_event", "");
               }
             }
+          } else if (this.relayEntries.length > 0 && remoteEntries.length < this.relayEntries.length) {
+            // Thin list never overwrites a fuller one: keep the union in remote priority order
+            // and mark the merged list for publication on this Sync.
+            const merged: RelayEntry[] = [...remoteEntries];
+            for (const entry of this.relayEntries) {
+              const key = normalizeRelayURL(entry.url);
+              if (!merged.some((m) => normalizeRelayURL(m.url) === key)) merged.push(entry);
+            }
+            this.relayEntries = merged;
+            await this.persistEntries(merged);
+            this.pruneHealth();
+            await this.saveHealth();
+            await this.store.setSetting("relay_list_dirty", "1");
+            await this.store.setSetting("relay_list_updated_at", String(nowMs));
+            await this.store.setSetting("relay_list_pending_event", "");
+            dirty = true;
+            lastSeenAt = remote.created_at;
+            lastSeenId = remoteId;
           } else {
             this.relayEntries = remoteEntries;
             await this.persistEntries(remoteEntries);
@@ -807,6 +1024,7 @@ export class SyncEngine {
     await this.updateRelayHealth(statuses, healthNow);
     const replaced = await this.discoverReplacementIfNeeded(client, statuses, healthNow);
     await this.syncRelayListMetadata(client, this.now());
+    await this.syncMediaListMetadata(client, this.now());
 
     const remaining = await this.store.outboxPendingCount();
     const finished = this.now();

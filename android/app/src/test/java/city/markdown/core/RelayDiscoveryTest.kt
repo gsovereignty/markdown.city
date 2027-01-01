@@ -291,6 +291,39 @@ class RelayDiscoveryTest {
         assertFalse(engine.relayListDirty)
     }
 
+    @Test fun nip65ThinRemoteListMergesLocalsAndRepublishes() = runBlocking {
+        val store = TestStore()
+        val identity = SyncEngine.newIdentity()
+        val clock = TestClock(1_766_700_000_000L)
+        val engine = SyncEngine(store, identity) { clock.now }
+        val local = listOf(
+            RelayEntry("wss://local1.example"),
+            RelayEntry("wss://local2.example"),
+            RelayEntry("wss://local3.example"),
+            RelayEntry("wss://local4.example"),
+        )
+        engine.setRelayEntries(local)
+        val net = RelayDiscoveryTransport()
+        engine.sync(net)
+        val firstEvent = NostrEvent.parse(net.published("wss://local1.example", 10002).first())!!
+        val thin = Nip65RelayList.makeSignedEvent(
+            listOf(RelayEntry("wss://remote.example")),
+            identity,
+            engine.identityPubHex,
+            firstEvent.createdAt + 100,
+        )
+        net.seed(listOf(thin), local.map { it.url })
+        engine.sync(net)
+        val expected = listOf("wss://remote.example", "wss://local1.example", "wss://local2.example", "wss://local3.example", "wss://local4.example")
+        assertEquals(expected, engine.relayURLs)
+        assertFalse(engine.relayListDirty)
+        val merged = net.published("wss://remote.example", 10002)
+            .mapNotNull { NostrEvent.parse(it) }
+            .maxByOrNull { it.createdAt }!!
+        assertEquals(expected.map { listOf("r", it) }, merged.tags)
+        assertEquals(thin.createdAt + 1, merged.createdAt)
+    }
+
     @Test fun remoteTamperedRelayListIsIgnored() = runBlocking {
         val identity = SyncEngine.newIdentity()
         val engine = SyncEngine(TestStore(), identity) { 1_766_700_000_000L }

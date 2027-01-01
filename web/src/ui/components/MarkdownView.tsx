@@ -1,7 +1,17 @@
 import { createElement, useMemo, type ReactNode } from "react";
-import { parseMarkdownTokens } from "../../core/model/markdown";
+import { parseMarkdownTokens, parsePublicMarkdownTokens, publicLinkHref } from "../../core/model/markdown";
+import { extractBlossomHash } from "../../core/public/blossom";
+import { BlossomImageView } from "./BlossomImageView";
 
 const ALLOWED_LINK = /^(https?:|mailto:)/i;
+const INTERNAL_HASH_LINK = /^#\//;
+
+type MarkdownVariant = "note" | "public";
+
+export interface PublicMediaContext {
+  authorPubkey: string;
+  discoveryRelays: string[];
+}
 
 interface Frame {
   tag: string | null;
@@ -50,7 +60,30 @@ function tagForOpenToken(type: string, token: any): { tag: string; props: Record
   }
 }
 
-function renderInlineChildren(children: any[], keyPrefix: string, keyRef: { n: number }): ReactNode[] {
+function linkPropsForHref(
+  token: any,
+  variant: MarkdownVariant,
+): Record<string, unknown> | null {
+  const rawHref = (token.attrGet && token.attrGet("href")) || "";
+  if (typeof rawHref !== "string") return null;
+  const href = rawHref.trim();
+  if (variant === "public") {
+    const resolved = publicLinkHref(href);
+    if (resolved === null) return null;
+    if (INTERNAL_HASH_LINK.test(resolved)) return { href: resolved };
+    return { href: resolved, target: "_blank", rel: "noopener noreferrer" };
+  }
+  if (!ALLOWED_LINK.test(href)) return null;
+  return { href, target: "_blank", rel: "noopener noreferrer" };
+}
+
+function renderInlineChildren(
+  children: any[],
+  keyPrefix: string,
+  keyRef: { n: number },
+  variant: MarkdownVariant,
+  media?: PublicMediaContext,
+): ReactNode[] {
   const root: Frame = { tag: null, props: {}, children: [] };
   const stack: Frame[] = [root];
   const nextKey = () => keyPrefix + "-" + keyRef.n++;
@@ -93,10 +126,9 @@ function renderInlineChildren(children: any[], keyPrefix: string, keyRef: { n: n
         closeFrame();
         break;
       case "link_open": {
-        const href = (token.attrGet && token.attrGet("href")) || "";
-        const allowed = typeof href === "string" && ALLOWED_LINK.test(href.trim());
-        if (allowed) {
-          stack.push({ tag: "a", props: { href, target: "_blank", rel: "noopener noreferrer" }, children: [] });
+        const props = linkPropsForHref(token, variant);
+        if (props) {
+          stack.push({ tag: "a", props, children: [] });
         } else {
           stack.push({ tag: null, props: {}, children: [] });
         }
@@ -108,6 +140,18 @@ function renderInlineChildren(children: any[], keyPrefix: string, keyRef: { n: n
       case "image": {
         const alt = token.content || "";
         const src = (token.attrGet && token.attrGet("src")) || "";
+        if (variant === "public" && src && extractBlossomHash(src)) {
+          append(
+            createElement(BlossomImageView, {
+              key: nextKey(),
+              src,
+              alt,
+              authorPubkey: media?.authorPubkey,
+              discoveryRelays: media?.discoveryRelays,
+            }),
+          );
+          break;
+        }
         append(
           createElement("span", { className: "md-image-inert", key: nextKey() }, "[Image: " + alt + (src ? " — " + src : "") + "]"),
         );
@@ -119,7 +163,9 @@ function renderInlineChildren(children: any[], keyPrefix: string, keyRef: { n: n
         break;
       default:
         if (token.children && Array.isArray(token.children)) {
-          for (const node of renderInlineChildren(token.children, keyPrefix + "-" + keyRef.n, keyRef)) append(node);
+          for (const node of renderInlineChildren(token.children, keyPrefix + "-" + keyRef.n, keyRef, variant, media)) {
+            append(node);
+          }
         } else if (typeof token.content === "string" && token.content) {
           append(token.content);
         }
@@ -128,7 +174,7 @@ function renderInlineChildren(children: any[], keyPrefix: string, keyRef: { n: n
   return root.children;
 }
 
-function renderTokens(tokens: any[]): ReactNode[] {
+function renderTokens(tokens: any[], variant: MarkdownVariant, media?: PublicMediaContext): ReactNode[] {
   const root: Frame = { tag: null, props: {}, children: [] };
   const stack: Frame[] = [root];
   const keyRef = { n: 0 };
@@ -139,7 +185,7 @@ function renderTokens(tokens: any[]): ReactNode[] {
   for (const token of tokens) {
     const type: string = token.type;
     if (type === "inline") {
-      const nodes = renderInlineChildren(token.children ?? [], nextKey(), keyRef);
+      const nodes = renderInlineChildren(token.children ?? [], nextKey(), keyRef, variant, media);
       for (const node of nodes) append(node);
       continue;
     }
@@ -189,8 +235,22 @@ function renderTokens(tokens: any[]): ReactNode[] {
   return root.children;
 }
 
-export function MarkdownView({ source, className }: { source: string; className?: string }) {
-  const tokens = useMemo(() => parseMarkdownTokens(source), [source]);
-  const nodes = useMemo(() => renderTokens(tokens), [tokens]);
+export function MarkdownView({
+  source,
+  className,
+  variant = "note",
+  media,
+}: {
+  source: string;
+  className?: string;
+  variant?: MarkdownVariant;
+  media?: PublicMediaContext;
+}) {
+  const tokens = useMemo(
+    () => (variant === "public" ? parsePublicMarkdownTokens(source) : parseMarkdownTokens(source)),
+    [source, variant],
+  );
+  const mediaKey = media ? media.authorPubkey + "\n" + media.discoveryRelays.join("\n") : "";
+  const nodes = useMemo(() => renderTokens(tokens, variant, media), [tokens, variant, mediaKey]);
   return <div className={"markdown-body" + (className ? " " + className : "")}>{nodes}</div>;
 }

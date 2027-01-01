@@ -716,11 +716,15 @@ final class SyncAndCryptoFlowTests: XCTestCase {
 final class FakeRelayTransport: RelayTransport {
     private let lock = NSLock()
     private var failing: Set<String>
+    private var fetchFailing: Set<String>
+    private var publishFailing: Set<String>
     private var publishedByRelay: [String: [String]] = [:]
     private var eventsByRelay: [String: [String]] = [:]
 
-    init(failing: Set<String> = []) {
+    init(failing: Set<String> = [], fetchFailing: Set<String> = [], publishFailing: Set<String> = []) {
         self.failing = failing
+        self.fetchFailing = fetchFailing
+        self.publishFailing = publishFailing
     }
 
     func setFailing(_ relays: Set<String>) {
@@ -729,10 +733,22 @@ final class FakeRelayTransport: RelayTransport {
         lock.unlock()
     }
 
+    func setFetchFailing(_ relays: Set<String>) {
+        lock.lock()
+        fetchFailing = relays
+        lock.unlock()
+    }
+
+    func setPublishFailing(_ relays: Set<String>) {
+        lock.lock()
+        publishFailing = relays
+        lock.unlock()
+    }
+
     func publish(eventJson: String, to relayUrl: String) async throws -> String {
         lock.lock()
         defer { lock.unlock() }
-        if failing.contains(relayUrl) { throw RelayFailure("connect failed: host unreachable") }
+        if failing.contains(relayUrl) || publishFailing.contains(relayUrl) { throw RelayFailure("connect failed: host unreachable") }
         publishedByRelay[relayUrl, default: []].append(eventJson)
         eventsByRelay[relayUrl, default: []].append(eventJson)
         return NostrEvent.parse(json: eventJson)?.id ?? "ok"
@@ -741,7 +757,7 @@ final class FakeRelayTransport: RelayTransport {
     func fetch(filterJson: String, from relayUrl: String) async throws -> [String] {
         lock.lock()
         defer { lock.unlock() }
-        if failing.contains(relayUrl) { throw RelayFailure("timeout after 20s") }
+        if failing.contains(relayUrl) || fetchFailing.contains(relayUrl) { throw RelayFailure("timeout after 20s") }
         let all = eventsByRelay[relayUrl] ?? []
         if let data = filterJson.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

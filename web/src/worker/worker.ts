@@ -1,5 +1,11 @@
 import { AppService } from "../core/app/appService";
 import type { AppSnapshot } from "../core/app/types";
+import type {
+  PublicMediaOutcome,
+  PublicPublishMetadataInput,
+  PublicPublishProgress,
+  PublicRelayOutcome,
+} from "../core/public/publish";
 import { errorMessage } from "../core/errors";
 import type { RpcRequest, WorkerMessage } from "./protocol";
 
@@ -15,7 +21,15 @@ try {
   bc = null;
 }
 
-const ready: Promise<AppService> = AppService.create().then(async (service) => {
+function allowsLoopbackBlossom(): boolean {
+  try {
+    return import.meta.env.DEV === true || import.meta.env.MODE === "e2e";
+  } catch {
+    return false;
+  }
+}
+
+const ready: Promise<AppService> = AppService.create({ allowLoopbackBlossom: allowsLoopbackBlossom() }).then(async (service) => {
   await service.bootstrap();
   service.setNotifier(
     (snapshot) => scope.postMessage({ type: "snapshot", snapshot }),
@@ -81,7 +95,75 @@ function strArray(params: Record<string, unknown> | undefined, key: string): str
   return value as string[];
 }
 
-async function dispatch(service: AppService, method: string, params: Record<string, unknown> | undefined): Promise<unknown> {
+function relayOutcomes(params: Record<string, unknown> | undefined, key: string): PublicRelayOutcome[] {
+  const value = params?.[key];
+  if (!Array.isArray(value) || value.length > 100) throw new Error("Invalid parameter: " + key);
+  return value.map((item) => {
+    if (!item || typeof item !== "object") throw new Error("Invalid parameter: " + key);
+    const record = item as Record<string, unknown>;
+    if (typeof record.relay !== "string" || record.relay.length === 0 || record.relay.length > 2048) {
+      throw new Error("Invalid parameter: " + key);
+    }
+    if (typeof record.ok !== "boolean") throw new Error("Invalid parameter: " + key);
+    const error = record.error;
+    if (error !== null && error !== undefined && typeof error !== "string") throw new Error("Invalid parameter: " + key);
+    return { relay: record.relay, ok: record.ok, error: record.ok ? null : (error as string | null | undefined) ?? null };
+  });
+}
+
+function optionalPublishMetadata(params: Record<string, unknown> | undefined): PublicPublishMetadataInput | undefined {
+  const value = params?.metadata;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid parameter: metadata");
+  const record = value as Record<string, unknown>;
+  const out: PublicPublishMetadataInput = {};
+  if (record.summary !== undefined && record.summary !== null) {
+    if (typeof record.summary !== "string" || record.summary.length > 4000) throw new Error("Invalid parameter: metadata.summary");
+    out.summary = record.summary;
+  }
+  if (record.image !== undefined && record.image !== null) {
+    if (typeof record.image !== "string" || record.image.length > 2048) throw new Error("Invalid parameter: metadata.image");
+    out.image = record.image;
+  }
+  if (record.language !== undefined && record.language !== null) {
+    if (typeof record.language !== "string" || record.language.length > 16) throw new Error("Invalid parameter: metadata.language");
+    out.language = record.language;
+  }
+  return out;
+}
+
+function optionalMediaOutcomes(params: Record<string, unknown> | undefined, key: string): PublicMediaOutcome[] | undefined {
+  const value = params?.[key];
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length > 100) throw new Error("Invalid parameter: " + key);
+  return value.map((item) => {
+    if (!item || typeof item !== "object") throw new Error("Invalid parameter: " + key);
+    const record = item as Record<string, unknown>;
+    if (typeof record.server !== "string" || record.server.length === 0 || record.server.length > 2048) {
+      throw new Error("Invalid parameter: " + key);
+    }
+    if (typeof record.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(record.sha256)) throw new Error("Invalid parameter: " + key);
+    if (typeof record.ok !== "boolean") throw new Error("Invalid parameter: " + key);
+    const error = record.error;
+    if (error !== null && error !== undefined && typeof error !== "string") throw new Error("Invalid parameter: " + key);
+    const url = record.url;
+    if (url !== null && url !== undefined && typeof url !== "string") throw new Error("Invalid parameter: " + key);
+    return {
+      server: record.server,
+      sha256: record.sha256,
+      ok: record.ok,
+      error: record.ok ? null : ((error as string | null | undefined) ?? null),
+      url: (url as string | null | undefined) ?? null,
+    };
+  });
+}
+
+async function dispatch(
+  service: AppService,
+  method: string,
+  params: Record<string, unknown> | undefined,
+  onProgress?: (progress: PublicPublishProgress) => void,
+): Promise<unknown> {
   switch (method) {
     case "getSnapshot":
       return service.buildSnapshot();
@@ -122,6 +204,29 @@ async function dispatch(service: AppService, method: string, params: Record<stri
       return service.restoreHistory(str(params, "noteId"), str(params, "title"), str(params, "body"), strArray(params, "tags"));
     case "publishSidecar":
       return service.publishSidecar(str(params, "noteId"), str(params, "summary"), strArray(params, "keywords"), str(params, "model"));
+    case "publishPublicNote":
+      return service.publishPublicNote(str(params, "noteId"), optionalPublishMetadata(params), onProgress);
+    case "retryPublicNoteRelays":
+      return service.retryPublicNoteRelays(
+        str(params, "noteId"),
+        str(params, "eventJson"),
+        relayOutcomes(params, "previousRelays"),
+        optionalMediaOutcomes(params, "previousMedia"),
+        onProgress,
+      );
+    case "getPublishMetadata":
+      return service.getPublishMetadata(str(params, "noteId"));
+    case "getPublishState":
+      return service.getPublishState(str(params, "noteId"));
+    case "setMediaServers":
+      return service.setMediaServers(strArray(params, "servers"));
+    case "uploadPublicImage": {
+      const bytes = params?.bytes;
+      if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > 21 * 1024 * 1024) {
+        throw new Error("Invalid parameter: bytes");
+      }
+      return service.uploadPublicImage(bytes, str(params, "mime"), optStr(params, "filename"));
+    }
     case "setMetaSharing":
       return service.setMetaSharing(bool(params, "enabled"));
     case "setRelayText":
@@ -148,7 +253,10 @@ scope.onmessage = async (ev: MessageEvent) => {
   if (!req || typeof req !== "object" || typeof req.id !== "number" || typeof req.method !== "string") return;
   try {
     const service = await ready;
-    const result = await dispatch(service, req.method, req.params);
+    const onProgress = (progress: PublicPublishProgress) => {
+      scope.postMessage({ type: "progress", id: req.id, progress });
+    };
+    const result = await dispatch(service, req.method, req.params, onProgress);
     scope.postMessage({ id: req.id, ok: true, result });
   } catch (err) {
     scope.postMessage({ id: req.id, ok: false, error: errorMessage(err) });

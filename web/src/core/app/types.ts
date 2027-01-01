@@ -15,6 +15,9 @@ export interface AppSnapshot {
   keepableNoteCount: number;
   relayText: string;
   relayEntries: RelayEntry[];
+  mediaServers: string[];
+  mediaListDirty: boolean;
+  mediaLastSyncedAt: number | null;
   lastSync: SyncSummary | null;
   metaSharingEnabled: boolean;
 }
@@ -35,6 +38,9 @@ export function emptySnapshot(): AppSnapshot {
     keepableNoteCount: 0,
     relayText: "",
     relayEntries: [],
+    mediaServers: [],
+    mediaListDirty: false,
+    mediaLastSyncedAt: null,
     lastSync: null,
     metaSharingEnabled: false,
   };

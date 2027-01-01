@@ -3,6 +3,8 @@
 Status: **proposal only** — no code, schema, or test changes accompany this document. Open questions resolved by research; see §7.
 Date: 2027-01-01 · Branch: `proposal/public-markdown-docs`
 
+> **Implementation update (2027-01-01):** the dedicated project publisher key, pinned `#/p/<slug>` route, and CLI publishing tooling described below were superseded during implementation. Public documents are now published from inside the Markdown City apps (web, macOS, iOS, Android) and signed with the identity key of the app that authored the note. The reader serves generic `#/a/<naddr>` and `#/e/<nevent>` routes only, and the old `tools/*-doc.mjs` / `content/` files were removed. The implemented contract is `docs/PUBLIC_DOCUMENTS_SPEC.md`; the research and trade-off analysis below remain the historical record.
+
 ## 1. Problem and goal
 
 Today the web app is private-only. Every synced note travels as a NIP-44 v2 / NIP-59 kind-1059 gift wrap readable only by the identity key (`docs/SYNC_SPEC.md` §1, §3); the only plaintext events the app publishes are the NIP-65 relay list (kind 10002) and the NIP-66 discovery query (kind 30166). There is no way to put a Markdown page on a relay where *anyone* can read it, and no route in the app that renders content for a reader who has no identity, is locked, or is a first-time visitor.

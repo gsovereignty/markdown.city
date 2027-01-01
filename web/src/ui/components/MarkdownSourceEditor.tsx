@@ -6,6 +6,7 @@ import {
   useLayoutEffect,
   useRef,
   type ClipboardEvent,
+  type DragEvent,
   type KeyboardEvent,
 } from "react";
 import { tokenizeMarkdownSource, type SourceLine, type SourceToken } from "../../core/model/sourceTokens";
@@ -16,10 +17,12 @@ export interface MarkdownSourceEditorProps {
   onChange: (value: string) => void;
   ariaLabel: string;
   placeholder?: string;
+  onImageFile?: (file: File) => void;
 }
 
 export interface MarkdownSourceEditorHandle {
   focusEnd(): void;
+  insertText(text: string): void;
 }
 
 interface CaretPosition {
@@ -436,7 +439,7 @@ function insertTextAtSelection(root: HTMLElement, text: string): boolean {
 }
 
 export const MarkdownSourceEditor = forwardRef<MarkdownSourceEditorHandle, MarkdownSourceEditorProps>(
-  function MarkdownSourceEditor({ id, value, onChange, ariaLabel, placeholder }, ref) {
+  function MarkdownSourceEditor({ id, value, onChange, ariaLabel, placeholder, onImageFile }, ref) {
     const rootRef = useRef<HTMLDivElement>(null);
     const lastValueRef = useRef(value);
     const composingRef = useRef(false);
@@ -493,6 +496,22 @@ export const MarkdownSourceEditor = forwardRef<MarkdownSourceEditorHandle, Markd
     useImperativeHandle(
       ref,
       () => ({
+        insertText(text: string) {
+          const root = rootRef.current;
+          if (!root) return;
+          if (!root.contains(document.activeElement)) {
+            root.focus();
+            const children = Array.from(root.childNodes);
+            if (children.length === 0) {
+              restoreSelection(root, { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } });
+            } else {
+              const line = children.length - 1;
+              const column = lineContentLength(children[line]);
+              restoreSelection(root, { start: { line, column }, end: { line, column } });
+            }
+          }
+          if (insertTextAtSelection(root, text)) handleMutation();
+        },
         focusEnd() {
           const root = rootRef.current;
           if (!root) return;
@@ -508,7 +527,7 @@ export const MarkdownSourceEditor = forwardRef<MarkdownSourceEditorHandle, Markd
           root.scrollTop = root.scrollHeight;
         },
       }),
-      [],
+      [handleMutation],
     );
 
     const applyEnter = useCallback(() => {
@@ -541,10 +560,26 @@ export const MarkdownSourceEditor = forwardRef<MarkdownSourceEditorHandle, Markd
 
     const onPaste = (event: ClipboardEvent<HTMLDivElement>) => {
       event.preventDefault();
+      const files = event.clipboardData?.files;
+      if (files && files.length > 0 && onImageFile) {
+        const imageFile = Array.from(files).find((file) => file.type.startsWith("image/"));
+        if (imageFile) {
+          onImageFile(imageFile);
+          return;
+        }
+      }
       const text = event.clipboardData?.getData("text/plain") ?? "";
       if (!text) return;
       const root = rootRef.current;
       if (root && insertTextAtSelection(root, text)) handleMutation();
+    };
+
+    const onDrop = (event: DragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const imageFile = Array.from(files).find((file) => file.type.startsWith("image/"));
+      if (imageFile && onImageFile) onImageFile(imageFile);
     };
 
     return (
@@ -565,6 +600,8 @@ export const MarkdownSourceEditor = forwardRef<MarkdownSourceEditorHandle, Markd
         }}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={onDrop}
         onCompositionStart={() => {
           composingRef.current = true;
         }}

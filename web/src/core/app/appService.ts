@@ -7,6 +7,22 @@ import { parseIdentityInput, encodePairingPayload } from "../pairing";
 import { entriesFromURLs, entriesToSpecs, parseEntrySpec, relayEntriesText } from "../relay";
 import { MarkdownCityStore } from "../store/store";
 import { SyncEngine } from "../sync/syncEngine";
+import type { RelayTransport } from "../sync/relayClient";
+import {
+  normalizePublishMetadata,
+  publishPublicDocument,
+  retryPublicDocumentPublish,
+  PublicPublishError,
+  type PublicMediaOutcome,
+  type PublicPublishMetadata,
+  type PublicPublishMetadataInput,
+  type PublicPublishProgressHandler,
+  type PublicPublishResult,
+  type PublicPublishState,
+  type PublicRelayOutcome,
+  type UploadedImage,
+} from "../public/publish";
+import { normalizeBlossomServerList, uploadImageToServer } from "../public/blossom";
 import { DEFAULT_RELAYS, type Note, type NoteVersion, type RelayEntry } from "../types";
 import { encryptVault, decryptVault } from "../vault";
 import { titleForSave } from "../model/title";
@@ -16,6 +32,10 @@ import type { AppSnapshot } from "./types";
 export interface AppServiceOptions {
   now?: () => number;
   dbName?: string;
+  publishTransport?: RelayTransport;
+  blossomFetch?: typeof fetch;
+  /** Allows plaintext/loopback Blossom servers; only for local development and tests. */
+  allowLoopbackBlossom?: boolean;
 }
 
 async function ensureBaseDefaults(store: MarkdownCityStore, nowMs: number): Promise<void> {
@@ -44,6 +64,9 @@ export class AppService {
   private locked = false;
   private vaultEnabled = false;
   private readonly now: () => number;
+  private readonly publishTransport: RelayTransport | null;
+  private readonly blossomFetch: typeof fetch | null;
+  private readonly allowLoopbackBlossom: boolean;
   private dbName: string;
   private seq = 0;
   private onChange: ((snapshot: AppSnapshot) => void) | null = null;
@@ -53,6 +76,9 @@ export class AppService {
     this.store = store;
     this.dbName = store.name;
     this.now = options.now ?? (() => Date.now());
+    this.publishTransport = options.publishTransport ?? null;
+    this.blossomFetch = options.blossomFetch ?? null;
+    this.allowLoopbackBlossom = options.allowLoopbackBlossom === true;
   }
 
   static async create(options: AppServiceOptions = {}): Promise<AppService> {
@@ -77,7 +103,7 @@ export class AppService {
         const priv = parseIdentityKey(plainHex);
         this.identityPriv = priv;
         this.locked = false;
-        this.engine = await SyncEngine.create(this.store, priv, { now: this.now });
+        this.engine = await SyncEngine.create(this.store, priv, { now: this.now, allowLoopbackBlossom: this.allowLoopbackBlossom });
       } catch {
         this.identityPriv = null;
         this.locked = false;
@@ -181,7 +207,7 @@ export class AppService {
 
   private async attachIdentity(priv: Uint8Array): Promise<void> {
     this.identityPriv = priv;
-    this.engine = await SyncEngine.create(this.store, priv, { now: this.now });
+    this.engine = await SyncEngine.create(this.store, priv, { now: this.now, allowLoopbackBlossom: this.allowLoopbackBlossom });
   }
 
   private async notify(broadcast: boolean = true): Promise<AppSnapshot> {
@@ -339,6 +365,177 @@ export class AppService {
     await this.notify();
   }
 
+  // MARK: public document metadata / publication state
+
+  async getPublishMetadata(noteId: string): Promise<PublicPublishMetadata> {
+    const raw = await this.store.getSetting("publish_meta:" + noteId);
+    if (!raw) return { summary: "", image: "", language: "" };
+    try {
+      const parsed = JSON.parse(raw) as PublicPublishMetadataInput;
+      return normalizePublishMetadata(parsed, { allowLoopback: this.allowLoopbackBlossom });
+    } catch {
+      return { summary: "", image: "", language: "" };
+    }
+  }
+
+  async setPublishMetadata(noteId: string, input: PublicPublishMetadataInput): Promise<PublicPublishMetadata> {
+    const metadata = normalizePublishMetadata(input, { allowLoopback: this.allowLoopbackBlossom });
+    await this.store.setSetting("publish_meta:" + noteId, JSON.stringify(metadata));
+    return metadata;
+  }
+
+  async getPublishState(noteId: string): Promise<PublicPublishState | null> {
+    const raw = await this.store.getSetting("publish_state:" + noteId);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as PublicPublishState;
+      if (!parsed || typeof parsed.eventId !== "string" || typeof parsed.naddr !== "string") return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private async savePublishState(
+    noteId: string,
+    title: string,
+    body: string,
+    tags: string[],
+    metadata: PublicPublishMetadata,
+    result: Extract<PublicPublishResult, { ok: true }>,
+  ): Promise<void> {
+    const state: PublicPublishState = {
+      eventId: result.eventId,
+      d: result.d,
+      createdAt: result.createdAt,
+      publishedAt: result.publishedAt,
+      naddr: result.naddr,
+      relayHints: result.relayHints,
+      relays: result.relays,
+      media: result.media ?? [],
+      eventJson: result.eventJson,
+      title,
+      body,
+      tags: [...tags],
+      metadata,
+      publishedLocallyAt: this.now(),
+    };
+    await this.store.setSetting("publish_state:" + noteId, JSON.stringify(state));
+  }
+
+  /** Publishes a saved note as a NIP-23 public document signed by this app's identity key. */
+  async publishPublicNote(
+    noteId: string,
+    metadataInput?: PublicPublishMetadataInput,
+    onProgress?: PublicPublishProgressHandler,
+  ): Promise<PublicPublishResult> {
+    const engine = this.requireEngine();
+    const note = await this.store.getNote(noteId);
+    if (!note || note.deleted) {
+      return { ok: false, code: "invalid-note", message: "This note was deleted or is no longer available.", relays: [] };
+    }
+    let metadata: PublicPublishMetadata;
+    try {
+      metadata = metadataInput !== undefined
+        ? await this.setPublishMetadata(noteId, metadataInput)
+        : await this.getPublishMetadata(noteId);
+    } catch (err) {
+      if (err instanceof PublicPublishError) {
+        return { ok: false, code: err.code, message: err.message, relays: [] };
+      }
+      const message = errorMessage(err);
+      return { ok: false, code: "invalid-note", message, relays: [] };
+    }
+    const writeRelays = engine.relayEntries.filter((entry) => entry.write).map((entry) => entry.url);
+    const mediaServers = await engine.readMediaServers();
+    const result = await publishPublicDocument(note, engine.identityPriv, writeRelays, {
+      transport: this.publishTransport ?? undefined,
+      nowMs: this.now(),
+      metadata,
+      mediaServers,
+      fetchFn: this.blossomFetch ?? undefined,
+      allowLoopback: this.allowLoopbackBlossom,
+      onProgress,
+    });
+    if (result.ok) {
+      await this.savePublishState(noteId, note.title, note.body, note.tags, metadata, result);
+    }
+    return result;
+  }
+
+  /** Retries only the failed relay and media destinations using the exact signed event JSON. */
+  async retryPublicNoteRelays(
+    noteId: string,
+    eventJson: string,
+    previousRelays: PublicRelayOutcome[],
+    previousMedia?: PublicMediaOutcome[],
+    onProgress?: PublicPublishProgressHandler,
+  ): Promise<PublicPublishResult> {
+    const engine = this.requireEngine();
+    const result = await retryPublicDocumentPublish(eventJson, previousRelays, {
+      transport: this.publishTransport ?? undefined,
+      expectedPubkey: identityPublicKeyHex(engine.identityPriv),
+      expectedD: noteId,
+      previousMedia,
+      identityPriv: engine.identityPriv,
+      fetchFn: this.blossomFetch ?? undefined,
+      allowLoopback: this.allowLoopbackBlossom,
+      onProgress,
+    });
+    if (result.ok) {
+      const note = await this.store.getNote(noteId);
+      const metadata = await this.getPublishMetadata(noteId);
+      if (note && !note.deleted) {
+        await this.savePublishState(noteId, note.title, note.body, note.tags, metadata, result);
+      } else {
+        const existing = await this.getPublishState(noteId);
+        if (existing) {
+          await this.savePublishState(noteId, existing.title, existing.body, existing.tags, existing.metadata ?? metadata, result);
+        }
+      }
+    }
+    return result;
+  }
+
+  async setMediaServers(servers: string[]): Promise<AppSnapshot> {
+    const engine = this.requireEngine();
+    await engine.setMediaServers(servers);
+    return this.notify();
+  }
+
+  /** Uploads validated image bytes to the first working configured Blossom server. */
+  async uploadPublicImage(bytes: Uint8Array, mime: string, filename?: string): Promise<UploadedImage> {
+    const priv = this.requireIdentity();
+    const engine = this.requireEngine();
+    const servers = await engine.readMediaServers();
+    const usable = normalizeBlossomServerList(servers, { allowLoopback: this.allowLoopbackBlossom });
+    if (usable.length === 0) {
+      throw new Error("No Blossom media servers are configured. Add an HTTPS Blossom server in Settings before uploading images.");
+    }
+    const errors: string[] = [];
+    for (const server of usable) {
+      try {
+        const descriptor = await uploadImageToServer(server, bytes, mime, priv, {
+          fetchFn: this.blossomFetch ?? undefined,
+          allowLoopback: this.allowLoopbackBlossom,
+          nowSec: Math.floor(this.now() / 1000),
+        });
+        return {
+          url: descriptor.url,
+          sha256: descriptor.sha256,
+          size: descriptor.size,
+          type: descriptor.type,
+          uploaded: descriptor.uploaded,
+          server,
+        };
+      } catch (err) {
+        errors.push(server + ": " + errorMessage(err));
+      }
+    }
+    const label = filename ? " " + filename : "";
+    throw new Error("Could not upload the image" + label + " to any configured Blossom server (" + errors.join("; ") + ").");
+  }
+
   async setMetaSharing(enabled: boolean): Promise<AppSnapshot> {
     const engine = this.requireEngine();
     await engine.setMetaSharing(enabled);
@@ -433,7 +630,7 @@ export class AppService {
       this.now(),
     );
     if (this.identityPriv) {
-      this.engine = await SyncEngine.create(this.store, this.identityPriv, { now: this.now });
+      this.engine = await SyncEngine.create(this.store, this.identityPriv, { now: this.now, allowLoopbackBlossom: this.allowLoopbackBlossom });
     } else {
       await ensureBaseDefaults(this.store, this.now());
     }
@@ -519,6 +716,29 @@ export class AppService {
       }
       if (relayEntries.length === 0) relayEntries = entriesFromURLs([...DEFAULT_RELAYS]);
     }
+    let mediaServers: string[] = [];
+    if (engine) {
+      mediaServers = await engine.readMediaServers();
+    } else {
+      const rawMedia = await this.store.getSetting("media_servers");
+      if (rawMedia) {
+        try {
+          const arr = JSON.parse(rawMedia);
+          if (Array.isArray(arr)) {
+            mediaServers = normalizeBlossomServerList(
+              arr.filter((item): item is string => typeof item === "string"),
+              { allowLoopback: this.allowLoopbackBlossom },
+            );
+          }
+        } catch {
+          mediaServers = [];
+        }
+      }
+    }
+    const mediaListDirty = (await this.store.getSetting("media_list_dirty")) === "1";
+    const rawMediaSynced = await this.store.getSetting("media_list_last_synced_at");
+    const mediaSyncedNum = rawMediaSynced ? Number(rawMediaSynced) : 0;
+    const mediaLastSyncedAt = Number.isFinite(mediaSyncedNum) && mediaSyncedNum > 0 ? mediaSyncedNum : null;
     const lastSync = await this.store.loadLastSync();
     const metaSharingEnabled = (await this.store.getSetting("meta_sharing_enabled")) === "1";
     const sampleNoteId = (await this.store.getSetting("sample_note_id")) || null;
@@ -539,6 +759,9 @@ export class AppService {
       keepableNoteCount,
       relayText: relayEntriesText(relayEntries),
       relayEntries,
+      mediaServers,
+      mediaListDirty,
+      mediaLastSyncedAt,
       lastSync,
       metaSharingEnabled,
     };

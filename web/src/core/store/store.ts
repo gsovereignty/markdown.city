@@ -552,6 +552,14 @@ export class MarkdownCityStore {
       "relay_list_last_seen_id",
       "relay_health",
       "relay_discovery_last_at",
+      "media_servers",
+      "media_list_dirty",
+      "media_list_updated_at",
+      "media_list_pending_event",
+      "media_list_last_published_at",
+      "media_list_last_seen_at",
+      "media_list_last_seen_id",
+      "media_list_last_synced_at",
       "meta_sharing_enabled",
       "mc2_rescan_v1",
     ];
@@ -559,6 +567,12 @@ export class MarkdownCityStore {
     for (const key of keys) {
       const value = await this.getSetting(key);
       if (value !== undefined) out[key] = value;
+    }
+    const rows = await this.db.getAll("settings");
+    for (const row of rows) {
+      if (row.key.startsWith("publish_meta:") || row.key.startsWith("publish_state:")) {
+        out[row.key] = row.value;
+      }
     }
     return out;
   }

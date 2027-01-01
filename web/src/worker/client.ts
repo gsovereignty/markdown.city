@@ -4,6 +4,7 @@ import type { RpcRequest, RpcResponse, WorkerMessage } from "./protocol";
 interface Pending {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
+  onProgress?: (progress: unknown) => void;
 }
 
 export class WorkerClient {
@@ -19,7 +20,18 @@ export class WorkerClient {
     this.worker.onmessage = (ev: MessageEvent) => {
       const msg = ev.data as WorkerMessage | null;
       if (!msg || typeof msg !== "object") return;
-      if ("id" in msg && typeof msg.id === "number") {
+      if ("type" in msg && msg.type === "progress") {
+        const p = this.pending.get(msg.id);
+        if (p?.onProgress) {
+          try {
+            p.onProgress(msg.progress);
+          } catch {
+            /* progress listeners must never break the RPC */
+          }
+        }
+        return;
+      }
+      if ("id" in msg && typeof msg.id === "number" && "ok" in msg) {
         const resp = msg as RpcResponse;
         const p = this.pending.get(resp.id);
         if (!p) return;
@@ -44,11 +56,11 @@ export class WorkerClient {
     });
   }
 
-  call<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+  call<T>(method: string, params?: Record<string, unknown>, onProgress?: (progress: unknown) => void): Promise<T> {
     const id = this.nextId++;
     const req: RpcRequest = { id, method, params };
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
+      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, onProgress });
       try {
         this.worker.postMessage(req);
       } catch (err) {

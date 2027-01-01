@@ -75,6 +75,7 @@ class SyncEngine(
     val store: NoteStore,
     identityPriv: ByteArray,
     val discoveryConfig: RelayDiscoveryConfig = RelayDiscoveryConfig(),
+    val allowLoopbackBlossom: Boolean = false,
     var now: () -> Long = { System.currentTimeMillis() },
 ) {
     var identityPriv: ByteArray = identityPriv
@@ -87,6 +88,9 @@ class SyncEngine(
     private val relayHealth = HashMap<String, RelayHealth>()
 
     val relayListDirty: Boolean get() = store.getSetting(relayListDirtyKey) == "1"
+
+    val mediaListDirty: Boolean get() = store.getSetting(mediaListDirtyKey) == "1"
+    val mediaListLastSyncedAt: Long? get() = store.getSetting(mediaListLastSyncedAtKey)?.toLongOrNull()?.takeIf { it > 0 }
 
     init {
         require(Crypto.isValidPrivateKey(identityPriv)) { "invalid identity private key" }
@@ -680,6 +684,188 @@ class SyncEngine(
         return replacements
     }
 
+    // MARK: Blossom media servers (BUD-03 kind 10063)
+
+    /** Locally configured ordered Blossom servers (settings key media_servers). */
+    fun readMediaServers(): List<String> {
+        val raw = store.getSetting(mediaServersKey) ?: return emptyList()
+        return try {
+            Blossom.normalizeServerList(parseStringArray(raw), Blossom.UrlOptions(allowLoopbackBlossom))
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Validates and persists the ordered Blossom server list, marking it dirty for the next Sync. */
+    fun setMediaServers(servers: List<String>): List<String> {
+        val cleaned = ArrayList<String>()
+        for (raw in servers) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            val normalized = Blossom.normalizeServerURL(trimmed, Blossom.UrlOptions(allowLoopbackBlossom))
+                ?: throw IllegalArgumentException("Invalid Blossom server URL: $trimmed. Use a secure HTTPS server address (plain HTTP is only accepted for loopback local testing).")
+            if (!cleaned.contains(normalized)) cleaned.add(normalized)
+            if (cleaned.size > Blossom.MAX_SERVERS) throw IllegalArgumentException("At most 16 Blossom media servers are supported.")
+        }
+        val nowMs = now()
+        store.setSetting(mediaServersKey, Json.stringArray(cleaned))
+        store.setSetting(mediaListUpdatedAtKey, nowMs.toString())
+        store.setSetting(mediaListPendingEventKey, "")
+        if (cleaned.isEmpty()) {
+            // Clearing the local list does not publish an empty kind-10063 event; mark the remote
+            // list as seen so a stale remote list is not immediately re-imported.
+            store.setSetting(mediaListDirtyKey, "0")
+            val existingSeen = settingLong(mediaListLastSeenAtKey)
+            store.setSetting(mediaListLastSeenAtKey, maxOf(existingSeen, nowMs / 1000).toString())
+        } else {
+            store.setSetting(mediaListDirtyKey, "1")
+        }
+        return cleaned
+    }
+
+    /**
+     * Fetches and reconciles the identity's kind-10063 Blossom server list (mirrors web
+     * syncFile/syncMediaListMetadata) and publishes local changes to the write relays.
+     */
+    private suspend fun syncMediaListMetadata(client: RelayTransport, nowMs: Long) {
+        val entries = relayEntries
+        var currentList = readMediaServers()
+        val filter = "{\"kinds\":[${Blossom.KIND_SERVER_LIST}],\"authors\":[\"$identityPubHex\"],\"limit\":5}"
+        val fetchResults = fetchAll(client, entries.map { it.url }, filter)
+        var best: NostrEvent? = null
+        val seenIds = HashSet<String>()
+        for ((_, events, _) in fetchResults) {
+            if (events == null) continue
+            for (raw in events) {
+                val ev = NostrEvent.parse(raw) ?: continue
+                if (ev.kind != Blossom.KIND_SERVER_LIST || ev.pubkey != identityPubHex || !ev.verify()) continue
+                val id = ev.id ?: continue
+                if (!seenIds.add(id)) continue
+                val current = best
+                if (current == null) {
+                    best = ev
+                } else {
+                    val currentId = current.id ?: ""
+                    if (ev.createdAt > current.createdAt || (ev.createdAt == current.createdAt && id < currentId)) best = ev
+                }
+            }
+        }
+        var dirty = mediaListDirty
+        var lastSeenAt = settingLong(mediaListLastSeenAtKey)
+        var lastSeenId = settingString(mediaListLastSeenIdKey) ?: ""
+        val updatedAtMs = settingLong(mediaListUpdatedAtKey)
+        val remote = best
+        if (remote != null) {
+            val remoteId = remote.id
+            if (remoteId != null) {
+                val beats = remote.createdAt > lastSeenAt ||
+                    (remote.createdAt == lastSeenAt && (lastSeenId.isEmpty() || remoteId < lastSeenId))
+                if (beats) {
+                    val remoteList = Blossom.parseServerListEvent(remote, Blossom.UrlOptions(allowLoopbackBlossom)) ?: emptyList()
+                    val localWins = dirty && updatedAtMs / 1000 >= remote.createdAt
+                    if (localWins) {
+                        lastSeenAt = remote.createdAt
+                        lastSeenId = remoteId
+                        val pendingRaw = settingString(mediaListPendingEventKey) ?: ""
+                        if (pendingRaw.isNotEmpty()) {
+                            val pending = NostrEvent.parse(pendingRaw)
+                            if (pending != null && pending.createdAt <= remote.createdAt) {
+                                store.setSetting(mediaListPendingEventKey, "")
+                            }
+                        }
+                    } else if (currentList.isNotEmpty() && remoteList.size < currentList.size) {
+                        // Thin list never overwrites a fuller one: keep the union in remote priority
+                        // order and mark the merged list for publication on this Sync.
+                        val merged = ArrayList<String>(remoteList)
+                        for (server in currentList) {
+                            if (!merged.contains(server)) merged.add(server)
+                        }
+                        currentList = Blossom.normalizeServerList(merged, Blossom.UrlOptions(allowLoopbackBlossom))
+                        store.setSetting(mediaServersKey, Json.stringArray(currentList))
+                        store.setSetting(mediaListDirtyKey, "1")
+                        store.setSetting(mediaListUpdatedAtKey, nowMs.toString())
+                        store.setSetting(mediaListPendingEventKey, "")
+                        dirty = true
+                        lastSeenAt = remote.createdAt
+                        lastSeenId = remoteId
+                    } else {
+                        currentList = remoteList
+                        store.setSetting(mediaServersKey, Json.stringArray(currentList))
+                        store.setSetting(mediaListDirtyKey, "0")
+                        store.setSetting(mediaListPendingEventKey, "")
+                        store.setSetting(mediaListUpdatedAtKey, (remote.createdAt * 1000).toString())
+                        dirty = false
+                        lastSeenAt = remote.createdAt
+                        lastSeenId = remoteId
+                    }
+                }
+            }
+        }
+        store.setSetting(mediaListLastSeenAtKey, lastSeenAt.toString())
+        store.setSetting(mediaListLastSeenIdKey, lastSeenId)
+        if (!dirty) return
+        if (currentList.isEmpty()) {
+            store.setSetting(mediaListDirtyKey, "0")
+            store.setSetting(mediaListPendingEventKey, "")
+            return
+        }
+        val lastPublishedAt = settingLong(mediaListLastPublishedAtKey)
+        val nowSec = nowMs / 1000
+        var pendingEvent: NostrEvent? = null
+        val pendingRaw = settingString(mediaListPendingEventKey) ?: ""
+        if (pendingRaw.isNotEmpty()) {
+            val ev = NostrEvent.parse(pendingRaw)
+            val pendingList = ev?.let { Blossom.parseServerListEvent(it, Blossom.UrlOptions(allowLoopbackBlossom)) }
+            if (ev != null && ev.kind == Blossom.KIND_SERVER_LIST && ev.pubkey == identityPubHex && ev.verify() &&
+                ev.createdAt > lastSeenAt && ev.createdAt > lastPublishedAt &&
+                pendingList != null && pendingList == currentList
+            ) {
+                pendingEvent = ev
+            }
+        }
+        if (pendingEvent == null) {
+            val createdAt = maxOf(nowSec, maxOf(lastSeenAt, lastPublishedAt) + 1)
+            val ev = try {
+                Blossom.makeSignedServerListEvent(
+                    currentList,
+                    identityPriv,
+                    identityPubHex,
+                    createdAt,
+                    Blossom.UrlOptions(allowLoopbackBlossom),
+                )
+            } catch (e: Exception) {
+                return
+            }
+            pendingEvent = ev
+            store.setSetting(mediaListPendingEventKey, ev.signedJson())
+        }
+        val event = pendingEvent
+        val eventId = event.id ?: return
+        val writeRelays = relayEntries.filter { it.write }.map { it.url }
+        if (writeRelays.isEmpty()) return
+        val eventJson = event.signedJson()
+        val publishResults = coroutineScope {
+            writeRelays.map { relay ->
+                async(Dispatchers.IO) {
+                    try {
+                        client.publish(eventJson, relay)
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
+                }
+            }.awaitAll()
+        }
+        if (publishResults.any { it }) {
+            store.setSetting(mediaListDirtyKey, "0")
+            store.setSetting(mediaListPendingEventKey, "")
+            store.setSetting(mediaListLastPublishedAtKey, event.createdAt.toString())
+            store.setSetting(mediaListLastSeenAtKey, maxOf(lastSeenAt, event.createdAt).toString())
+            store.setSetting(mediaListLastSeenIdKey, eventId)
+            store.setSetting(mediaListLastSyncedAtKey, nowMs.toString())
+        }
+    }
+
     /**
      * Fetches and reconciles the identity's NIP-65 kind-10002 relay list and publishes local
      * changes (manual edits, QR hints, discovery replacements) to the write relays.
@@ -726,6 +912,26 @@ class SyncEngine(
                     if (pending != null && pending.createdAt <= remote.createdAt) {
                         store.setSetting(relayListPendingEventKey, "")
                     }
+                } else if (relayEntries.isNotEmpty() && remoteEntries.size < relayEntries.size) {
+                    // Thin list never overwrites a fuller one: keep the union in remote priority
+                    // order and mark the merged list for publication on this Sync.
+                    val merged = ArrayList(remoteEntries)
+                    val seenKeys = HashSet<String>()
+                    for (entry in merged) seenKeys.add(RelayDirectory.normalizeRelayURL(entry.url))
+                    for (entry in relayEntries) {
+                        val key = RelayDirectory.normalizeRelayURL(entry.url)
+                        if (seenKeys.add(key)) merged.add(entry)
+                    }
+                    relayEntries = merged
+                    persistEntries(merged)
+                    pruneHealth()
+                    saveHealth()
+                    store.setSetting(relayListDirtyKey, "1")
+                    store.setSetting(relayListUpdatedAtKey, nowMs.toString())
+                    store.setSetting(relayListPendingEventKey, "")
+                    dirty = true
+                    lastSeenAt = remote.createdAt
+                    lastSeenId = remoteId
                 } else {
                     relayEntries = remoteEntries
                     persistEntries(remoteEntries)
@@ -889,6 +1095,8 @@ class SyncEngine(
         val replaced = discoverReplacementIfNeeded(client, statuses, healthNow)
         // Reconcile/advertise the shared NIP-65 relay list (includes any discovery replacement).
         syncRelayListMetadata(client, now())
+        // Reconcile/advertise the shared Blossom media server list (BUD-03 kind 10063).
+        syncMediaListMetadata(client, now())
 
         val finished = now()
         val summary = SyncSummary(
@@ -994,6 +1202,14 @@ class SyncEngine(
         const val relayListLastPublishedAtKey = "relay_list_last_published_at"
         const val relayListLastSeenAtKey = "relay_list_last_seen_at"
         const val relayListLastSeenIdKey = "relay_list_last_seen_id"
+        const val mediaServersKey = "media_servers"
+        const val mediaListDirtyKey = "media_list_dirty"
+        const val mediaListUpdatedAtKey = "media_list_updated_at"
+        const val mediaListPendingEventKey = "media_list_pending_event"
+        const val mediaListLastPublishedAtKey = "media_list_last_published_at"
+        const val mediaListLastSeenAtKey = "media_list_last_seen_at"
+        const val mediaListLastSeenIdKey = "media_list_last_seen_id"
+        const val mediaListLastSyncedAtKey = "media_list_last_synced_at"
         const val relayHealthKey = "relay_health"
         const val relayDiscoveryLastAtKey = "relay_discovery_last_at"
 

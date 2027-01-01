@@ -23,12 +23,18 @@ test("CSP, no-backend network audit, markdown XSS safety, and secret hygiene", a
   expect(cspText).toContain("object-src 'none'");
   expect(cspText).toContain("base-uri 'self'");
   expect(cspText).toContain("form-action 'none'");
-  expect(cspText).toContain("connect-src 'self' wss:");
+  expect(cspText).toContain("connect-src 'self' wss: https:");
   expect(cspText).toContain("img-src 'self' data: blob:");
+  // The E2E build adds loopback HTTP/WS origins for local relay and Blossom mocks only.
+  const e2eLoopback = "ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*";
+  expect(cspText).toContain(e2eLoopback);
+  const cspWithoutLoopback = cspText.replace(e2eLoopback, "");
+  expect(cspWithoutLoopback).not.toContain("http://");
+  expect(cspWithoutLoopback).not.toMatch(/(^|[ ;])ws:/);
   expect(cspText).toContain("manifest-src 'self'");
   expect(cspText).not.toContain("unsafe-inline");
   expect(cspText).not.toContain("unsafe-eval");
-  expect(cspText).not.toMatch(/https?:\/\//);
+  expect(cspWithoutLoopback).not.toMatch(/https?:\/\//);
   expect(cspText).not.toMatch(/(^|[ ;])'unsafe-/);
 
   await createIdentity(page, staticServer.url);

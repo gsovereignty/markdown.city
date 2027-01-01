@@ -26,6 +26,23 @@ public final class AppModel: ObservableObject {
     @Published public var pendingCount: Int = 0
     @Published public var showSyncDetails: Bool = false
     @Published public var showHistory: Bool = false
+    @Published public var showPublishConfirm: Bool = false
+    @Published public var publishingPublicNote: Bool = false
+    @Published public var publishRetryingFailed: Bool = false
+    @Published public var publishResult: PublicDocument.PublishResult? = nil
+    @Published public var showPublishResult: Bool = false
+    @Published public var showPublishBlocked: Bool = false
+    @Published public var publishSummary: String = ""
+    @Published public var publishCoverImage: String = ""
+    @Published public var publishLanguage: String = ""
+    @Published public var publishState: PublicDocument.PublishState? = nil
+    @Published public var publishProgressRows: [PublishProgressRow] = []
+    @Published public var mediaServers: [String] = []
+    @Published public var mediaServersDraft: [String] = []
+    @Published public var mediaServerInput: String = ""
+    @Published public var mediaListDirty: Bool = false
+    @Published public var mediaLastSyncedAt: Int64? = nil
+    @Published public var uploadingImage: Bool = false
     @Published public var historyVersions: [NoteVersion] = []
     @Published public var historyEntries: [NoteHistoryEntry] = []
     /// Note whose history is open (may be a deleted note opened from Deleted notes).
@@ -66,17 +83,31 @@ public final class AppModel: ObservableObject {
         case newNote
     }
     private var pendingAction: PendingAction?
+    private var publishingNoteId: String?
     /// Values of the note as last loaded/saved; dirty tracking compares the editor against this
     /// baseline so a remote update won while the draft is clean can be reloaded.
     private var loadedTitle = ""
     private var loadedBody = ""
     private var loadedTags = ""
+    public var publicPublishTransport: RelayTransport?
+    public var blossomHTTP: Blossom.HTTPClient
+    public var nowMs: () -> Int64
 
-    public init(dbPath: String, clipboard: @escaping (String) -> Void = { _ in }) throws {
+    public init(
+        dbPath: String,
+        clipboard: @escaping (String) -> Void = { _ in },
+        publicPublishTransport: RelayTransport? = nil,
+        blossomHTTP: Blossom.HTTPClient? = nil,
+        nowMs: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        allowLoopbackBlossom: Bool = false
+    ) throws {
         self.clipboard = clipboard
+        self.publicPublishTransport = publicPublishTransport
+        self.blossomHTTP = blossomHTTP ?? Blossom.URLSessionHTTPClient()
+        self.nowMs = nowMs
         store = try SQLiteStore(path: dbPath)
         let priv = try SyncEngine.loadOrCreateIdentity(store: store)
-        engine = try SyncEngine(store: store, identityPriv: priv)
+        engine = try SyncEngine(store: store, identityPriv: priv, allowLoopbackBlossom: allowLoopbackBlossom)
         relaysText = engine.relayText
         identityNsec = engine.nsec
         metaSharingEnabled = engine.metaSharingEnabled
@@ -110,6 +141,18 @@ public final class AppModel: ObservableObject {
         reconcileSelection()
         refreshSelectedMeta()
         refreshClientRoster()
+        refreshMediaSettings()
+    }
+
+    private func refreshMediaSettings() {
+        let previous = mediaServers
+        let saved = engine.readMediaServers()
+        mediaServers = saved
+        mediaListDirty = engine.mediaListDirty
+        mediaLastSyncedAt = engine.mediaLastSyncedAt
+        if mediaServersDraft == previous || mediaServersDraft.isEmpty {
+            mediaServersDraft = saved
+        }
     }
 
     /// Recomputes the mc3 roster/readiness/caught-up view and persisted sharing flag.
@@ -282,6 +325,569 @@ public final class AppModel: ObservableObject {
         } catch {
             statusMessage = "Delete failed: \(error.localizedDescription)"
         }
+    }
+
+    // MARK: public document publishing (NIP-23, signed with the app identity key)
+
+    /// Write relays targeted by a public publish (the app's configured outbox relays).
+    public var publishWriteRelays: [String] {
+        engine.relayEntries.filter { $0.write }.map { $0.url }
+    }
+
+    public var publishBusyMessage: String {
+        publishRetryingFailed
+            ? "Retrying failed destinations with the same signed event…"
+            : "Publishing to \(publishWriteRelays.count) relay(s)…"
+    }
+
+    /// Asks to publish the selected note publicly. Dirty drafts must be saved first.
+    public func requestPublishPublic() {
+        guard let id = selectedId, let note = try? store.getNote(id), !note.deleted else {
+            statusMessage = "This note can't be published."
+            return
+        }
+        _ = note
+        if isDirty {
+            statusMessage = "Save your changes before publishing."
+            showPublishBlocked = true
+            return
+        }
+        let metadata = getPublishMetadata(noteId: id)
+        publishSummary = metadata.summary
+        publishCoverImage = metadata.image
+        publishLanguage = metadata.language
+        publishState = getPublishState(noteId: id)
+        publishProgressRows = []
+        showPublishConfirm = true
+    }
+
+    public func cancelPublishPublic() {
+        showPublishConfirm = false
+    }
+
+    public func confirmPublishPublic() {
+        guard let id = selectedId else {
+            showPublishConfirm = false
+            return
+        }
+        do {
+            let metadata = try setPublishMetadata(
+                noteId: id,
+                input: PublicDocument.PublishMetadataInput(
+                    summary: publishSummary,
+                    image: publishCoverImage,
+                    language: publishLanguage
+                )
+            )
+            publishSummary = metadata.summary
+            publishCoverImage = metadata.image
+            publishLanguage = metadata.language
+        } catch {
+            let msg = (error as? PublicDocument.PublishError)?.message ?? error.localizedDescription
+            statusMessage = msg
+            return
+        }
+        showPublishConfirm = false
+        startPublishPublic(noteId: id)
+    }
+
+    /// Retries the last publish attempt from the result sheet.
+    public func retryPublishPublic() {
+        guard !publishingPublicNote else { return }
+        guard let id = publishingNoteId ?? selectedId else { return }
+        startPublishPublic(noteId: id)
+    }
+
+    private func startPublishPublic(noteId: String) {
+        guard !publishingPublicNote else { return }
+        guard let note = try? store.getNote(noteId), !note.deleted else {
+            let result = PublicDocument.PublishResult.failure(
+                code: .invalidNote,
+                message: "This note was deleted or is no longer available."
+            )
+            publishResult = result
+            showPublishResult = true
+            statusMessage = result.message
+            return
+        }
+        let metadata = getPublishMetadata(noteId: noteId)
+        publishingNoteId = noteId
+        publishingPublicNote = true
+        publishRetryingFailed = false
+        showPublishResult = false
+        publishResult = nil
+        publishProgressRows = []
+        statusMessage = "Publishing publicly…"
+        let identityPriv = engine.identityPriv
+        let relays = publishWriteRelays
+        let mediaServers = engine.readMediaServers()
+        let transport = publicPublishTransport ?? RelayClient()
+        let http = blossomHTTP
+        let nowValue = self.nowMs()
+        let allowLoopback = engine.allowLoopbackBlossom
+        let metadataInput = PublicDocument.PublishMetadataInput(
+            summary: metadata.summary,
+            image: metadata.image,
+            language: metadata.language
+        )
+        let onProgress: PublicDocument.PublishProgressHandler = { [weak self] progress in
+            Task { @MainActor [weak self] in self?.applyPublishProgress(progress) }
+        }
+        Task {
+            let result = await PublicDocument.publish(
+                note: note,
+                identityPriv: identityPriv,
+                writeRelays: relays,
+                transport: transport,
+                nowMs: nowValue,
+                metadata: metadataInput,
+                mediaServers: mediaServers,
+                http: http,
+                allowLoopback: allowLoopback,
+                onProgress: onProgress
+            )
+            self.publishingPublicNote = false
+            self.publishRetryingFailed = false
+            self.publishResult = result
+            self.showPublishResult = true
+            if result.ok {
+                self.savePublishState(
+                    noteId: noteId,
+                    title: note.title,
+                    body: note.body,
+                    tags: note.tags,
+                    metadata: metadata,
+                    result: result
+                )
+                self.publishState = self.getPublishState(noteId: noteId)
+                if result.unchanged {
+                    self.statusMessage = "Already published — no changes."
+                } else if result.relays.contains(where: { !$0.ok }) || result.media.contains(where: { !$0.ok }) {
+                    self.statusMessage = "Published publicly, but some destinations missed it."
+                } else {
+                    self.statusMessage = "Published publicly — copy the share link."
+                }
+            } else {
+                self.statusMessage = result.message
+            }
+        }
+    }
+
+    /// Retries only the failed relay destinations of a successful publish with the exact same event.
+    public func retryFailedPublishRelays() {
+        guard !publishingPublicNote else { return }
+        guard let result = publishResult, result.ok, !result.unchanged,
+              result.relays.contains(where: { !$0.ok }) || result.media.contains(where: { !$0.ok }) else { return }
+        guard let noteId = publishingNoteId ?? selectedId else { return }
+        publishingPublicNote = true
+        publishRetryingFailed = true
+        statusMessage = "Retrying failed destinations…"
+        let transport = publicPublishTransport ?? RelayClient()
+        let http = blossomHTTP
+        let eventJson = result.eventJson
+        let previous = result.relays
+        let previousMedia = result.media
+        let expectedD = result.d
+        let identityPriv = engine.identityPriv
+        let allowLoopback = engine.allowLoopbackBlossom
+        let onProgress: PublicDocument.PublishProgressHandler = { [weak self] progress in
+            Task { @MainActor [weak self] in self?.applyPublishProgress(progress) }
+        }
+        Task {
+            let next = await PublicDocument.retry(
+                eventJson: eventJson,
+                previousRelays: previous,
+                transport: transport,
+                expectedPubkey: self.engine.identityPubHex,
+                expectedD: expectedD,
+                previousMedia: previousMedia,
+                identityPriv: identityPriv,
+                http: http,
+                allowLoopback: allowLoopback,
+                onProgress: onProgress
+            )
+            self.publishingPublicNote = false
+            self.publishRetryingFailed = false
+            self.publishResult = next
+            self.showPublishResult = true
+            if next.ok {
+                let metadata = self.getPublishMetadata(noteId: noteId)
+                if let note = try? self.store.getNote(noteId), !note.deleted {
+                    self.savePublishState(
+                        noteId: noteId,
+                        title: note.title,
+                        body: note.body,
+                        tags: note.tags,
+                        metadata: metadata,
+                        result: next
+                    )
+                } else if let existing = self.getPublishState(noteId: noteId) ?? self.publishState {
+                    self.savePublishState(
+                        noteId: noteId,
+                        title: existing.title,
+                        body: existing.body,
+                        tags: existing.tags,
+                        metadata: existing.metadata,
+                        result: next
+                    )
+                }
+                self.publishState = self.getPublishState(noteId: noteId)
+                let remainingRelays = next.relays.filter { !$0.ok }.count
+                let remainingMedia = next.media.filter { !$0.ok }.count
+                if remainingRelays == 0 && remainingMedia == 0 {
+                    self.statusMessage = "All relay and media destinations received this document."
+                } else {
+                    var parts: [String] = []
+                    if remainingRelays > 0 { parts.append("\(remainingRelays) relay(s)") }
+                    if remainingMedia > 0 { parts.append("\(remainingMedia) media gap(s)") }
+                    self.statusMessage = "Still missing " + parts.joined(separator: " and ") + "."
+                }
+            } else {
+                self.statusMessage = next.message
+            }
+        }
+    }
+
+    public func closePublishResult() {
+        guard !publishingPublicNote else { return }
+        showPublishResult = false
+        publishResult = nil
+        publishProgressRows = []
+    }
+
+    public func copyPublishShareLink() {
+        guard let result = publishResult, result.ok, !result.shareURL.isEmpty else { return }
+        copyToPasteboard(result.shareURL, confirmation: "Share link copied to clipboard.")
+    }
+
+    // MARK: publish metadata / state / confirmation helpers
+
+    public var publishTargetNote: Note? {
+        guard let id = selectedId else { return nil }
+        guard let note = try? store.getNote(id), !note.deleted else { return nil }
+        return note
+    }
+
+    public var publishMetadataError: String {
+        do {
+            _ = try PublicDocument.normalizeMetadata(
+                PublicDocument.PublishMetadataInput(
+                    summary: publishSummary,
+                    image: publishCoverImage,
+                    language: publishLanguage
+                ),
+                allowLoopback: engine.allowLoopbackBlossom
+            )
+            return ""
+        } catch {
+            return (error as? PublicDocument.PublishError)?.message ?? error.localizedDescription
+        }
+    }
+
+    public var publishComparison: PublicDocument.PublishedDiffSummary? {
+        guard let state = publishState, let note = publishTargetNote else { return nil }
+        return try? PublicDocument.comparePublishedState(
+            state: state,
+            note: note,
+            metadataInput: PublicDocument.PublishMetadataInput(
+                summary: publishSummary,
+                image: publishCoverImage,
+                language: publishLanguage
+            ),
+            allowLoopback: engine.allowLoopbackBlossom
+        )
+    }
+
+    public var publishImageReferences: Blossom.ExtractedImageReferences {
+        let body = publishTargetNote?.body ?? draftBody
+        let cover = publishCoverImage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Blossom.extractImageReferences(body: body, extraUrls: cover.isEmpty ? [] : [cover])
+    }
+
+    public var publishStateShareURL: String? {
+        guard let state = publishState, !state.naddr.isEmpty else { return nil }
+        return PublicDocument.shareURL(naddr: state.naddr)
+    }
+
+    public var publishConfirmMessage: String {
+        let title = MarkdownNoteTitle.displayTitle(body: draftBody, storedTitle: draftTitle)
+        let relays = publishWriteRelays
+        let relaysText = relays.isEmpty
+            ? "No write relays are configured; add one in Settings before publishing."
+            : "Write relays: " + relays.joined(separator: ", ")
+        var msg = "Publishing “\(title)” makes its title, body, and tags public to anyone who has the link or queries public relays. It will be signed with this app's identity key \(engine.npub). \(relaysText) Public posts can be copied and cached by relays; deleting the note in Markdown City does not remove published copies."
+        let refs = publishImageReferences
+        if !refs.blossom.isEmpty {
+            if mediaServers.isEmpty {
+                msg += " No Blossom media servers are configured; images are not mirrored."
+            } else {
+                msg += " Media will be copied to: " + mediaServers.joined(separator: ", ") + "."
+            }
+        }
+        if !refs.nonBlossom.isEmpty {
+            msg += " These images are not Blossom hash-addressed and will not be uploaded or mirrored: " + refs.nonBlossom.joined(separator: ", ") + "."
+        }
+        return msg
+    }
+
+    public func getPublishMetadata(noteId: String) -> PublicDocument.PublishMetadata {
+        guard let raw = try? store.getSetting("publish_meta:" + noteId),
+              let data = raw.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(PublicDocument.PublishMetadata.self, from: data) else {
+            return .empty
+        }
+        let input = PublicDocument.PublishMetadataInput(
+            summary: parsed.summary,
+            image: parsed.image,
+            language: parsed.language
+        )
+        return (try? PublicDocument.normalizeMetadata(input, allowLoopback: engine.allowLoopbackBlossom)) ?? .empty
+    }
+
+    @discardableResult
+    public func setPublishMetadata(noteId: String, input: PublicDocument.PublishMetadataInput) throws -> PublicDocument.PublishMetadata {
+        let metadata = try PublicDocument.normalizeMetadata(input, allowLoopback: engine.allowLoopbackBlossom)
+        let data = try JSONEncoder().encode(metadata)
+        try store.setSetting("publish_meta:" + noteId, String(decoding: data, as: UTF8.self))
+        return metadata
+    }
+
+    public func getPublishState(noteId: String) -> PublicDocument.PublishState? {
+        guard let raw = try? store.getSetting("publish_state:" + noteId),
+              let data = raw.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(PublicDocument.PublishState.self, from: data),
+              !parsed.eventId.isEmpty, !parsed.naddr.isEmpty else { return nil }
+        return parsed
+    }
+
+    private func savePublishState(
+        noteId: String,
+        title: String,
+        body: String,
+        tags: [String],
+        metadata: PublicDocument.PublishMetadata,
+        result: PublicDocument.PublishResult
+    ) {
+        guard result.ok else { return }
+        let state = PublicDocument.PublishState(
+            eventId: result.eventId,
+            d: result.d,
+            createdAt: result.createdAt,
+            publishedAt: result.publishedAt,
+            naddr: result.naddr,
+            relayHints: result.relayHints,
+            relays: result.relays,
+            media: result.media,
+            eventJson: result.eventJson,
+            title: title,
+            body: body,
+            tags: tags,
+            metadata: metadata,
+            publishedLocallyAt: self.nowMs()
+        )
+        do {
+            let data = try JSONEncoder().encode(state)
+            try store.setSetting("publish_state:" + noteId, String(decoding: data, as: UTF8.self))
+        } catch {
+            statusMessage = "Publish state save failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Loads the last published body/tags into the editable draft without saving.
+    public func loadPublishedVersionIntoDraft() {
+        guard let id = selectedId,
+              let note = try? store.getNote(id), !note.deleted,
+              let state = publishState ?? getPublishState(noteId: id) else {
+            statusMessage = "No published version is available."
+            return
+        }
+        publishState = state
+        draftBody = state.body
+        draftTags = state.tags.joined(separator: ", ")
+        let derived = MarkdownNoteTitle.derive(from: state.body)
+        draftTitle = derived.isEmpty ? state.title : derived
+        showPublishConfirm = false
+        showPublishResult = false
+        readingMode = false
+        statusMessage = "Loaded published version into the editor (not saved)."
+    }
+
+    private func applyPublishProgress(_ progress: PublicDocument.PublishProgress) {
+        switch progress {
+        case .lookupDone:
+            break
+        case .relay(let relay, let status, let error):
+            updatePublishProgressRow(
+                id: "relay:" + relay,
+                label: relay,
+                status: mapPublishStatus(status),
+                error: status == .error ? error : nil
+            )
+        case .media(let server, let sha256, let status, _, let error):
+            updatePublishProgressRow(
+                id: "media:" + server + ":" + sha256,
+                label: server + " · " + String(sha256.prefix(12)),
+                status: mapPublishStatus(status),
+                error: status == .error ? error : nil
+            )
+        }
+    }
+
+    private func mapPublishStatus(_ status: PublicDocument.PublishStageStatus) -> PublishProgressRow.Status {
+        switch status {
+        case .start: return .pending
+        case .ok: return .ok
+        case .error: return .error
+        }
+    }
+
+    private func updatePublishProgressRow(id: String, label: String, status: PublishProgressRow.Status, error: String?) {
+        let row = PublishProgressRow(id: id, label: label, status: status, error: error)
+        if let index = publishProgressRows.firstIndex(where: { $0.id == id }) {
+            publishProgressRows[index] = row
+        } else {
+            publishProgressRows.append(row)
+        }
+    }
+
+    // MARK: Blossom media servers and editor image upload
+
+    @discardableResult
+    public func addMediaServerFromInput() -> Bool {
+        let trimmed = mediaServerInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return false }
+        guard let normalized = Blossom.normalizeServerURL(trimmed, allowLoopback: engine.allowLoopbackBlossom) else {
+            let msg = "Invalid Blossom server URL: \(trimmed). Use a secure HTTPS server address (plain HTTP is only accepted for loopback local testing)."
+            settingsMessage = msg
+            statusMessage = msg
+            return false
+        }
+        if mediaServersDraft.contains(normalized) {
+            mediaServerInput = ""
+            return true
+        }
+        if mediaServersDraft.count >= Blossom.maxServers {
+            let msg = "At most 16 Blossom media servers are supported."
+            settingsMessage = msg
+            statusMessage = msg
+            return false
+        }
+        mediaServersDraft.append(normalized)
+        mediaServerInput = ""
+        settingsMessage = ""
+        return true
+    }
+
+    public func removeMediaServer(at index: Int) {
+        guard mediaServersDraft.indices.contains(index) else { return }
+        mediaServersDraft.remove(at: index)
+    }
+
+    public func moveMediaServer(from index: Int, to destination: Int) {
+        guard mediaServersDraft.indices.contains(index) else { return }
+        guard destination >= 0 && destination < mediaServersDraft.count else { return }
+        if index == destination { return }
+        let item = mediaServersDraft.remove(at: index)
+        mediaServersDraft.insert(item, at: destination)
+    }
+
+    public func saveMediaServers() {
+        do {
+            let cleaned = try engine.setMediaServers(mediaServersDraft)
+            mediaServers = cleaned
+            mediaServersDraft = cleaned
+            mediaListDirty = engine.mediaListDirty
+            mediaLastSyncedAt = engine.mediaLastSyncedAt
+            let msg = cleaned.isEmpty ? "Media servers cleared." : "Media servers saved (\(cleaned.count))"
+            settingsMessage = msg
+            statusMessage = msg
+        } catch {
+            let msg = "Media server update failed: \(error.localizedDescription)"
+            settingsMessage = msg
+            statusMessage = msg
+        }
+    }
+
+    private func imageAltText(_ filename: String?) -> String {
+        guard let filename = filename else { return "image" }
+        let base = (filename as NSString).lastPathComponent
+        let stem = (base as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        return stem.isEmpty ? "image" : stem
+    }
+
+    private func insertImageMarkdown(url: String, alt: String) {
+        let safeAlt = alt
+            .replacingOccurrences(of: "[", with: "")
+            .replacingOccurrences(of: "]", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = safeAlt.isEmpty ? "image" : safeAlt
+        let markdown = "![\(label)](\(url))"
+        if draftBody.isEmpty {
+            draftBody = markdown
+        } else if draftBody.hasSuffix("\n") {
+            draftBody += markdown
+        } else {
+            draftBody += "\n\n" + markdown
+        }
+    }
+
+    /// Validates image bytes, uploads to the first working configured Blossom server, and inserts Markdown.
+    @discardableResult
+    public func uploadEditorImage(bytes: [UInt8], mime: String, filename: String? = nil) async -> Bool {
+        guard !uploadingImage else { return false }
+        guard let detected = Blossom.detectImageMime(bytes), let declared = Blossom.normalizeImageMime(mime), declared == detected else {
+            let msg = "The file content is not a supported image (PNG, JPEG, WebP, GIF, or AVIF)."
+            statusMessage = msg
+            return false
+        }
+        let servers = engine.readMediaServers()
+        if servers.isEmpty {
+            let msg = "No Blossom media servers are configured. Add an HTTPS Blossom server in Settings before uploading images."
+            statusMessage = msg
+            settingsMessage = msg
+            return false
+        }
+        uploadingImage = true
+        defer { uploadingImage = false }
+        let priv = engine.identityPriv
+        var errors: [String] = []
+        for server in servers {
+            do {
+                let descriptor = try await Blossom.uploadImageToServer(
+                    serverRaw: server,
+                    bytes: bytes,
+                    declaredMime: detected,
+                    identityPriv: priv,
+                    http: blossomHTTP,
+                    options: Blossom.RequestOptions(
+                        allowLoopback: engine.allowLoopbackBlossom,
+                        nowSec: self.nowMs() / 1000
+                    )
+                )
+                insertImageMarkdown(url: descriptor.url, alt: imageAltText(filename))
+                statusMessage = "Image uploaded to \(server) — inserted into draft."
+                return true
+            } catch {
+                let message = (error as? Blossom.BlossomError)?.message ?? error.localizedDescription
+                errors.append(server + ": " + message)
+            }
+        }
+        let label = filename.map { " " + $0 } ?? ""
+        let msg = "Could not upload the image" + label + " to any configured Blossom server (" + errors.joined(separator: "; ") + ")."
+        statusMessage = msg
+        settingsMessage = msg
+        return false
+    }
+
+    /// Convenience wrapper for file/paste/drop data: detects the MIME from magic bytes first.
+    @discardableResult
+    public func uploadEditorImage(data: [UInt8], filename: String? = nil) async -> Bool {
+        guard let mime = Blossom.detectImageMime(data) else {
+            let msg = "The file content is not a supported image (PNG, JPEG, WebP, GIF, or AVIF)."
+            statusMessage = msg
+            return false
+        }
+        return await uploadEditorImage(bytes: data, mime: mime, filename: filename)
     }
 
     /// Opens the saved-version history for the currently selected note, newest first.
@@ -489,7 +1095,16 @@ public final class AppModel: ObservableObject {
 
     public func openSettings() {
         settingsMessage = ""
+        reloadMediaServersDraft()
         showSettings = true
+    }
+
+    public func reloadMediaServersDraft() {
+        mediaServers = engine.readMediaServers()
+        mediaServersDraft = mediaServers
+        mediaServerInput = ""
+        mediaListDirty = engine.mediaListDirty
+        mediaLastSyncedAt = engine.mediaLastSyncedAt
     }
 
     /// Toggles the Note Summary Sidecar publication gate (default off; enabling requires the computed Device Roster Record gate).

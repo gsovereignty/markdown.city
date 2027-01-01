@@ -281,6 +281,37 @@ final class RelayDiscoveryTests: XCTestCase {
         XCTAssertFalse(engine.relayListDirty)
     }
 
+    func testNip65ThinRemoteListMergesLocalsAndRepublishes() async throws {
+        let dir = try tmpDir("nip65-thin")
+        let identity = SyncEngine.newIdentity()
+        let clock = TestClock(1_766_700_000_000)
+        let engine = try SyncEngine(store: try SQLiteStore(path: dir + "/s.sqlite"), identityPriv: identity, now: { clock.now })
+        let local = [
+            RelayEntry(url: "wss://local1.example"),
+            RelayEntry(url: "wss://local2.example"),
+            RelayEntry(url: "wss://local3.example"),
+            RelayEntry(url: "wss://local4.example"),
+        ]
+        try engine.setRelayEntries(local)
+        let net = TestRelayNetwork()
+        _ = await engine.sync(client: net)
+        let firstEvent = try XCTUnwrap(net.published("wss://local1.example", kind: 10002).compactMap { NostrEvent.parse(json: $0) }.first)
+        let thin = try Nip65RelayList.makeSignedEvent(
+            entries: [RelayEntry(url: "wss://remote.example")],
+            identityPriv: identity,
+            identityPubHex: engine.identityPubHex,
+            createdAt: firstEvent.createdAt + 100
+        )
+        net.seed([thin], on: local.map { $0.url })
+        _ = await engine.sync(client: net)
+        let expected = ["wss://remote.example", "wss://local1.example", "wss://local2.example", "wss://local3.example", "wss://local4.example"]
+        XCTAssertEqual(engine.relayURLs, expected)
+        XCTAssertFalse(engine.relayListDirty)
+        let merged = try XCTUnwrap(net.published("wss://remote.example", kind: 10002).compactMap { NostrEvent.parse(json: $0) }.max { $0.createdAt < $1.createdAt })
+        XCTAssertEqual(merged.tags, expected.map { ["r", $0] })
+        XCTAssertEqual(merged.createdAt, thin.createdAt + 1)
+    }
+
     func testRemoteTamperedRelayListIsIgnored() async throws {
         let dir = try tmpDir("nip65-tamper")
         let identity = SyncEngine.newIdentity()

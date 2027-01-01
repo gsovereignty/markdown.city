@@ -422,6 +422,9 @@ export function App() {
                 noteId={route.id}
                 note={routeNote}
                 meta={routeMeta}
+                identityNpub={snapshot.npub}
+                writeRelays={snapshot.relayEntries.filter((entry) => entry.write).map((entry) => entry.url)}
+                mediaServers={snapshot.mediaServers}
                 startInEdit={startEditId === route.id}
                 onBack={() => go({ kind: "list" })}
                 onOpenNote={handleOpenNote}

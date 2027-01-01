@@ -3,7 +3,8 @@
 // Usage: node relay/relay.js [--port 7777] [--capture /path/events.jsonl]
 // Stores events in memory, validates id + schnorr signature (via nostr-tools), supports
 // EVENT/REQ/EOSE/CLOSE/OK and filters on kinds, authors, ids, #<tag>, since, until, limit.
-// Accepts the event kinds clients publish: kind-1059 NIP-59 wraps and public kind-10002 NIP-65 relay lists.
+// Accepts the event kinds clients publish: kind-0 profiles, kind-1059 NIP-59 wraps,
+// kind-10002 NIP-65 relay lists, kind-30023 NIP-23 public documents, and kind-5 NIP-09 deletion requests.
 import { createRequire } from 'node:module';
 import { WebSocketServer } from 'ws';
 import { appendFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -64,7 +65,8 @@ wss.on('connection', (ws) => {
     if (type === 'EVENT') {
       const ev = msg[1];
       try {
-        if (!ev || (ev.kind !== 1059 && ev.kind !== 10002) || typeof ev.id !== 'string' || typeof ev.sig !== 'string') {
+        const acceptedKinds = [0, 1059, 10002, 10063, 30023, 31989, 31990, 5];
+        if (!ev || !acceptedKinds.includes(ev.kind) || typeof ev.id !== 'string' || typeof ev.sig !== 'string') {
           ws.send(JSON.stringify(['OK', ev && ev.id, false, 'invalid: bad event']));
           return;
         }
