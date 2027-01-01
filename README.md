@@ -1,6 +1,6 @@
 # Markdown City
 
-Local-first markdown notes for **Android** (Kotlin + Jetpack Compose, SQLite), **macOS** (Swift + SwiftUI, SQLite) and **iOS** (Swift + SwiftUI, SQLite), synced between devices as **encrypted Nostr CRUD events** (NIP-44 v2 inside NIP-59 gift wraps): **Note Operations**, **Note Summary Sidecars** and **Device Roster Records** over the same encrypted path (wire ids `mc1`, `mc2`, `mc3`; terminology in [docs/AGENT_TOOLING_SPEC.md](docs/AGENT_TOOLING_SPEC.md) §2.1).
+Local-first markdown notes for **Android** (Kotlin + Jetpack Compose, SQLite), **macOS** (Swift + SwiftUI, SQLite), **iOS** (Swift + SwiftUI, SQLite) and **Web** (installable React + TypeScript PWA at https://markdown.city/), synced between devices as **encrypted Nostr CRUD events** (NIP-44 v2 inside NIP-59 gift wraps): **Note Operations**, **Note Summary Sidecars** and **Device Roster Records** over the same encrypted path (wire ids `mc1`, `mc2`, `mc3`; terminology in [docs/AGENT_TOOLING_SPEC.md](docs/AGENT_TOOLING_SPEC.md) §2.1).
 
 One person, two devices, one shared identity keypair: generate on first run, export/import `nsec` in Settings, and every note operation is encrypted end-to-end before it reaches a relay.
 
@@ -12,6 +12,7 @@ One person, two devices, one shared identity keypair: generate on first run, exp
 | macOS app bundle | `/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.app` | **Agent tooling rebuild (2027-01-01):** binary 4,255,456 bytes; SHA-256 `5d629fb46ec45c59173714a5f702ba1391c6fca61f5fb3598367fd53610a04cb`; embedded git commit `a51be87150ff41a370ee1467ca6cd9cf9ec7a634`; ad-hoc signed (`codesign --verify --deep --strict` valid); bundle id `city.markdown.MarkdownCity`; macOS 13+; includes `--cli agent-write` Writer |
 | macOS DMG | `/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.dmg` | **Agent tooling rebuild (2027-01-01):** 3,232,727 bytes; SHA-256 `b5eef8b2e068b19842c4ec1c7f5035ef047f229062fdc028fecdb2c3100f8847`; `hdiutil verify` valid |
 | iOS Simulator app bundle | `/Volumes/SSD/git/markdown.city/dist/ios/MarkdownCity.app` | **Agent tooling rebuild (2027-01-01):** unsigned Debug simulator build (`CODE_SIGNING_ALLOWED=NO`), 7.6 MB; main executable SHA-256 `3c3cea9f3b8a3d75b917bf53749e05b3b39d591704e2c5ea659fa147ec83db43`, `MarkdownCity.debug.dylib` SHA-256 `a58459b2220e87e8a76c1879f095cbdf381ac6f5e573fd4c714408ad1bb46961` (embedded git commit `a51be87150ff41a370ee1467ca6cd9cf9ec7a634`); bundle id `city.markdown.ios`; display name "Markdown City"; iOS 17.0+ universal iPhone/iPad; `NSCameraUsageDescription` present. A signed Debug device build (Team `VK6NTMV4U5`) was built and installed on Gareth's iPhone on 2026-12-29 for the previous feature build; archive/IPA/App Store signing not done |
+| Web app (GitHub Pages) | `https://markdown.city/` | **Published 2027-01-01:** production PWA built from `web/` at commit `e5a9f65` by the CI `pages` job; GitHub Pages source is GitHub Actions with custom domain `markdown.city` (Let's Encrypt certificate covers `markdown.city` + `www.markdown.city`, HTTPS enforced; HTTP and `www` 301 to the apex). Verification in `REPORT.md` §11 |
 | Normative wire spec | `/Volumes/SSD/git/markdown.city/docs/SYNC_SPEC.md` | event kinds, tags, ciphertext format, conflict order, relay protocol, visible metadata, Note Summary Sidecar / Device Roster Record dispatch |
 | Client-state + gate spec | `/Volumes/SSD/git/markdown.city/docs/CLIENT_STATE_SPEC.md` | Device Roster Record canonical JSON, validation, merge, build metadata, publish cadence, readiness/caught-up gate, repair migration, UI ids |
 | Note Summary Sidecar spec | `/Volumes/SSD/git/markdown.city/docs/MC2_SIDECAR_SPEC.md` | Note Summary Sidecar content/merge and computed Device Roster Record sharing gate (§7.1); legacy filename |
@@ -37,6 +38,7 @@ The QR onboarding + dynamic relay discovery work lives on branch `feature/qr-rel
 - **Relays (inbox/outbox + dynamic discovery)**: defaults are 10 multi-round-tested public relays — `wss://nostr.middling.mydns.jp`, `wss://relay.ditto.pub`, `wss://relay.coinos.io`, `wss://nostr.data.haus`, `wss://relay.satlantis.io`, `wss://relay.ru.ac.th`, `wss://relay.carlismo.mx`, `wss://nostr.hifish.org`, `wss://relay.grunq.com`, `wss://relay.notoshi.win` (selection in `evidence/relays/SELECTION.md`); editable in all apps as one entry per line with optional NIP-65 roles (`URL` = both, `URL read` = inbox, `URL write` = outbox; at least one write relay required). Pending wraps and signed NIP-65 kind-10002 relay-list metadata publish to write/outbox relays; wraps and kind-10002 fetch from all configured entries; the newest valid kind-10002 is adopted across devices unless a newer local edit (including QR hints or discovery replacements) is dirty and wins; pending metadata retries across syncs. Relay reliability uses persisted health hysteresis (only counted when a healthy quorum exists; >=3 failures spanning >=1h before a relay is eligible), then queries healthy peers for NIP-66 kind-30166 events (`#N=59`), requires a verified fresh public clearnet `wss://` relay with `N` tags 59+1, no positive `R` restriction, >=2 distinct monitors, live-probes both the old relay and the candidate, replaces at most one relay per sync while preserving its roles, and keeps the old relay when no verified candidate is available (1h cooldown). Each sync dedupes by event id, keeps unacknowledged wraps pending and republishes the identical signed wrap on the next sync (spec §6), reports per-relay status and any replaced relay, and degrades gracefully when a relay fails.
 - **Explicit sync**: Sync in the macOS toolbar, Android note list/editor (draft-safe), iOS list toolbar/footer Retry + Sync details / `--cli sync`; explicit on-demand only (no background timer), runs off the UI thread and never blocks local edits. The iOS app is reader-first (existing notes open in Reading, new notes in Edit) with the same markdown blocks/GFM tables, tags, dirty guard, note history viewer, settings and sync-details screens as macOS.
 - **Device Roster Record + readiness gate**: each device publishes an encrypted **Device Roster Record** (wire id `mc3`; platform, build version/version code/full git commit/build type, capabilities, monotonically increasing `seq`, last synced time and per-author operation frontier) after a successful sync when first published, build/capabilities changed, its own frontier advanced or >24h heartbeat, never after a failed sync. Settings shows a **Devices** roster (standard and e-ink Android, macOS, iOS) with each known device's short id, platform, app version + short git hash, capabilities, last synced time and stale/caught-up/blocked indicators plus a **Forget device** action (local exclusion; own device cannot be forgotten). The **Note Summary Sidecar** sharing toggle (`share_meta`, default off) is gated by the computed readiness rule: every known non-forgotten device must have a valid record, the required capability (`mc2`, Note Summary Sidecar support) and a frontier caught up to the account frontier, evaluated after a fresh sync; otherwise blockers are listed and Note Summary Sidecar publishing re-checks the gate and refuses to publish. Unknown-`v` wraps are deferred (not marked processed) and a one-time `client_state_rescan_v1` migration recovers Device Roster Record wraps skipped by older builds. Spec: `docs/CLIENT_STATE_SPEC.md`.
+- **Web app (installable PWA)**: static React + TypeScript PWA in `web/` with local-first IndexedDB storage in a dedicated Worker, encrypted Nostr sync (same Note Operations/sidecars/Device Roster Record wire format as native), Markdown reading/editing, history, QR sign-in/account sharing, passphrase vault, encrypted backup, themes, offline shell and install prompt, under a strict CSP. Published at https://markdown.city/; see `web/README.md` for its architecture, security model and limitations.
 
 ## Repository layout
 
@@ -55,6 +57,8 @@ relay/capture/             raw relay JSONL captures (relay-events*.jsonl, ux-aud
 android/                   Kotlin + Compose app (core + UI + JVM tests + instrumentation tests)
 macos/                     SwiftPM package: MarkdownCityCore (shared Apple core: crypto/store/sync/AppModel/parser) + MarkdownCity (macOS SwiftUI app + CLI); vendored libsecp256k1 C target
 ios/                       Hand-authored Xcode project + SwiftUI iOS 17+ app (target MarkdownCityApp, scheme MarkdownCity) + XCUITests
+web/                       static React + TypeScript PWA (GitHub Pages source; https://markdown.city/)
+.github/workflows/ci.yml   CI: Android, Apple, web tests/build/audit; pages deploy on main; tagged release
 scripts/                   build-macos-app.sh, build-android-apk.sh, test-android.sh, adb_ui.py, build-ios-app.sh, test-ios.sh, e2e-ios-local-relay.sh, e2e-agent-tooling-local-relay.sh
 dist/android/              markdown-city-release.apk + apk-signature.txt
 dist/macos/                MarkdownCity.app
@@ -206,6 +210,22 @@ Release signing uses `android/keystore/markdowncity-release.jks` (alias `markdow
 
 UI automation helper (used for evidence): `python3 scripts/adb_ui.py dump|tap|tapxy|type|key|wait|screenshot ...`.
 
+### Web app
+
+Requires Node.js 22.12+ and npm; run from `web/` (full details in [web/README.md](web/README.md)):
+
+```bash
+cd web
+npm ci
+npm run dev            # Vite dev server at http://127.0.0.1:5173/
+npm run build          # typecheck + production PWA in web/dist/
+npm run check:dist     # static/CSP/bundle/source audit
+npm test               # Vitest unit/vector/model/store/sync/security tests
+npm run test:e2e:install && npm run build:e2e && npx playwright test  # Chromium/Firefox/WebKit E2E against local relay
+```
+
+GitHub Pages deployment is automatic: pushes to `main` (and manual `workflow_dispatch`) run the `web` job's typecheck/tests/E2E/`check:dist`, upload `web/dist` as the Pages artifact, and the `pages` job deploys it to https://markdown.city/. PRs and tag pushes never deploy. The custom domain `markdown.city` and Enforce HTTPS are configured in repository Pages settings with GitHub Actions as the source (for Actions deployments GitHub ignores `CNAME` files, so none is committed).
+
 ### Local relay and capture
 
 ```bash
@@ -281,3 +301,5 @@ See `REPORT.md` ("Caveats and unverified items") for the complete list. In short
 QR/dynamic-relay caveats: camera QR scanning was verified through unit tests and simulator UI permission/denied/unavailable states, not with a physical camera; NIP-66 discovery is covered by deterministic tests with signed fake kind-30166 monitor events, and live relay replacement depends on public monitor availability. Relay-list metadata (kind 10002) is intentionally public and contains only relay URLs/roles. See REPORT.md §9 for the feature verification summary.
 
 iOS port caveats: the v1 deliverable `/Volumes/SSD/git/markdown.city/dist/ios/MarkdownCity.app` is an unsigned **Debug Simulator** build (`CODE_SIGNING_ALLOWED=NO`); no archive/IPA/App Store/TestFlight packaging, CLI on iOS, background sync or Keychain migration was done. A signed Debug device build (Team `VK6NTMV4U5`, `NSCameraUsageDescription` present) was installed and launched on Gareth's physical iPhone on 2026-12-29, but camera QR scanning was not physically exercised and UI automation ran on the iPhone 17 simulator only (iPad layout unverified). `Info-Debug.plist` has `NSAppTransportSecurity/NSAllowsLocalNetworking=true` only for `ws://127.0.0.1` local-relay tests; Release `Info.plist` has no ATS exception. Local-relay E2E uses the committed shared test-vector identity and the local relay, not public relays; the relay caveats above are inherited.
+
+Web app caveats: the web app is alpha; without the optional passphrase vault its identity key is stored unencrypted in browser IndexedDB, and there is no background sync, push, or NIP-07/NIP-46 signer support. GitHub Pages does not support custom response headers, so the CSP is enforced by the `index.html` meta tag and default Pages caching applies (`Cache-Control: max-age=600` observed); the service worker update prompt handles new deployments. See `web/README.md` and `REPORT.md` §11.

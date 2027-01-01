@@ -1,6 +1,6 @@
 # REPORT — Markdown City (Android + macOS + iOS encrypted Nostr notes)
 
-Date of verification: 2026-12-25 (UTC); relay-redundancy follow-up 2026-12-26 (UTC); UX audit follow-up 2026-12-26 (UTC); sync-transparency (UX item #1) follow-up 2026-12-26 (UTC); iOS port 2026-12-28; agent tooling implementation 2027-01-01. All paths are absolute on the build host.
+Date of verification: 2026-12-25 (UTC); relay-redundancy follow-up 2026-12-26 (UTC); UX audit follow-up 2026-12-26 (UTC); sync-transparency (UX item #1) follow-up 2026-12-26 (UTC); iOS port 2026-12-28; agent tooling implementation 2027-01-01; web app GitHub Pages publishing 2027-01-01. All paths are absolute on the build host.
 
 ## 1. Outcome
 
@@ -17,6 +17,7 @@ Both native apps are built, signed, installed/launched, and verified end-to-end 
 - **Sync transparency (UX item #1, 2026-12-26)**: both apps now persist the last sync summary (`last_sync`), show `Last synced: <time>` and `N notes pending` beneath the existing one-line sync summary, list every relay in a `Sync details` sheet/dialog with status icon, publish/fetch outcome and error text, and offer Retry in the details view and the failure status; Retry republishes unchanged pending wraps under the spec §6 model. Live-verified on rebuilt apps with one unreachable relay among two, including relaunch persistence (§4.13; `evidence/ux-audit/item1/`).
 - **iOS port (2026-12-28)**: a SwiftUI iOS 17+ app lives under `ios/MarkdownCity.xcodeproj` on the same shared `MarkdownCityCore` (vendored libsecp256k1 0.6.0 C target; shared `@MainActor` AppModel with injected clipboard and shared MarkdownBlock parser), packaged as the unsigned Simulator build `dist/ios/MarkdownCity.app`. Verified on the iPhone 17 simulator: macOS Swift tests 51/51, iOS package-scheme tests 51/51, app-project unit tests 51/51, four XCUITest UI-flow tests pass (including post-merge note-history preview/restore), and the local-relay E2E passes with 12 kind-1059 wraps, host/iOS create-edit-delete convergence, two tombstones, duplicate sync harmless, reverse-order offline ingest identical, offline relaunch pending + retry, reference `nostr-tools` decrypting 12/12 Note Operations (10 put, 2 delete), and zero plaintext canaries or UUIDs outside ciphertext. See §8.
 - **Agent tooling (2027-01-01)**: the read + safe reversible write MCP/CLI tooling, attribution, History/Agents UI and local-relay E2E from `docs/AGENT_TOOLING_SPEC.md` are implemented without wire-format, schema-version or relay-behavior changes. Swift 95/95, Python bridge 57/57, Android JVM 95/95, Android Compose UI suites 8/8 (`AgentToolingUiTest` 6 + `DevicesRosterUiTest` 2) and `AgentRelayE2ETest` 1/1 on the emulator, iOS `AgentToolingUITests` passed, and `./scripts/e2e-agent-tooling-local-relay.sh` passed end-to-end. Details §10.
+- **Web app publishing (2027-01-01)**: the static Markdown City Web PWA is live at https://markdown.city/ (with `www` and the default `github.io` URL redirecting to the apex). GitHub Actions builds/tests/audits `web/dist` and deploys it to GitHub Pages on every push to `main`; the domain has an approved Let's Encrypt certificate covering `markdown.city` + `www.markdown.city`, HTTPS is enforced, all four Pages edge IPs return HTTPS 200, and headless Chromium renders the app with no page errors. Details §11.
 
 ## 2. Artifacts
 
@@ -30,11 +31,12 @@ Both native apps are built, signed, installed/launched, and verified end-to-end 
 | Shared vectors | `/Volumes/SSD/git/markdown.city/shared/vectors/vectors.json` | SHA-256 `552f4035510c413402c1dd401ed40d17a71175010c4b5e9bf9b3fec25f361274` |
 | Full build/signature details | `/Volumes/SSD/git/markdown.city/evidence/build-info.txt` | — |
 | Evidence index | `/Volumes/SSD/git/markdown.city/evidence/README.md` | — |
-| Decisions | `/Volumes/SSD/git/markdown.city/DECISIONS.md` | 34 decisions (19–23 UX-audit fixes; 24–28 B14–B18 follow-up; 29 item #1 sync transparency; 30–34 iOS port) |
+| Decisions | `/Volumes/SSD/git/markdown.city/DECISIONS.md` | 40 decisions (19–23 UX-audit fixes; 24–28 B14–B18 follow-up; 29 item #1 sync transparency; 30–34 iOS port; 35–39 iOS history parity, QR pairing, NIP-65/NIP-66 relay work, pairing fallback; 40 web app GitHub Pages publishing) |
 | UX audit evidence | `/Volumes/SSD/git/markdown.city/evidence/ux-audit/bugs.md`, `ux-improvements.md`, `before/`, `after/`, `followup/`, `item1/`, `tests/`, `build-verify.txt` | bug register B1–B18 (all fixed), remaining open UX proposals + closed follow-up/item #1 summary, before/after/follow-up/item #1 screenshots, final DB snapshots, capture analysis + reference decryption |
 | Sync transparency evidence (item #1) | `/Volumes/SSD/git/markdown.city/evidence/ux-audit/item1/` | `live-checks.md`, `shots/`, `android-ui/`, `relay-capture-20261226.jsonl` + `capture-analysis.txt`, `db-states.txt`, `build-verify.txt`, `tests/` (Swift 22/22, Android JVM 27/27, instrumentation 6/6) |
 | Relay selection | `/Volumes/SSD/git/markdown.city/evidence/relays/SELECTION.md` | 10 selected relays; probe rounds 1–5, persistence + burst tests, redundancy verification |
 | Clean rebuild verification | `/Volumes/SSD/git/markdown.city/evidence/rebuild/README.md` | build outputs/data removed, both apps rebuilt from scratch, tests + fresh-profile end-to-end verification |
+| Web app (GitHub Pages) | `https://markdown.city/` | **Published 2027-01-01, §11:** static PWA built from `web/` at commit `e5a9f65`; GitHub Pages source GitHub Actions; custom domain `markdown.city`, HTTPS enforced, Let's Encrypt certificate valid 2027-01-01 → 2027-04-01 |
 
 `/Users/gareth/git/markdown.city` → `/Volumes/SSD/git/markdown.city` (symlink verified).
 
@@ -442,3 +444,29 @@ Delivered item #1 from `evidence/ux-audit/ux-improvements.md` on both platforms 
 - macOS has no Xcode UI-test target; its History/Agents UI state is verified through the shared Swift `AppModel` tests and the accessibility identifiers/tags in `Views.swift` rather than a separate macOS XCUITest.
 - The agent tooling E2E and Android Relay E2E use the local capture relay and the committed throwaway Alice test-vector identity, not public relays; inherited relay caveats above still apply.
 - `evidence/` is excluded via `.git/info/exclude` in this checkout, so the E2E evidence files are present on disk but not tracked in git. The working tree changes are uncommitted.
+
+## 11. Web app GitHub Pages publishing and markdown.city (2027-01-01)
+
+**Outcome.** The static Markdown City Web PWA is live at https://markdown.city/ (and https://www.markdown.city/ redirects to it), deployed automatically by GitHub Actions on pushes to `main`.
+
+**Implementation (commit `e5a9f65`).**
+- `.github/workflows/ci.yml`: the existing `web` job (typecheck, Vitest, Playwright Chromium/Firefox/WebKit E2E, production `npm run build`, `npm run check:dist`, `markdown-city-web` artifact) now also uploads `web/dist` as the `github-pages` artifact via `actions/upload-pages-artifact@v5` on `main` pushes and `workflow_dispatch`. A new `pages` job (`needs: [web]`, permissions `pages: write` + `id-token: write`, `environment: github-pages`, concurrency group `pages` with `cancel-in-progress: false`) deploys with `actions/deploy-pages@v5`. PRs and tag pushes never deploy.
+- Repository Pages settings: source **GitHub Actions** (`build_type: workflow`), custom domain `markdown.city`, `https_enforced: true`. The custom domain was saved through the GitHub repository settings UI because the local `gh` OAuth token carried scopes `gist, read:org, repo, workflow` but not `pages`, so `PATCH /repos/.../pages` returned 404. For Actions-based deployments GitHub ignores `CNAME` files, so no `CNAME` file was added.
+- DNS was already pointed at GitHub Pages: apex `markdown.city` A `185.199.108.153`, `185.199.109.153`, `185.199.110.153`, `185.199.111.153`; `www.markdown.city` CNAME `gsovereignty.github.io`. No DNS changes were needed.
+- Documentation updated: `README.md` (deliverables, features, layout, web build/deploy, caveats), `web/README.md` (GitHub Pages deployment + CI + custom-header note), `DECISIONS.md` (#40), and this report.
+
+**Verification commands and observed results.**
+- Local production check: `cd web && npm ci && npm run build && npm run check:dist` → build OK (Vite 8.4.6, 101 modules, PWA precache 12 entries) and `check-dist OK` with 14 dist files, 1373.7 KiB raw total, JS 705.0 KiB raw / 233.6 KiB gzip.
+- CI run `53113480117` (push `e5a9f65`): web job **success** (all steps including `Upload GitHub Pages artifact`), Android job **success**, `Deploy web app to GitHub Pages` job **success**. The unrelated macOS/iOS job was still `in_progress` when verification finished. Run URL: https://github.com/gsovereignty/markdown.city/actions/runs/53113480117.
+- Pages API (`gh api repos/gsovereignty/markdown.city/pages`): `cname: markdown.city`, `build_type: workflow`, `https_enforced: true`; certificate state `approved`, domains `[markdown.city, www.markdown.city]`, expires 2027-04-01. `openssl s_client -connect markdown.city:443 -servername markdown.city`: subject `CN=markdown.city`, issuer Let's Encrypt, SAN `markdown.city` + `www.markdown.city`, validity 2027-01-01 → 2027-04-01.
+- Redirects (curl): `http://markdown.city/` → 301 `https://markdown.city/`; `https://www.markdown.city/` → 301 `https://markdown.city/`; `https://gsovereignty.github.io/markdown.city/` → 301 `https://markdown.city/`.
+- Edge check on all four A records (`curl --resolve markdown.city:443:<ip> https://markdown.city/`): HTTPS 200 with `ssl_verify_result=0` on 185.199.108.153, .109.153, .110.153 and .111.153; `www` on each IP returned 301 to the apex.
+- Deployed assets over HTTPS: `/` 200 HTML; `/manifest.webmanifest` 200 `application/manifest+json; charset=utf-8` (722 B); `/sw.js` 200 `application/javascript`; `/assets/index-uu6rUDvj.js` 200 (410,944 B); `/assets/index-DFZ3YB4T.css` 200 (18,116 B); `/icons/icon-192.png` and `/icons/apple-touch-icon.png` 200 PNG.
+- Headless Chromium (Playwright) against https://markdown.city/: HTTP 200, title `Markdown City`, app shell rendered (Identity, Sign in, Search notes, New note, Sync, Online, Settings) with the seeded `Welcome to Markdown City` note, no `pageerror` events; service worker registration present with scope `https://markdown.city/` (not yet active at that first-load sample).
+
+**Caveats.**
+- CI run `53113480117` overall was still `in_progress` because the macOS/iOS job had not finished; the Pages job depends only on `web` and had already completed successfully.
+- The custom domain and HTTPS enforcement are repository settings, not files in git; recreating the Pages site requires entering `markdown.city` in Settings → Pages and enabling Enforce HTTPS. A `CNAME` file would be ignored for Actions-based deployments.
+- A brief TLS probe taken immediately after saving the domain hit an edge serving the `.github.io` wildcard certificate before the custom-domain certificate propagated; the openssl recheck and all four edge IPs then presented the approved `markdown.city` certificate.
+- GitHub Pages does not support custom response headers, so the production CSP is enforced via the `index.html` meta tag there, and Pages' default `Cache-Control: max-age=600` applies to `index.html` (observed); service-worker update handling covers new deployments.
+- The web app remains alpha with the limitations in `web/README.md` (identity key unencrypted in IndexedDB unless the passphrase vault is enabled, no background sync/push/NIP-07/NIP-46, storage eviction risk). Real mobile-device PWA install/offline behavior was not re-tested in this publishing pass; existing web E2E covers the PWA/SW flows on the E2E build.

@@ -111,7 +111,7 @@ Permissions-Policy: camera=(self), microphone=(), geolocation=()
 Cross-Origin-Opener-Policy: same-origin
 ```
 
-The built `index.html` also carries the same policy as a `<meta http-equiv="Content-Security-Policy">` (meta CSP cannot express `frame-ancestors`, so use the header when available). Because the app works from a static host with no rewrites, the same policy applies on GitHub Pages or any object storage/CDN.
+The built `index.html` also carries the same policy as a `<meta http-equiv="Content-Security-Policy">` (meta CSP cannot express `frame-ancestors`, so use the header when available). Because the app works from a static host with no rewrites, the same policy applies on GitHub Pages or any object storage/CDN. GitHub Pages does not support custom response headers, so deployments there rely on the meta CSP and GitHub Pages' default caching (observed `Cache-Control: max-age=600` on `index.html`), meaning a new deployment can take up to about 10 minutes to be picked up by clients not already controlled by the service worker.
 
 Recommended cache headers: serve `sw.js` and `index.html` with `Cache-Control: no-cache` (or short max-age) so service-worker updates and new deployments are detected promptly; hashed files under `assets/` can be cached immutably. Serve `.webmanifest` as `application/manifest+json`. The Service Worker claims clients and controlled pages reload through the update prompt.
 
@@ -167,4 +167,4 @@ web/
 
 ## CI
 
-The repository's `.github/workflows/ci.yml` has a `web` job that installs with `npm ci`, runs `typecheck`, Vitest, installs Playwright browsers with system dependencies, builds the E2E variant and runs the full Chromium/Firefox/WebKit suite, then rebuilds the production PWA, runs `npm run check:dist`, and uploads `web/dist` as the `markdown-city-web` artifact. Existing Android, Apple, and release jobs are unchanged. Public relay probing is intentionally not part of CI.
+The repository's `.github/workflows/ci.yml` has a `web` job that installs with `npm ci`, runs `typecheck`, Vitest, installs Playwright browsers with system dependencies, builds the E2E variant and runs the full Chromium/Firefox/WebKit suite, then rebuilds the production PWA, runs `npm run check:dist`, and uploads `web/dist` as the `markdown-city-web` artifact. On `main` pushes and manual `workflow_dispatch`, the `web` job also uploads the `github-pages` artifact and the dependent `pages` job deploys it to GitHub Pages at https://markdown.city/ (custom domain and Enforce HTTPS live in repository Pages settings; see GitHub Pages deployment above). PRs and tag pushes only run tests/build. Existing Android, Apple, and release jobs are unchanged. Public relay probing is intentionally not part of CI.
