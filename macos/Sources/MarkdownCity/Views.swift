@@ -385,6 +385,14 @@ struct DevicesRosterView: View {
         return "Blocker \(b.label): \(b.reasons.joined(separator: ", ")) · \(b.platform ?? "unknown platform") · \(build) · \(last) · caps: \(caps)"
     }
 
+    private var humanDevices: [DeviceRosterEntry] {
+        model.clientGate.devices.filter { !$0.isAgent }
+    }
+
+    private var agentDevices: [DeviceRosterEntry] {
+        model.clientGate.devices.filter { $0.isAgent }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(gateStatusText)
@@ -399,15 +407,31 @@ struct DevicesRosterView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(model.clientGate.devices) { entry in
+                        ForEach(humanDevices) { entry in
                             DeviceRosterRowMac(entry: entry) {
                                 pendingForget = entry.deviceId
                             }
                         }
+                        if !agentDevices.isEmpty {
+                            Text("Agents")
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                                .foregroundColor(.secondary)
+                                .padding(.top, 4)
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(agentDevices) { entry in
+                                    DeviceRosterRowMac(entry: entry) {
+                                        pendingForget = entry.deviceId
+                                    }
+                                }
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("agents-roster")
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 170)
+                .frame(maxHeight: 220)
                 .accessibilityIdentifier("devices-roster")
             }
             ForEach(model.clientGate.blockers, id: \.deviceId) { b in
@@ -454,6 +478,11 @@ struct DeviceRosterRowMac: View {
     }
 
     private var statusText: String {
+        if entry.isAgent {
+            var parts = ["Agent device"]
+            if entry.forgotten { parts.append("Forgotten") }
+            return parts.joined(separator: " · ")
+        }
         var parts: [String] = []
         parts.append(entry.hasRecord ? (entry.ready ? "Ready" : "Not ready") : "No record")
         parts.append(entry.caughtUp ? "Caught up" : "Behind")
@@ -474,9 +503,10 @@ struct DeviceRosterRowMac: View {
                     Button("Forget", action: onForget)
                         .font(.caption)
                         .accessibilityIdentifier("device-forget-\(entry.deviceId)")
+                        .accessibilityLabel("Forget \(entry.label)")
                 }
             }
-            Text("\(entry.platform ?? "unknown platform") · \(buildText)")
+            Text("\(entry.platform ?? "unknown platform") · \(buildText)" + (entry.isAgent ? " · \(String(entry.deviceId.prefix(8)))" : ""))
                 .font(.caption2)
                 .foregroundColor(.secondary)
             Text("Caps: \(capsText) · Last synced: \(lastSyncedText)")
@@ -838,7 +868,7 @@ struct HistoryView: View {
             }
             .padding(12)
             Divider()
-            if model.historyVersions.isEmpty {
+            if model.historyEntries.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 30))
@@ -855,22 +885,25 @@ struct HistoryView: View {
                             if let id = newValue { model.selectHistoryVersion(id) }
                         }
                     )) {
-                        ForEach(model.historyVersions) { v in
-                            HistoryVersionRow(version: v, isCurrent: model.isCurrentHistoryVersion(v))
-                                .tag(v.opId)
-                                .accessibilityIdentifier("history-version-\(v.opId)")
+                        ForEach(model.historyEntries) { entry in
+                            HistoryVersionRow(entry: entry, actor: model.historyActor(for: entry))
+                                .tag(entry.opId)
+                                .accessibilityIdentifier("history-version-\(entry.opId)")
                         }
                     }
                     .listStyle(.sidebar)
-                    .frame(width: 260)
+                    .frame(width: 290)
                     Divider()
-                    if let v = model.historyPreview {
+                    if let entry = model.historyPreviewEntry {
                         HistoryPreviewPane(
-                            version: v,
-                            isCurrent: model.isCurrentHistoryVersion(v),
-                            deviceLabel: deviceLabel(v.device),
-                            onRestore: { model.restoreHistoryVersion(v) }
+                            entry: entry,
+                            actor: model.historyActor(for: entry),
+                            isCurrent: entry.isCurrent,
+                            noteDeleted: model.historyNoteDeleted,
+                            diff: model.historyDiff(for: entry),
+                            onRestore: { model.restoreHistoryEntry(entry) }
                         )
+                        .id(entry.opId)
                     } else {
                         Text("Select a version to preview.")
                             .foregroundColor(.secondary)
@@ -879,27 +912,45 @@ struct HistoryView: View {
                 }
             }
         }
-        .frame(width: 860, height: 580)
-    }
-
-    private func deviceLabel(_ device: String) -> String {
-        device == model.engine.deviceId ? "This device" : String(device.prefix(8))
+        .frame(width: 920, height: 620)
     }
 }
 
 struct HistoryVersionRow: View {
-    let version: NoteVersion
-    let isCurrent: Bool
+    let entry: NoteHistoryEntry
+    let actor: DeviceActor
 
-    private var snippet: String { MarkdownNoteTitle.snippet(from: version.body) }
+    private var title: String {
+        entry.opKind == "delete"
+            ? "Deleted note"
+            : MarkdownNoteTitle.displayTitle(body: entry.body, storedTitle: entry.title)
+    }
+
+    private var actionBadge: String {
+        switch entry.action {
+        case "created": return "Created"
+        case "deleted": return "Deleted"
+        default: return "Edited"
+        }
+    }
+
+    private var snippet: String {
+        entry.opKind == "delete" ? "" : MarkdownNoteTitle.snippet(from: entry.body)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                Text(MarkdownNoteTitle.displayTitle(body: version.body, storedTitle: version.title))
+                Text(title)
                     .font(.headline)
                     .lineLimit(1)
-                if isCurrent {
+                Text(actionBadge)
+                    .font(.caption2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.14))
+                    .cornerRadius(4)
+                if entry.isCurrent {
                     Text("Current")
                         .font(.caption2)
                         .padding(.horizontal, 5)
@@ -914,31 +965,76 @@ struct HistoryVersionRow: View {
                     .foregroundColor(.secondary)
                     .lineLimit(2)
             }
-            Text(formatDate(version.timestamp))
-                .font(.caption2)
+            Text(actor.deviceLabel)
+                .font(.caption)
                 .foregroundColor(.secondary)
                 .lineLimit(1)
+                .accessibilityIdentifier("history-actor-\(entry.opId)")
+            HStack(spacing: 6) {
+                Text(formatDate(entry.timestamp))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                if entry.superseded {
+                    Text("Superseded")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
         }
         .padding(.vertical, 2)
     }
 }
 
 struct HistoryPreviewPane: View {
-    let version: NoteVersion
+    let entry: NoteHistoryEntry
+    let actor: DeviceActor
     let isCurrent: Bool
-    let deviceLabel: String
+    let noteDeleted: Bool
+    let diff: NoteDiff
     let onRestore: () -> Void
+    @State private var showDiff: Bool = false
+
+    private var agentBuildText: String? {
+        guard actor.deviceType == "agent", let b = actor.build else { return nil }
+        return "\(b.versionName) (\(b.versionCode)) +\(ClientStateRules.shortCommit(b.gitCommit))"
+    }
+
+    private var timeZoneLabel: String {
+        let f = DateFormatter()
+        f.dateFormat = "ZZZZ"
+        return f.string(from: Date(timeIntervalSince1970: Double(entry.timestamp) / 1000.0))
+    }
+
+    private var restoreLabel: String {
+        if noteDeleted { return "Resurrect this version" }
+        return isCurrent ? "Current version" : "Restore this version"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(entry.opKind == "delete" ? "Deleted note" : MarkdownNoteTitle.displayTitle(body: entry.body, storedTitle: entry.title))
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                Button(showDiff ? "Preview" : "Diff") { showDiff.toggle() }
+                    .accessibilityIdentifier("history-diff-toggle")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
             ScrollView {
-                if version.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("Nothing to read")
+                if showDiff {
+                    HistoryDiffView(diff: diff)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                } else if entry.opKind == "delete" || entry.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(entry.opKind == "delete" ? "This version deleted the note." : "Nothing to read")
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(20)
                 } else {
-                    MarkdownPreviewView(markdown: version.body)
+                    MarkdownPreviewView(markdown: entry.body)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
@@ -950,22 +1046,103 @@ struct HistoryPreviewPane: View {
             Divider()
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(formatDate(version.timestamp)) · \(deviceLabel)")
+                    Text("\(formatDate(entry.timestamp)) · \(timeZoneLabel) · \(actor.deviceLabel)")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    if !version.tags.isEmpty {
-                        Text(version.tags.map { "#" + $0 }.joined(separator: " "))
+                    if let build = agentBuildText {
+                        Text("Agent build: \(build)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    if entry.opKind == "put" && !entry.tags.isEmpty {
+                        Text(entry.tags.map { "#" + $0 }.joined(separator: " "))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
                 }
                 Spacer()
-                Button(isCurrent ? "Current version" : "Restore this version", action: onRestore)
-                    .disabled(isCurrent)
-                    .accessibilityIdentifier("history-restore-button")
+                if entry.opKind == "put" {
+                    Button(restoreLabel, action: onRestore)
+                        .disabled(!noteDeleted && isCurrent)
+                        .accessibilityIdentifier("history-restore-button")
+                }
             }
             .padding(12)
         }
+    }
+}
+
+struct HistoryDiffView: View {
+    let diff: NoteDiff
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if diff.titleBefore != diff.titleAfter {
+                Text("Title")
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
+                Text("Before: \(diff.titleBefore.isEmpty ? "(empty)" : diff.titleBefore)")
+                    .font(.caption)
+                Text("After: \(diff.titleAfter.isEmpty ? "(empty)" : diff.titleAfter)")
+                    .font(.caption)
+            }
+            if diff.tagsBefore != diff.tagsAfter {
+                Text("Tags")
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.secondary)
+                Text("Before: \(diff.tagsBefore.isEmpty ? "(none)" : diff.tagsBefore.joined(separator: ", "))")
+                    .font(.caption)
+                Text("After: \(diff.tagsAfter.isEmpty ? "(none)" : diff.tagsAfter.joined(separator: ", "))")
+                    .font(.caption)
+            }
+            Text("Body")
+                .font(.caption)
+                .fontWeight(.semibold)
+                .foregroundColor(.secondary)
+            if diff.body.unified.isEmpty {
+                Text("No body changes")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                Text(diff.body.unified)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if diff.body.truncated {
+                    Text("Diff truncated at 64 KiB")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Text("+\(diff.body.addedLines) added · -\(diff.body.removedLines) removed")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+struct DeletedNoteRowView: View {
+    let summary: DeletedNoteSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(MarkdownNoteTitle.displayTitle(body: summary.body, storedTitle: summary.title))
+                .font(.callout)
+                .lineLimit(1)
+            Text("Deleted \(formatDate(summary.deletedAt))")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            if !summary.tags.isEmpty {
+                Text(summary.tags.map { "#" + $0 }.joined(separator: " "))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -989,7 +1166,49 @@ struct ContentView: View {
                 .padding(8)
                 .background(Color(nsColor: .controlBackgroundColor))
                 Divider()
-                if model.notes.isEmpty {
+                HStack(spacing: 6) {
+                    Text(model.showDeletedNotes ? "Deleted notes" : "Notes")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button(model.showDeletedNotes ? "Show notes" : "Deleted notes") {
+                        model.showDeletedNotes.toggle()
+                        model.refresh()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .accessibilityIdentifier("history-deleted-toggle")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                Divider()
+                if model.showDeletedNotes {
+                    if model.deletedNotes.isEmpty {
+                        VStack(spacing: 6) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 26))
+                                .foregroundColor(.secondary)
+                            Text("No deleted notes")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityIdentifier("deleted-empty-state")
+                    } else {
+                        List {
+                            ForEach(model.deletedNotes) { summary in
+                                Button(action: { model.openHistory(noteId: summary.noteId) }) {
+                                    DeletedNoteRowView(summary: summary)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("deleted-note-\(summary.noteId)")
+                            }
+                        }
+                        .listStyle(.sidebar)
+                        .accessibilityIdentifier("deleted-notes-list")
+                    }
+                } else if model.notes.isEmpty {
                     VStack(spacing: 6) {
                         Image(systemName: model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "note.text" : "magnifyingglass")
                             .font(.system(size: 26))

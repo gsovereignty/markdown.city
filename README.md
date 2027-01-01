@@ -8,10 +8,10 @@ One person, two devices, one shared identity keypair: generate on first run, exp
 
 | Deliverable | Path | Details |
 |---|---|---|
-| Android release APK | `/Volumes/SSD/git/markdown.city/dist/android/markdown-city-release.apk` | **Terminology rebuild (2027-01-01):** 19,729,282 bytes; SHA-256 `df7f7840e10abddecd9b989856831e0375ea4de3c148bddd0a2e28f4bdd378c1`; versionName 0.2.0 (versionCode 20000); embedded git commit `454dd8677209cd2c645730e38263b53f0e0dec1e`; signed with APK Signature Scheme v2; package `city.markdown`; minSdk 26; targetSdk 36 |
-| macOS app bundle | `/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.app` | **Terminology rebuild (2027-01-01):** binary 3,827,360 bytes; SHA-256 `84a0ea432f89732a9d4e45e89fea7122fd18421602a98a034ee94bc174aa0d25`; embedded git commit `454dd8677209cd2c645730e38263b53f0e0dec1e`; ad-hoc signed (`codesign --verify --deep --strict` valid); bundle id `city.markdown.MarkdownCity`; macOS 13+ |
-| macOS DMG | `/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.dmg` | **Terminology rebuild (2027-01-01):** 3,110,064 bytes; SHA-256 `a54290093ee8ce81978796b4f2efb60940a83f40de0765f929e9707d88565e04`; `hdiutil verify` valid |
-| iOS Simulator app bundle | `/Volumes/SSD/git/markdown.city/dist/ios/MarkdownCity.app` | **Terminology rebuild (2027-01-01):** unsigned Debug simulator build (`CODE_SIGNING_ALLOWED=NO`), 6.9 MB; main executable SHA-256 `3c3cea9f3b8a3d75b917bf53749e05b3b39d591704e2c5ea659fa147ec83db43`, `MarkdownCity.debug.dylib` SHA-256 `116dc274049cb803a2821e6153d09ff512ab8b992fb47583efa0ae7659f4c3b6` (embedded git commit `454dd8677209cd2c645730e38263b53f0e0dec1e`); bundle id `city.markdown.ios`; display name "Markdown City"; iOS 17.0+ universal iPhone/iPad; `NSCameraUsageDescription` present. A signed Debug device build (Team `VK6NTMV4U5`) was built and installed on Gareth's iPhone on 2026-12-29 for the previous feature build; archive/IPA/App Store signing not done |
+| Android release APK | `/Volumes/SSD/git/markdown.city/dist/android/markdown-city-release.apk` | **Agent tooling rebuild (2027-01-01):** 19,762,050 bytes; SHA-256 `481d13f022d04a6696c73123379edeab234ac2ced94f280c29a65636994bb2c9`; versionName 0.2.0 (versionCode 20000); embedded git commit `a51be87150ff41a370ee1467ca6cd9cf9ec7a634`; signed with APK Signature Scheme v2; package `city.markdown`; minSdk 26; targetSdk 36 |
+| macOS app bundle | `/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.app` | **Agent tooling rebuild (2027-01-01):** binary 4,255,456 bytes; SHA-256 `5d629fb46ec45c59173714a5f702ba1391c6fca61f5fb3598367fd53610a04cb`; embedded git commit `a51be87150ff41a370ee1467ca6cd9cf9ec7a634`; ad-hoc signed (`codesign --verify --deep --strict` valid); bundle id `city.markdown.MarkdownCity`; macOS 13+; includes `--cli agent-write` Writer |
+| macOS DMG | `/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.dmg` | **Agent tooling rebuild (2027-01-01):** 3,232,727 bytes; SHA-256 `b5eef8b2e068b19842c4ec1c7f5035ef047f229062fdc028fecdb2c3100f8847`; `hdiutil verify` valid |
+| iOS Simulator app bundle | `/Volumes/SSD/git/markdown.city/dist/ios/MarkdownCity.app` | **Agent tooling rebuild (2027-01-01):** unsigned Debug simulator build (`CODE_SIGNING_ALLOWED=NO`), 7.6 MB; main executable SHA-256 `3c3cea9f3b8a3d75b917bf53749e05b3b39d591704e2c5ea659fa147ec83db43`, `MarkdownCity.debug.dylib` SHA-256 `a58459b2220e87e8a76c1879f095cbdf381ac6f5e573fd4c714408ad1bb46961` (embedded git commit `a51be87150ff41a370ee1467ca6cd9cf9ec7a634`); bundle id `city.markdown.ios`; display name "Markdown City"; iOS 17.0+ universal iPhone/iPad; `NSCameraUsageDescription` present. A signed Debug device build (Team `VK6NTMV4U5`) was built and installed on Gareth's iPhone on 2026-12-29 for the previous feature build; archive/IPA/App Store signing not done |
 | Normative wire spec | `/Volumes/SSD/git/markdown.city/docs/SYNC_SPEC.md` | event kinds, tags, ciphertext format, conflict order, relay protocol, visible metadata, Note Summary Sidecar / Device Roster Record dispatch |
 | Client-state + gate spec | `/Volumes/SSD/git/markdown.city/docs/CLIENT_STATE_SPEC.md` | Device Roster Record canonical JSON, validation, merge, build metadata, publish cadence, readiness/caught-up gate, repair migration, UI ids |
 | Note Summary Sidecar spec | `/Volumes/SSD/git/markdown.city/docs/MC2_SIDECAR_SPEC.md` | Note Summary Sidecar content/merge and computed Device Roster Record sharing gate (§7.1); legacy filename |
@@ -26,7 +26,7 @@ One person, two devices, one shared identity keypair: generate on first run, exp
 
 `/Users/gareth/git/markdown.city` is a symlink to `/Volumes/SSD/git/markdown.city`, so both paths resolve to the same files (project, caches, and build artifacts live on the SSD).
 
-The QR onboarding + dynamic relay discovery work lives on branch `feature/qr-relay-discovery` in the worktree `/Volumes/SSD/git/markdown.city-worktrees/qr-relay-discovery`; its rebuilt macOS/iOS/Android artifacts are under that worktree's `dist/` with sizes/hashes and verification results in `REPORT.md` §9. On 2026-12-29 those feature builds were also copied into the main worktree's `dist/` and installed on the running devices: main macOS app (replaced and relaunched), Pixel 7a `3A021JEHN04011` (release APK installed and launched; offline emulator `emulator-5554` skipped) and Gareth's iPhone (signed Debug device build installed and launched). The main worktree's `dist/` artifacts in the table above were then rebuilt from the Device Roster Record / readiness gate change (2026-12-29) with `scripts/build-android-apk.sh`, `scripts/build-macos-app.sh`, `scripts/package-macos-dmg.sh` and `scripts/test-ios.sh`, and again on 2027-01-01 for the descriptive-terminology UI/error label update with `scripts/build-android-apk.sh`, `scripts/build-macos-app.sh`, `scripts/package-macos-dmg.sh` and `scripts/build-ios-app.sh` (clean iOS derived-data rebuild so build metadata embeds current HEAD); the feature worktree keeps its own builds. Neither worktree has committed this work; `dist/` is git-ignored.
+The QR onboarding + dynamic relay discovery work lives on branch `feature/qr-relay-discovery` in the worktree `/Volumes/SSD/git/markdown.city-worktrees/qr-relay-discovery`; its rebuilt macOS/iOS/Android artifacts are under that worktree's `dist/` with sizes/hashes and verification results in `REPORT.md` §9. On 2026-12-29 those feature builds were also copied into the main worktree's `dist/` and installed on the running devices: main macOS app (replaced and relaunched), Pixel 7a `3A021JEHN04011` (release APK installed and launched; offline emulator `emulator-5554` skipped) and Gareth's iPhone (signed Debug device build installed and launched). The main worktree's `dist/` artifacts in the table above were then rebuilt from the Device Roster Record / readiness gate change (2026-12-29) with `scripts/build-android-apk.sh`, `scripts/build-macos-app.sh`, `scripts/package-macos-dmg.sh` and `scripts/test-ios.sh`, and again on 2027-01-01 for the descriptive-terminology UI/error label update, then for the agent tooling History/Agents UI update, and finally after the forgotten-agent gate exclusion, e-ink superseded marker and Forget accessibility label changes with `scripts/build-android-apk.sh`, `scripts/build-macos-app.sh`, `scripts/package-macos-dmg.sh` and `scripts/build-ios-app.sh`; the feature worktree keeps its own builds. Neither worktree has committed this work; `dist/` is git-ignored.
 
 ## Features
 
@@ -55,7 +55,7 @@ relay/capture/             raw relay JSONL captures (relay-events*.jsonl, ux-aud
 android/                   Kotlin + Compose app (core + UI + JVM tests + instrumentation tests)
 macos/                     SwiftPM package: MarkdownCityCore (shared Apple core: crypto/store/sync/AppModel/parser) + MarkdownCity (macOS SwiftUI app + CLI); vendored libsecp256k1 C target
 ios/                       Hand-authored Xcode project + SwiftUI iOS 17+ app (target MarkdownCityApp, scheme MarkdownCity) + XCUITests
-scripts/                   build-macos-app.sh, build-android-apk.sh, test-android.sh, adb_ui.py, build-ios-app.sh, test-ios.sh, e2e-ios-local-relay.sh
+scripts/                   build-macos-app.sh, build-android-apk.sh, test-android.sh, adb_ui.py, build-ios-app.sh, test-ios.sh, e2e-ios-local-relay.sh, e2e-agent-tooling-local-relay.sh
 dist/android/              markdown-city-release.apk + apk-signature.txt
 dist/macos/                MarkdownCity.app
 dist/ios/                  MarkdownCity.app (unsigned iOS Simulator Debug build)
@@ -70,7 +70,7 @@ Requirements: macOS 13+, Xcode command-line tools (Swift 6.x tested), system `li
 
 ```bash
 cd /Volumes/SSD/git/markdown.city
-# unit tests (86 shared Swift tests: vectors, wrap reference, crypto, conflict, leak canary, identity import/export, relay validation/roles, QR encode/parse/renderer/import, NIP-65/NIP-66 discovery and health hysteresis, tag search, resurrection reporting, identity parsing, AppModel state, MarkdownBlock parser/table/title, note history, Device Roster Record canonical JSON/validation/merge, publish cadence, readiness/caught-up/stale/forgotten gate, Note Summary Sidecar revalidation and repair migration)
+# unit tests (95 shared Swift tests: vectors, wrap reference, crypto, conflict, leak canary, identity import/export, relay validation/roles, QR encode/parse/renderer/import, NIP-65/NIP-66 discovery and health hysteresis, tag search, resurrection reporting, identity parsing, AppModel state incl. agent history/roster/deleted-note/resurrect, MarkdownBlock parser/table/title, note history, agent write/roster/gate operations, Device Roster Record canonical JSON/validation/merge, publish cadence, readiness/caught-up/stale/forgotten gate, Note Summary Sidecar revalidation and repair migration)
 (cd macos && swift test)
 # build release .app (uses scratch path /Volumes/SSD/DerivedData/markdown-city-macos) and ad-hoc sign
 ./scripts/build-macos-app.sh
@@ -102,32 +102,57 @@ Commands: `create update delete list get search sync identity import-identity pa
 
 ### Notes bridge (agent consumption)
 
-Read-only bridge that exposes the macOS app's live SQLite notes to agent harnesses (MiniMax Code/mcode, Claude Code, Codex, Cursor, shell scripts) with compact summaries and snippets. Full contract: `docs/NOTES_BRIDGE_SPEC.md`. Python 3 standard library only; opens the DB `mode=ro` + `query_only=ON` per call, so it is safe while the GUI is open (WAL) and never writes/migrates/syncs.
+Bridge that exposes the macOS app's live SQLite notes to agent harnesses (MiniMax Code/mcode, Claude Code, Codex, Cursor, shell scripts) with compact summaries and snippets plus safe, reversible, attributed writes. Full contracts: `docs/NOTES_BRIDGE_SPEC.md` (read) and `docs/AGENT_TOOLING_SPEC.md` (read additions, write tooling, attribution, harness setup, Swift Writer protocol). Python 3 standard library only; all reads open the DB `mode=ro` + `query_only=ON` per call, so it is safe while the GUI is open (WAL). Only the Swift Writer mutates the DB inside the app's core transaction/outbox; the bridge never opens SQLite read-write, never touches the identity key, and never syncs automatically.
 
 ```bash
 MDC="python3 /Volumes/SSD/git/markdown.city/tools/notes-bridge/mdc.py"
 $MDC status                                  # db path, live count, schema version, freshness
 $MDC search --query "project idea" --tag todo --limit 20
-$MDC get --id <note-uuid>                   # full markdown body
+$MDC get --id <note-uuid>                   # full markdown body + revision (CAS token)
+$MDC history --id <note-uuid> --limit 20    # puts/deletes, actors, superseded/current
 $MDC recent --limit 5
 $MDC tags
 python3 -m unittest discover -s tools/notes-bridge -p 'test_*.py' -v
 ```
 
-MCP stdio server (all five tools: `search_notes`, `get_note`, `list_recent`, `list_tags`, `notes_status`; tool annotations mark them read-only):
+Agent profiles and write commands (shell workflow in `AGENTS.md`; `MDC_WRITE_MODE` defaults to `off`; `append` exposes create/append/restore/undo, `full` adds preview/apply update/delete and resurrect):
+
+```bash
+$MDC agent init --name mcode [--display-name "MiniMax Code"]
+$MDC agent list
+$MDC agent show --name mcode
+export MDC_WRITE_MODE=append MDC_AGENT_PROFILE=mcode \
+       MDC_WRITER_PATH=/Volumes/SSD/git/markdown.city/dist/macos/MarkdownCity.app/Contents/MacOS/MarkdownCity
+$MDC create --title "Groceries" --body $'# List\n\n- milk' --tags todo
+$MDC append --id <note-uuid> --expected-op-id <revision> --text "- eggs"
+$MDC preview-update --id <note-uuid> --expected-op-id <revision> --title "New title"   # full mode
+$MDC apply-update --change-token <mdt1-token> --id <note-uuid> --expected-op-id <revision> --title "New title"
+$MDC preview-delete --id <note-uuid> --expected-op-id <revision>
+$MDC apply-delete --change-token <mdt1-token> --id <note-uuid> --expected-op-id <revision>
+$MDC restore --id <note-uuid> --version-op-id <put-op-id> --expected-op-id <revision>
+$MDC resurrect --id <note-uuid> --version-op-id <put-op-id> --expected-op-id <delete-revision>
+$MDC undo --undo-token <mdu1-token>
+```
+
+MCP stdio server (read server: `search_notes`, `get_note`, `list_recent`, `list_tags`, `notes_status`, `get_note_history`, all read-only; write tools appear only with `MDC_WRITE_MODE` = `append`/`full` and an agent profile):
 
 ```bash
 # generic local stdio server command
 python3 /Volumes/SSD/git/markdown.city/tools/notes-bridge/mdc.py mcp
-# mcode: register via mcp-manage with command `python3` and args
-#   ["/Volumes/SSD/git/markdown.city/tools/notes-bridge/mdc.py", "mcp"]
-# Claude Code:
-claude mcp add --scope user markdown-city-notes -- python3 /Volumes/SSD/git/markdown.city/tools/notes-bridge/mdc.py mcp
+# mcode: ~/.minimax/mcp.json registers separate entries
+#   markdown-city-notes (read-only) and
+#   markdown-city-notes-write (MDC_WRITE_MODE=append, MDC_AGENT_PROFILE=mcode, MDC_WRITER_PATH=...)
+# Claude Code (write server):
+claude mcp add --scope user markdown-city-notes-write -e MDC_WRITE_MODE=append -e MDC_AGENT_PROFILE=mcode -e MDC_WRITER_PATH=<writer> -- python3 /Volumes/SSD/git/markdown.city/tools/notes-bridge/mdc.py mcp
 ```
 
-The end-to-end contract for safe reversible writes, per-agent attribution, preview/change tokens, undo tokens, the Swift Writer protocol and harness setup is `docs/AGENT_TOOLING_SPEC.md`; the bridge in this section is its read-only phase.
+Each accepted write is exactly one Note Operation attributed to the profile's Agent Device ID, atomically stored with its encrypted outbox wrap by `MarkdownCity --cli agent-write --db <path>`, plus a queued Device Roster Record with capabilities `["agent","agent-name-<slug>","agent-write-1","client-state-1","mc1","mc2"]`. The apps show `<agent_name> (agent)` in History (all puts and deletes, superseded/current markers, diff toggle, restore/resurrect, deleted-note history) and under Devices → Agents, and exclude agent devices from the Note Summary Sidecar readiness gate. Local-only audit files live in `~/Library/Application Support/MarkdownCity/agent-tooling/` (`agents.json`, `writes.jsonl`).
 
-Options/env: global `--db PATH` (before the subcommand) > `MDC_DB_PATH` > default DB; `--pretty`; `MDC_MAX_BODY_CHARS` (default 200000, 1000..5000000) caps `get_note` bodies with `body_truncated`; `MDC_DEBUG=1` stderr diagnostics. Output is JSON on stdout; errors are `{"error":{"code","message"}}` on stderr (exit 1 runtime, 2 usage). Writes and sync triggers are out of scope for v1.
+Options/env: global `--db PATH` (before the subcommand) > `MDC_DB_PATH` > default DB; `--pretty`; `--tooling-dir PATH`; `--writer PATH`; `--agent-profile NAME`; `MDC_MAX_BODY_CHARS` (default 200000, 1000..5000000) caps `get_note` bodies with `body_truncated`; `MDC_MAX_WRITE_BODY_BYTES`; `MDC_WRITE_TAG`/`MDC_WRITE_NOTE_IDS` scope allowlists; `MDC_WRITER_TIMEOUT_MS`; `MDC_HARNESS`/`MDC_AGENT_MODEL` journal metadata; `MDC_DEBUG=1` stderr diagnostics. Output is compact JSON on stdout (or MCP tool text); errors are `{"error":{"code","message","details"?}}` on stderr (exit 1 domain, 2 usage/`invalid_arguments`, 3 `conflict`/`undo_conflict`).
+
+### Agent tooling local-relay E2E
+
+`./scripts/e2e-agent-tooling-local-relay.sh` builds the Swift Writer, starts a local relay capture, initializes `mcode`/`claude-code` agent profiles, has the Writer create/update/delete/resurrect notes, syncs the host and a second Swift peer, checks bridge history labels and deleted-note envelopes, runs the Android `AgentToolingUiTest`/`AgentRelayE2ETest` instrumentation suites on a booted emulator, re-syncs both human peers, and runs the iOS `AgentToolingUITests` XCUITest. Evidence is written under `evidence/agent-tooling/e2e/` (`prep-summary.json`, numbered host/peer/bridge JSON, `host-db.sqlite`, `relay-capture.jsonl`, `relay.log`, `22-android-e2e.log`, `25-ios-ui-xcodebuild.log`).
 
 ### iOS
 
@@ -137,7 +162,7 @@ Requirements: macOS with Xcode 26.5 (iOS 26.5 SDK tested; deployment target iOS 
 cd /Volumes/SSD/git/markdown.city-worktrees/ios-app
 # shared core tests on iOS Simulator (package scheme; separate DerivedData avoids the CLI product name)
 (cd macos && xcodebuild test -scheme MarkdownCity-Package -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath /Volumes/SSD/DerivedData/markdown-city-ios-package)
-# app-project tests: 86 shared unit tests (incl. Device Roster Record / gate) + XCUITest UI flows incl. QR sheet/relay roles (local-relay E2E test skips unless ws://127.0.0.1:7777 is up)
+# app-project tests: 95 shared unit tests (incl. Device Roster Record / gate and agent write/roster/gate) + XCUITest UI flows incl. QR sheet/relay roles and agent History/Agents/Forget label retention (local-relay E2E test skips unless ws://127.0.0.1:7777 is up)
 xcodebuild test -project ios/MarkdownCity.xcodeproj -scheme MarkdownCity -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath /Volumes/SSD/DerivedData/markdown-city-ios
 # build unsigned Simulator app -> dist/ios/MarkdownCity.app
 ./scripts/build-ios-app.sh
@@ -166,9 +191,9 @@ export ANDROID_HOME=/Volumes/SSD/Android/sdk
 export ANDROID_AVD_HOME=/Volumes/SSD/.android/avd
 export GRADLE_USER_HOME=/Volumes/SSD/.gradle
 
-# JVM unit tests (89 tests: shared vectors, wrap reference, leak canary, conflict, relay client, relay validation/roles, QR encode/parse/import, NIP-65/NIP-66 discovery and health hysteresis, tag search/resurrection, markdown/table/title/e-ink rendering, Device Roster Record canonical JSON/validation/merge, publish cadence, readiness/caught-up/stale/forgotten gate, Note Summary Sidecar revalidation and repair migration)
+# JVM unit tests (95 tests: shared vectors, wrap reference, leak canary, conflict, relay client, relay validation/roles, QR encode/parse/import, NIP-65/NIP-66 discovery and health hysteresis, tag search/resurrection, markdown/table/title/e-ink rendering, Note History/diff builder, Device Roster Record canonical JSON/validation/merge, agent gate exclusion, publish cadence, readiness/caught-up/stale/forgotten gate, Note Summary Sidecar revalidation and repair migration)
 ./scripts/test-android.sh
-# instrumentation tests (10 tests: SQLite/search/conflict/leak/migration/relay sync, Device Roster Record gate/forget/publish revalidation, and standard + e-ink Devices roster Compose UI; needs the emulator booted and local relay on port 7777 — emulator uses ws://10.0.2.2:7777)
+# instrumentation tests (17 tests: SQLite/search/conflict/leak/migration/relay sync, Device Roster Record gate/forget/publish revalidation, standard + e-ink Devices roster and agent History/Agents Compose UI, and the Writer-driven agent-tooling local-relay E2E; needs the emulator booted and local relay on port 7777 — emulator uses ws://10.0.2.2:7777)
 (cd android && ./gradlew connectedDebugAndroidTest --console=plain)
 # build signed release APK (embeds full git commit; falls back to unknown without git)
 ./scripts/build-android-apk.sh

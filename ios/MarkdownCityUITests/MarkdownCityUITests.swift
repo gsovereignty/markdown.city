@@ -754,3 +754,199 @@ final class LocalRelayE2ETests: MarkdownCityUITestCase {
         attach(relaunched, "25-e2e-relaunch-persisted")
     }
 }
+
+
+final class AgentToolingUITests: MarkdownCityUITestCase {
+    private func localRelayReachable(port: UInt16 = 7777) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, length)
+            }
+        }
+        return result == 0
+    }
+
+    private func reveal(_ app: XCUIApplication, _ element: XCUIElement, maxSwipes: Int = 10) {
+        var swipes = 0
+        while (!element.exists || !element.isHittable) && swipes < maxSwipes {
+            app.swipeUp()
+            Thread.sleep(forTimeInterval: 0.25)
+            swipes += 1
+        }
+    }
+
+    private func revealUpward(_ app: XCUIApplication, _ element: XCUIElement, maxSwipes: Int = 10) {
+        var swipes = 0
+        while (!element.exists || !element.isHittable) && swipes < maxSwipes {
+            app.swipeDown()
+            Thread.sleep(forTimeInterval: 0.25)
+            swipes += 1
+        }
+    }
+
+    private func anyWithPrefix(_ app: XCUIApplication, _ prefix: String, labelContaining text: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS[c] %@", prefix, text)
+        ).firstMatch
+    }
+
+    func testAgentHistoryRosterDeletedNoteAndForgetLabelRetention() throws {
+        try XCTSkipUnless(localRelayReachable(), "local relay not running on ws://127.0.0.1:7777")
+        let app = launchApp(reset: true)
+        openSettings(app)
+        let importField = app.textFields["import-nsec-field"]
+        XCTAssertTrue(importField.waitForExistence(timeout: 10))
+        pasteText(Self.alicePairingPayload, into: importField, app: app)
+        dismissKeyboard(app)
+        tapButton(app, "import-nsec-button")
+        waitForLabel(anyElement(app, "settings-status"), toContain: "Identity imported:")
+        XCTAssertEqual(anyElement(app, "npub-value").label, Self.aliceNpub)
+        closeSettings(app)
+
+        // Sync Writer-created agent operations and roster records from the local relay.
+        app.buttons["sync-button"].tap()
+        waitForLabel(anyElement(app, "status-label"), toContain: "Synced:", timeout: 45)
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "0 notes pending")
+        let relayNoteRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Agent Relay Note")).firstMatch
+        XCTAssertTrue(relayNoteRow.waitForExistence(timeout: 15), "Agent Relay Note did not arrive")
+        let revivedRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Agent Revived Note")).firstMatch
+        XCTAssertTrue(revivedRow.waitForExistence(timeout: 15), "Agent Revived Note did not arrive")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Agent Gone Note")).firstMatch.exists,
+                       "deleted note must not appear as active")
+
+        // Agents subsection, gate open with agent devices, forget keeps the label.
+        openSettings(app)
+        let agents = anyElement(app, "agents-roster")
+        reveal(app, agents)
+        XCTAssertTrue(agents.waitForExistence(timeout: 5), "Agents roster subsection missing")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label == %@", "mcode (agent)")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label == %@", "claude-code (agent)")).firstMatch.waitForExistence(timeout: 5))
+        let gate = anyElement(app, "mc2-gate-status")
+        revealUpward(app, gate)
+        XCTAssertTrue(gate.waitForExistence(timeout: 5))
+        waitForLabel(gate, toContain: "open")
+        attach(app, "agent-01-agents-roster-open-gate")
+
+        let forgetMc = app.buttons.matching(NSPredicate(format: "label == %@", "Forget mcode (agent)")).firstMatch
+        reveal(app, forgetMc)
+        XCTAssertTrue(forgetMc.waitForExistence(timeout: 5), "Forget action for mcode missing")
+        forgetMc.tap()
+        waitForDialog(app, "Forget")
+        tapDialogButton(app, "Forget")
+        attach(app, "agent-02-agent-forgotten")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "Forget mcode (agent)")).firstMatch.waitForNonExistence(timeout: 5))
+        // Forgetting removes the agent roster row from the gate; its label remains resolvable in History.
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label == %@", "mcode (agent)")).firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label == %@", "claude-code (agent)")).firstMatch.waitForExistence(timeout: 5))
+        let gateAfter = anyElement(app, "mc2-gate-status")
+        revealUpward(app, gateAfter)
+        waitForLabel(gateAfter, toContain: "open")
+        closeSettings(app)
+
+        // Agent history rows: actor, action, time, current/superseded, and unified diff.
+        relayNoteRow.tap()
+        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
+        let historyButton = app.buttons["history-button"]
+        XCTAssertTrue(historyButton.waitForExistence(timeout: 5))
+        historyButton.tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        let versionRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "history-version-"))
+        let newestRow = versionRows.element(boundBy: 0)
+        XCTAssertTrue(newestRow.waitForExistence(timeout: 10))
+        XCTAssertGreaterThanOrEqual(versionRows.count, 2)
+        XCTAssertTrue(newestRow.label.contains("Agent Relay Note"), "newest row: \(newestRow.label)")
+        XCTAssertTrue(newestRow.label.contains("Edited"), "newest row: \(newestRow.label)")
+        XCTAssertTrue(newestRow.label.contains("Current"), "newest row: \(newestRow.label)")
+        XCTAssertTrue(anyWithPrefix(app, "history-actor-", labelContaining: "claude-code (agent)").waitForExistence(timeout: 5))
+        let olderRow = versionRows.matching(NSPredicate(format: "label CONTAINS[c] %@", "Created")).firstMatch
+        XCTAssertTrue(olderRow.waitForExistence(timeout: 5), "older Created row missing")
+        XCTAssertTrue(olderRow.label.contains("Superseded"), "older row: \(olderRow.label)")
+        XCTAssertTrue(anyWithPrefix(app, "history-actor-", labelContaining: "mcode (agent)").waitForExistence(timeout: 5))
+        attach(app, "agent-03-history-attribution-rows")
+
+        // Diff toggle compares the current version with the preceding revision.
+        newestRow.tap()
+        XCTAssertTrue(anyElement(app, "history-preview-body").waitForExistence(timeout: 10))
+        let diffToggle = app.buttons["history-diff-toggle"]
+        XCTAssertTrue(diffToggle.waitForExistence(timeout: 5))
+        diffToggle.tap()
+        let diffLineAdded = app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "+line two")).firstMatch
+        let diffLineRemoved = app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "-line one")).firstMatch
+        XCTAssertTrue(diffLineAdded.waitForExistence(timeout: 5), "unified diff added line missing")
+        XCTAssertTrue(diffLineRemoved.exists, "unified diff removed line missing")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "--- before")).firstMatch.exists)
+        attach(app, "agent-04-history-unified-diff")
+
+        // Older version preview still offers Restore.
+        app.buttons["history-preview-back"].tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        olderRow.tap()
+        XCTAssertTrue(anyElement(app, "history-preview-body").waitForExistence(timeout: 10))
+        let restoreButton = app.buttons["history-restore-button"]
+        XCTAssertTrue(restoreButton.waitForExistence(timeout: 5))
+        XCTAssertEqual(restoreButton.label, "Restore this version")
+        XCTAssertTrue(restoreButton.isEnabled)
+        app.buttons["history-preview-back"].tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        app.buttons["history-close"].tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForNonExistence(timeout: 10))
+        app.buttons["back-button"].tap()
+        XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
+
+        // Deleted note history is reachable and Resurrect restores it.
+        let deletedToggle = app.buttons["history-deleted-toggle"]
+        XCTAssertTrue(deletedToggle.waitForExistence(timeout: 5))
+        deletedToggle.tap()
+        XCTAssertTrue(anyElement(app, "deleted-notes-list").waitForExistence(timeout: 10))
+        let deletedRow = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS[c] %@", "deleted-note-", "Agent Gone Note")
+        ).firstMatch
+        XCTAssertTrue(deletedRow.waitForExistence(timeout: 10), "deleted note row missing")
+        deletedRow.tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        let deletedRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "history-version-"))
+        let deleteRow = deletedRows.element(boundBy: 0)
+        XCTAssertTrue(deleteRow.waitForExistence(timeout: 10))
+        XCTAssertTrue(deleteRow.label.contains("Deleted"), "delete row: \(deleteRow.label)")
+        XCTAssertTrue(deleteRow.label.contains("Current"), "delete row: \(deleteRow.label)")
+        XCTAssertTrue(anyWithPrefix(app, "history-actor-", labelContaining: "claude-code (agent)").waitForExistence(timeout: 5))
+        deleteRow.tap()
+        XCTAssertTrue(anyElement(app, "history-preview-body").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["This version deleted the note."].waitForExistence(timeout: 5))
+        attach(app, "agent-05-deleted-history-preview")
+        app.buttons["history-preview-back"].tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForExistence(timeout: 10))
+        let putRow = deletedRows.matching(NSPredicate(format: "label CONTAINS[c] %@", "Created")).firstMatch
+        XCTAssertTrue(putRow.waitForExistence(timeout: 5))
+        XCTAssertTrue(anyWithPrefix(app, "history-actor-", labelContaining: "mcode (agent)").waitForExistence(timeout: 5))
+        putRow.tap()
+        XCTAssertTrue(anyElement(app, "history-preview-body").waitForExistence(timeout: 10))
+        let resurrectButton = app.buttons["history-restore-button"]
+        XCTAssertTrue(resurrectButton.waitForExistence(timeout: 5))
+        XCTAssertEqual(resurrectButton.label, "Resurrect this version")
+        XCTAssertTrue(resurrectButton.isEnabled)
+        attach(app, "agent-06-deleted-history-resurrect-button")
+        resurrectButton.tap()
+        XCTAssertTrue(app.buttons["history-close"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Agent Gone Note"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["gone body"].waitForExistence(timeout: 5))
+        attach(app, "agent-07-resurrected-note")
+        app.buttons["back-button"].tap()
+        XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
+        // Switch the list back from Deleted notes to active notes.
+        let toggleBack = app.buttons["history-deleted-toggle"]
+        if toggleBack.exists { toggleBack.tap() }
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Agent Gone Note")).firstMatch.waitForExistence(timeout: 10))
+        waitForLabel(anyElement(app, "status-label"), toContain: "Restored version")
+    }
+}
+

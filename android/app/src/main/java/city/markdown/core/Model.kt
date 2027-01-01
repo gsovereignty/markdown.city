@@ -33,8 +33,51 @@ data class NoteVersion(
     val device: String,
 )
 
+/**
+ * One history row for a note including puts and delete tombstones (Agent Tooling Spec §12.1).
+ * `opKind` is `put` or `delete`; `action` is `created`, `edited`, or `deleted`;
+ * `superseded` is the inverse of `isCurrent` (only the winning operation is current).
+ */
+data class NoteHistoryEntry(
+    val opId: String,
+    val opKind: String,
+    val timestamp: Long,
+    val action: String,
+    val title: String,
+    val body: String,
+    val tags: List<String>,
+    val device: String,
+    val isCurrent: Boolean,
+    val superseded: Boolean,
+)
+
+/** Summary of a tombstoned note for the Deleted notes view (title/body from its last put). */
+data class DeletedNoteSummary(
+    val noteId: String,
+    val title: String,
+    val body: String,
+    val tags: List<String>,
+    val deletedAt: Long,
+    val deleteOpId: String,
+    val lastPutOpId: String?,
+)
+
 /** Builds the note history list (newest first) from the operations store. */
 object NoteHistory {
+    /** Builds a Deleted notes row from the tombstoned projection and its operation log. */
+    fun deletedSummary(note: Note, ops: List<Operation>): DeletedNoteSummary {
+        val lastPut = ops.filter { it.op == "put" }.maxWithOrNull { a, b -> Operation.compare(a, b) }
+        return DeletedNoteSummary(
+            noteId = note.id,
+            title = lastPut?.title ?: "",
+            body = lastPut?.body ?: "",
+            tags = lastPut?.tags ?: emptyList(),
+            deletedAt = note.updatedAt,
+            deleteOpId = note.winOpId,
+            lastPutOpId = lastPut?.opId,
+        )
+    }
+    /** Saved put-only snapshots (newest first), retained for restore/preview compatibility. */
     fun versions(ops: List<Operation>): List<NoteVersion> {
         val seen = HashSet<String>()
         return ops
@@ -50,6 +93,46 @@ object NoteHistory {
                     device = it.device,
                 )
             }
+    }
+
+    /**
+     * Full history entries (puts and deletes, including superseded/losing operations) ordered
+     * newest-first by total order. The chronologically first put is `created`; later puts are
+     * `edited`; deletes are `deleted`. `currentWinOpId` is the note projection's `win_op_id`.
+     */
+    fun entries(ops: List<Operation>, currentWinOpId: String?): List<NoteHistoryEntry> {
+        val unique = LinkedHashMap<String, Operation>()
+        for (op in ops) if (!unique.containsKey(op.opId)) unique[op.opId] = op
+        val ascending = unique.values.sortedWith { a, b -> Operation.compare(a, b) }
+        val firstPutId = ascending.firstOrNull { it.op == "put" }?.opId
+        return ascending.reversed().map { op ->
+            val isPut = op.op == "put"
+            val action = when {
+                !isPut -> "deleted"
+                op.opId == firstPutId -> "created"
+                else -> "edited"
+            }
+            val isCurrent = currentWinOpId != null && op.opId == currentWinOpId
+            NoteHistoryEntry(
+                opId = op.opId,
+                opKind = op.op,
+                timestamp = op.ts,
+                action = action,
+                title = if (isPut) (op.title ?: "") else "",
+                body = if (isPut) (op.body ?: "") else "",
+                tags = if (isPut) (op.tags ?: emptyList()) else emptyList(),
+                device = op.device,
+                isCurrent = isCurrent,
+                superseded = !isCurrent,
+            )
+        }
+    }
+
+    /** The entry immediately preceding [opId] in total order (the next older revision), if any. */
+    fun previousEntry(entries: List<NoteHistoryEntry>, opId: String): NoteHistoryEntry? {
+        val idx = entries.indexOfFirst { it.opId == opId }
+        if (idx < 0) return null
+        return entries.getOrNull(idx + 1)
     }
 }
 

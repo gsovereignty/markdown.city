@@ -563,4 +563,108 @@ class ClientStateTest {
         assertTrue(result is IngestOutcome.Applied)
         assertEquals("Groceries", b.store.getNote(n.id)!!.title)
     }
+
+    @Test fun agentDevicesExcludedFromGateAndActorsResolve() {
+        val host = "11111111-1111-4111-8111-111111111111"
+        val human = "22222222-2222-4222-8222-222222222222"
+        val agent = "33333333-3333-4333-8333-333333333333"
+        val now = 1_766_700_000_000L
+        val build = ClientBuildInfo("1.0.0", 1, "0123456789abcdef0123456789abcdef01234567", "release")
+        val key = OperationKey(now, 0, host, "a".repeat(32))
+        val frontier = ClientFrontier(mapOf(host to FrontierEntry(1, key)))
+        val hostState = sampleState(device = host, updatedAt = now, lastSyncedAt = now, frontier = frontier)
+        val humanState = sampleState(device = human, updatedAt = now, lastSyncedAt = now, frontier = frontier)
+        val agentCaps = listOf("agent", "agent-name-mcode", "agent-write-1", "client-state-1", "mc1")
+        // Agent record is stale, has no frontier, and deliberately lacks mc2; it still must not block.
+        val agentState = sampleState(
+            device = agent,
+            updatedAt = now - ClientState.STALE_AFTER_MS - 1,
+            lastSyncedAt = now - ClientState.STALE_AFTER_MS - 1,
+            capabilities = agentCaps,
+            frontier = ClientFrontier.EMPTY,
+            build = build,
+        )
+        val gate = ClientStateRules.evaluate(
+            featureId = "mc2", ownDeviceId = host, nowMs = now, freshSync = true,
+            localFrontier = frontier, records = listOf(hostState, humanState, agentState),
+            authorDevices = emptySet(), forgotten = emptySet(),
+        )
+        assertTrue(gate.allowed)
+        assertTrue(gate.blockers.isEmpty())
+        val agentEntry = gate.devices.first { it.deviceId == agent }
+        assertTrue(agentEntry.isAgent)
+        assertEquals("mcode", agentEntry.agentName)
+        assertEquals("mcode (agent)", agentEntry.label)
+        assertFalse(agentEntry.blocked)
+        assertTrue(agentEntry.reasons.isEmpty())
+        val humanEntry = gate.devices.first { it.deviceId == human }
+        assertFalse(humanEntry.isAgent)
+        assertFalse(humanEntry.blocked)
+
+        // Forgetting an agent removes its roster row from the gate; label resolution still works.
+        val forgottenAgentGate = ClientStateRules.evaluate(
+            featureId = "mc2", ownDeviceId = host, nowMs = now, freshSync = true,
+            localFrontier = frontier, records = listOf(hostState, humanState, agentState),
+            authorDevices = emptySet(), forgotten = setOf(agent),
+        )
+        assertTrue(forgottenAgentGate.allowed)
+        assertTrue(forgottenAgentGate.devices.none { it.deviceId == agent })
+        assertEquals("mcode (agent)", ClientStateRules.resolveActor(agent, host, listOf(hostState, humanState, agentState)).deviceLabel)
+
+        // A human device lacking a requirement still blocks even with an agent present.
+        val oldHuman = sampleState(device = human, updatedAt = now, lastSyncedAt = now, capabilities = listOf("client-state-1", "mc1"), frontier = frontier)
+        val blockedGate = ClientStateRules.evaluate(
+            featureId = "mc2", ownDeviceId = host, nowMs = now, freshSync = true,
+            localFrontier = frontier, records = listOf(hostState, oldHuman, agentState),
+            authorDevices = emptySet(), forgotten = emptySet(),
+        )
+        assertFalse(blockedGate.allowed)
+        assertEquals(listOf(human), blockedGate.blockers.map { it.deviceId })
+
+        // Actor resolution: self, agent, roster device, unknown.
+        val records = listOf(hostState, humanState, agentState)
+        val selfActor = ClientStateRules.resolveActor(host, host, records)
+        assertEquals("this-device", selfActor.deviceType)
+        assertEquals("This device", selfActor.deviceLabel)
+        assertNull(selfActor.agentName)
+        val agentActor = ClientStateRules.resolveActor(agent, host, records)
+        assertEquals("agent", agentActor.deviceType)
+        assertEquals("mcode (agent)", agentActor.deviceLabel)
+        assertEquals("mcode", agentActor.agentName)
+        assertEquals(agent, agentActor.agentDeviceId)
+        assertNotNull(agentActor.build)
+        val deviceActor = ClientStateRules.resolveActor(human, host, records)
+        assertEquals("device", deviceActor.deviceType)
+        assertEquals(human.take(8), deviceActor.deviceLabel)
+        assertNull(deviceActor.agentName)
+        val unknown = "99999999-9999-4999-8999-999999999999"
+        val unknownActor = ClientStateRules.resolveActor(unknown, host, records)
+        assertEquals("unknown", unknownActor.deviceType)
+        assertEquals(unknown.take(8), unknownActor.deviceLabel)
+    }
+
+    @Test fun legacyClientStateSeqMigratesToHostPerDeviceKey() = runBlocking {
+        val identity = SyncEngine.newIdentity()
+        val host = "44444444-4444-4444-8444-444444444444"
+        val store = TestStore()
+        store.setSetting("device_id", host)
+        store.setSetting(SyncEngine.legacyClientStateSeqKey, "7")
+        val engine = SyncEngine(store, identity) { 1_766_700_000_000L }
+        assertEquals(host, engine.deviceId)
+        assertEquals("7", store.getSetting(SyncEngine.clientStateSeqKey(host)))
+        val agentKey = SyncEngine.clientStateSeqKey("55555555-5555-4555-8555-555555555555")
+        assertEquals("client_state_seq:55555555-5555-4555-8555-555555555555", agentKey)
+        assertNull(store.getSetting(agentKey))
+        // Reopening keeps the existing host key.
+        val reopened = SyncEngine(store, identity) { 1_766_700_000_000L }
+        assertEquals(host, reopened.deviceId)
+        assertEquals("7", store.getSetting(SyncEngine.clientStateSeqKey(host)))
+        // Next own publish continues from the migrated host key.
+        val fresh = TestStore()
+        val a = SyncEngine(fresh, identity) { 1_766_700_000_000L }
+        a.setRelays(listOf("wss://relay.example"))
+        val transport = ClientStateTestTransport()
+        a.sync(transport)
+        assertEquals("1", fresh.getSetting(SyncEngine.clientStateSeqKey(a.deviceId)))
+    }
 }

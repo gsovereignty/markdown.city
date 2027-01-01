@@ -27,7 +27,16 @@ public final class AppModel: ObservableObject {
     @Published public var showSyncDetails: Bool = false
     @Published public var showHistory: Bool = false
     @Published public var historyVersions: [NoteVersion] = []
+    @Published public var historyEntries: [NoteHistoryEntry] = []
+    /// Note whose history is open (may be a deleted note opened from Deleted notes).
+    @Published public var historyNoteId: String? = nil
+    /// True when the history's note projection is a delete tombstone (enables Resurrect).
+    @Published public var historyNoteDeleted: Bool = false
     @Published public var historyPreviewOpId: String? = nil
+    /// Deleted notes (tombstoned projections with last put content) for history/resurrect.
+    @Published public var deletedNotes: [DeletedNoteSummary] = []
+    /// Whether the note list shows deleted notes instead of live notes.
+    @Published public var showDeletedNotes: Bool = false
     @Published public var showUnsavedDialog: Bool = false
     /// Winning mc2 sidecar (AI summary/keywords) for the selected note's current saved revision.
     @Published public var selectedMeta: Sidecar? = nil
@@ -46,6 +55,10 @@ public final class AppModel: ObservableObject {
 
     public var historyPreview: NoteVersion? {
         historyPreviewOpId.flatMap { id in historyVersions.first { $0.opId == id } }
+    }
+
+    public var historyPreviewEntry: NoteHistoryEntry? {
+        historyPreviewOpId.flatMap { id in historyEntries.first { $0.opId == id } }
     }
 
     private enum PendingAction {
@@ -89,6 +102,11 @@ public final class AppModel: ObservableObject {
             statusMessage = "Load error: \(error.localizedDescription)"
         }
         pendingCount = (try? store.outboxPendingCount()) ?? 0
+        let deleted = (try? store.listDeletedNotes()) ?? []
+        deletedNotes = deleted.map { n in
+            let ops = (try? store.allOps(noteId: n.id)) ?? []
+            return NoteHistory.deletedSummary(note: n, ops: ops)
+        }
         reconcileSelection()
         refreshSelectedMeta()
         refreshClientRoster()
@@ -268,49 +286,124 @@ public final class AppModel: ObservableObject {
 
     /// Opens the saved-version history for the currently selected note, newest first.
     public func openHistory() {
-        guard let id = selectedId else { return }
+        openHistory(noteId: selectedId)
+    }
+
+    /// Opens full history (puts and deletes) for any note, including a deleted note.
+    public func openHistory(noteId: String?) {
+        guard let id = noteId else { return }
+        historyNoteId = id
         do {
-            historyVersions = NoteHistory.versions(from: try store.allOps(noteId: id))
+            let ops = try store.allOps(noteId: id)
+            let note = try store.getNote(id)
+            historyEntries = NoteHistory.entries(from: ops, currentWinOpId: note?.winOpId)
+            historyVersions = NoteHistory.versions(from: ops)
+            historyNoteDeleted = note?.deleted ?? false
         } catch {
+            historyEntries = []
             historyVersions = []
+            historyNoteDeleted = false
             statusMessage = "History error: \(error.localizedDescription)"
         }
-        historyPreviewOpId = historyVersions.first?.opId
+        historyPreviewOpId = historyEntries.first?.opId
         showHistory = true
     }
 
     public func closeHistory() {
         showHistory = false
         historyPreviewOpId = nil
+        historyNoteId = nil
+        historyNoteDeleted = false
     }
 
     public func selectHistoryVersion(_ opId: String) {
-        if historyVersions.contains(where: { $0.opId == opId }) {
+        if historyEntries.contains(where: { $0.opId == opId }) {
             historyPreviewOpId = opId
         }
     }
 
     public func isCurrentHistoryVersion(_ version: NoteVersion) -> Bool {
-        guard let id = selectedId, let note = try? store.getNote(id) else { return false }
+        guard let id = historyNoteId ?? selectedId, let note = try? store.getNote(id) else { return false }
         return note.winOpId == version.opId
+    }
+
+    /// Resolves a history row's actor label (This device, agent, device, or short id).
+    public func historyActor(for entry: NoteHistoryEntry) -> DeviceActor {
+        let records = (try? store.listClientStates()) ?? []
+        return ClientStateRules.resolveActor(deviceId: entry.device, ownDeviceId: engine.deviceId, records: records)
+    }
+
+    /// Diff between `entry` and the immediately preceding revision by total order.
+    public func historyDiff(for entry: NoteHistoryEntry) -> NoteDiff {
+        let previous = NoteHistory.previousEntry(in: historyEntries, opId: entry.opId)
+        return NoteDiffBuilder.diff(
+            beforeTitle: previous?.title ?? "",
+            beforeBody: previous?.body ?? "",
+            beforeTags: previous?.tags ?? [],
+            afterTitle: entry.title,
+            afterBody: entry.body,
+            afterTags: entry.tags
+        )
     }
 
     /// Restores an older version by saving its content as a new edit (keeps full history, syncs).
     @discardableResult
     public func restoreHistoryVersion(_ version: NoteVersion) -> Bool {
-        guard let id = selectedId else { return false }
-        guard let existing = try? store.getNote(id), !existing.deleted else {
+        guard let id = historyNoteId ?? selectedId else { return false }
+        guard let existing = try? store.getNote(id) else {
             statusMessage = "This note was deleted on another device."
             closeHistory()
             refresh()
             return false
+        }
+        if existing.deleted {
+            return resurrectFromHistory(noteId: id, sourceOpId: version.opId, timestamp: version.timestamp)
         }
         do {
             _ = try engine.updateNote(id: id, title: version.title, body: version.body, tags: version.tags)
             loadDraft(id)
             refresh()
             readingMode = true
-            statusMessage = "Restored version from \(formatDate(version.timestamp)) (queued for sync)"
+            statusMessage = "Restored version from \(formatDate(version.timestamp)) (new edit, queued for sync)"
+            closeHistory()
+            return true
+        } catch {
+            statusMessage = "Restore failed: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Restores a put entry from history, resurrecting the note when it is deleted.
+    @discardableResult
+    public func restoreHistoryEntry(_ entry: NoteHistoryEntry) -> Bool {
+        guard entry.opKind == "put" else { return false }
+        guard let id = historyNoteId ?? selectedId else { return false }
+        guard let existing = try? store.getNote(id) else { return false }
+        if existing.deleted {
+            return resurrectFromHistory(noteId: id, sourceOpId: entry.opId, timestamp: entry.timestamp)
+        }
+        do {
+            _ = try engine.updateNote(id: id, title: entry.title, body: entry.body, tags: entry.tags)
+            loadDraft(id)
+            refresh()
+            readingMode = true
+            statusMessage = "Restored version from \(formatDate(entry.timestamp)) (new edit, queued for sync)"
+            closeHistory()
+            return true
+        } catch {
+            statusMessage = "Restore failed: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func resurrectFromHistory(noteId: String, sourceOpId: String, timestamp: Int64) -> Bool {
+        do {
+            _ = try engine.resurrectNote(id: noteId, sourceOpId: sourceOpId)
+            selectedId = noteId
+            loadDraft(noteId)
+            refresh()
+            readingMode = true
+            statusMessage = "Restored version from \(formatDate(timestamp)) (new edit, queued for sync)"
             closeHistory()
             return true
         } catch {

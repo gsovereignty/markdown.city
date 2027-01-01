@@ -165,8 +165,10 @@ public final class SyncEngine {
     public static let clientStateRescanSettingKey = "client_state_rescan_v1"
     /// Local exclusion list of forgotten device ids (JSON array, settings key).
     public static let forgottenDevicesKey = "forgotten_devices"
-    /// Persisted queued mc3 sequence number (settings key).
-    public static let clientStateSeqKey = "client_state_seq"
+    /// Legacy single-device sequence key (migrated per device on first open).
+    public static let legacyClientStateSeqKey = "client_state_seq"
+    /// Per-device sequence key: client_state_seq:<device-id> (§4.3).
+    public static func clientStateSeqKey(for deviceId: String) -> String { "client_state_seq:" + deviceId }
 
     public let store: SQLiteStore
     public private(set) var identityPriv: [UInt8]
@@ -194,6 +196,12 @@ public final class SyncEngine {
             let d = Operation.randomUUID()
             try store.setSetting("device_id", d)
             self.deviceId = d
+        }
+        // Per-device client-state sequence keys: migrate the legacy host value once.
+        let hostSeqKey = SyncEngine.clientStateSeqKey(for: self.deviceId)
+        if let legacySeq = try store.getSetting(SyncEngine.legacyClientStateSeqKey),
+           try store.getSetting(hostSeqKey) == nil {
+            try store.setSetting(hostSeqKey, legacySeq)
         }
 
         // URLs stay in the legacy `relays` array; optional NIP-65 read/write roles live in `relay_entries`.
@@ -529,7 +537,200 @@ public final class SyncEngine {
     }
 
     public func listNotes() throws -> [Note] { try store.listNotes() }
+    public func listDeletedNotes() throws -> [Note] { try store.listDeletedNotes() }
     public func searchNotes(_ q: String) throws -> [Note] { try store.searchNotes(q) }
+
+    /// Resurrects a deleted note from a historical `put` version, preserving its `created_at`
+    /// and writing a newer winning put attributed to this device (§10.3).
+    public func resurrectNote(id: String, sourceOpId: String) throws -> Note {
+        guard let existing = try store.getNote(id) else { throw StoreError.invalid("note not found: \(id)") }
+        guard existing.deleted else { throw StoreError.invalid("note is not deleted: \(id)") }
+        guard let src = try store.op(noteId: id, opId: sourceOpId), src.op == "put" else {
+            throw StoreError.invalid("version not found: \(sourceOpId)")
+        }
+        let winnerTs = max(existing.winTs, try store.maxOpTs(noteId: id))
+        let t = max(now(), winnerTs + 1)
+        let op = Operation(
+            v: 1, op: "put", id: id,
+            title: src.title ?? "", body: src.body ?? "", tags: src.tags ?? [],
+            createdAt: src.createdAt ?? existing.createdAt, updatedAt: t,
+            device: deviceId, opId: Operation.randomOpId()
+        )
+        try persistLocal(op)
+        return try store.getNote(id)!
+    }
+
+    // MARK: agent writer (§4, §7, §10)
+
+    private func validateAgentIdentity(agentDeviceId: String, slug: String) throws {
+        guard AgentWriteValidation.isValidAgentDeviceId(agentDeviceId) else {
+            throw AgentWriteError("agent_invalid", "agent device id must be a lowercase UUID v4")
+        }
+        guard AgentWriteValidation.isValidSlug(slug) else {
+            throw AgentWriteError("agent_invalid", "invalid agent name slug")
+        }
+        if agentDeviceId == deviceId || (try? store.getSetting("device_id")) == agentDeviceId {
+            throw AgentWriteError("agent_invalid", "agent device id must differ from host device id")
+        }
+    }
+
+    public func agentCapabilities(slug: String) -> [String] {
+        ["agent", "agent-name-" + slug, "agent-write-1", "client-state-1", "mc1", "mc2"]
+    }
+
+    private func ensureAgentStateLocked(agentDeviceId: String, slug: String, force: Bool) throws -> (seq: Int64, queued: Bool) {
+        let caps = agentCapabilities(slug: slug)
+        let build = BuildInfo.current
+        let platform = ClientState.platformMacOS
+        let existing = try store.clientState(forDevice: agentDeviceId)
+        let changed = force || existing == nil || existing!.build != build || existing!.capabilities != caps || existing!.platform != platform
+        if !changed, let ex = existing { return (ex.seq, false) }
+        let key = SyncEngine.clientStateSeqKey(for: agentDeviceId)
+        let currentSeq = (try store.getSetting(key)).flatMap { Int64($0) } ?? 0
+        let seq = max(max(currentSeq + 1, (existing?.seq ?? 0) + 1), 1)
+        let t = max(now(), 1)
+        let state = ClientState(
+            device: agentDeviceId,
+            platform: platform,
+            build: build,
+            capabilities: caps,
+            seq: seq,
+            updatedAt: t,
+            lastSyncedAt: t,
+            frontier: localFrontier()
+        )
+        let (rumor, _) = GiftWrap.makeClientStateRumor(state: state, identityPubHex: identityPubHex)
+        guard let rumorId = rumor.id else { throw AgentWriteError("internal_error", "rumor id failed") }
+        let wrap = try GiftWrap.createClientStateWrap(state: state, identityPriv: identityPriv, identityPubHex: identityPubHex, nowMs: t)
+        guard let wrapId = wrap.id else { throw AgentWriteError("internal_error", "wrap id failed") }
+        _ = try store.applyClientStateLocked(state, rumorId: rumorId, receivedAt: t)
+        try store.addOutbox(noteId: "client:" + agentDeviceId, opId: "client-state-\(seq)", wrapEventId: wrapId, wrapJson: wrap.signedJSON(), createdAt: t)
+        try store.markProcessed(wrapId, at: t)
+        try store.setSetting(key, "\(seq)")
+        return (seq, true)
+    }
+
+    /// Creates/updates and queues the Agent Device Roster Record if missing, changed, or forced.
+    @discardableResult
+    public func ensureAgentState(agentDeviceId: String, agentName: String, force: Bool = false) throws -> (seq: Int64, queued: Bool) {
+        try validateAgentIdentity(agentDeviceId: agentDeviceId, slug: agentName)
+        return try store.withImmediateTransaction {
+            try ensureAgentStateLocked(agentDeviceId: agentDeviceId, slug: agentName, force: force)
+        }
+    }
+
+    /// Atomic checked writer mutation for an Agent Device ID (§7, §10).
+    public func agentWrite(
+        action: AgentWriteAction,
+        agentDeviceId: String,
+        agentName: String,
+        noteId: String?,
+        expectedOpId: String?,
+        sourceOpId: String?,
+        content: AgentContent?
+    ) throws -> AgentWriteResult {
+        try validateAgentIdentity(agentDeviceId: agentDeviceId, slug: agentName)
+        if let content = content { try AgentWriteValidation.validateContent(content) }
+        if action == .delete {
+            if content != nil { throw AgentWriteError.invalid("delete request must not include content") }
+        } else if content == nil {
+            throw AgentWriteError.invalid("content is required")
+        }
+        if let id = noteId, !AgentWriteValidation.isValidNoteId(id) { throw AgentWriteError.invalid("invalid note_id") }
+        if let id = expectedOpId, !AgentWriteValidation.isValidOpId(id) { throw AgentWriteError.invalid("invalid expected_op_id") }
+        if let id = sourceOpId, !AgentWriteValidation.isValidOpId(id) { throw AgentWriteError.invalid("invalid source_op_id") }
+        switch action {
+        case .create:
+            if noteId != nil || expectedOpId != nil { throw AgentWriteError.invalid("create must not include note_id or expected_op_id") }
+            if sourceOpId != nil { throw AgentWriteError.invalid("create must not include source_op_id") }
+        case .append, .update, .restore, .delete:
+            if noteId == nil { throw AgentWriteError.invalid("missing note_id") }
+            if expectedOpId == nil { throw AgentWriteError.invalid("missing expected_op_id") }
+        case .resurrect:
+            if noteId == nil { throw AgentWriteError.invalid("missing note_id") }
+            if expectedOpId == nil { throw AgentWriteError.invalid("missing expected_op_id") }
+            if sourceOpId == nil { throw AgentWriteError.invalid("missing source_op_id") }
+        }
+        return try store.withImmediateTransaction {
+            let tNow = now()
+            var newOp: Operation
+            var previousRevision: String? = nil
+            var resultCreatedAt: Int64
+            var resultUpdatedAt: Int64
+            if action == .create {
+                var newId = Operation.randomUUID()
+                while (try? store.getNote(newId)) != nil { newId = Operation.randomUUID() }
+                let c = content!
+                let ts = max(tNow, 1)
+                newOp = Operation(v: 1, op: "put", id: newId, title: c.title, body: c.body, tags: c.tags, createdAt: ts, updatedAt: ts, device: agentDeviceId, opId: Operation.randomOpId())
+                resultCreatedAt = ts
+                resultUpdatedAt = ts
+            } else {
+                let id = noteId!
+                guard let existing = try store.getNote(id) else {
+                    throw AgentWriteError("note_not_found", "note not found: \(id)")
+                }
+                let existingWinnerTs = max(existing.winTs, try store.maxOpTs(noteId: id))
+                if action == .resurrect {
+                    if !existing.deleted { throw AgentWriteError("not_deleted", "note is not deleted") }
+                    if existing.winOpId != expectedOpId! {
+                        throw AgentWriteError.conflict(currentRevision: existing.winOpId.isEmpty ? nil : existing.winOpId, deleted: existing.deleted, updatedAt: existing.updatedAt)
+                    }
+                    guard let srcId = sourceOpId, let srcOp = try store.op(noteId: id, opId: srcId), srcOp.op == "put" else {
+                        throw AgentWriteError("version_not_found", "source put operation not found")
+                    }
+                    let c = content!
+                    if (srcOp.title ?? "") != c.title || (srcOp.body ?? "") != c.body || (srcOp.tags ?? []) != c.tags {
+                        throw AgentWriteError("version_not_found", "source operation content does not match")
+                    }
+                    let ts = max(tNow, existingWinnerTs + 1)
+                    let createdAt = srcOp.createdAt ?? ts
+                    newOp = Operation(v: 1, op: "put", id: id, title: c.title, body: c.body, tags: c.tags, createdAt: createdAt, updatedAt: ts, device: agentDeviceId, opId: Operation.randomOpId())
+                    previousRevision = existing.winOpId
+                    resultCreatedAt = createdAt
+                    resultUpdatedAt = ts
+                } else {
+                    if existing.deleted { throw AgentWriteError("note_deleted", "note is deleted: \(id)") }
+                    if existing.winOpId != expectedOpId! {
+                        throw AgentWriteError.conflict(currentRevision: existing.winOpId.isEmpty ? nil : existing.winOpId, deleted: existing.deleted, updatedAt: existing.updatedAt)
+                    }
+                    let ts = max(tNow, existingWinnerTs + 1)
+                    previousRevision = existing.winOpId
+                    if action == .delete {
+                        newOp = Operation(v: 1, op: "delete", id: id, deletedAt: ts, device: agentDeviceId, opId: Operation.randomOpId())
+                        resultCreatedAt = existing.createdAt
+                        resultUpdatedAt = ts
+                    } else {
+                        let c = content!
+                        newOp = Operation(v: 1, op: "put", id: id, title: c.title, body: c.body, tags: c.tags, createdAt: existing.createdAt, updatedAt: ts, device: agentDeviceId, opId: Operation.randomOpId())
+                        resultCreatedAt = existing.createdAt
+                        resultUpdatedAt = ts
+                    }
+                }
+            }
+            let (rumor, _) = GiftWrap.makeRumor(op: newOp, identityPubHex: identityPubHex)
+            guard let rumorId = rumor.id else { throw AgentWriteError("internal_error", "rumor id failed") }
+            let wrap = try GiftWrap.createWrap(op: newOp, identityPriv: identityPriv, identityPubHex: identityPubHex, nowMs: max(tNow, 1))
+            guard let wrapId = wrap.id else { throw AgentWriteError("internal_error", "wrap id failed") }
+            let stamp = max(tNow, 1)
+            _ = try store.applyOperationLocked(newOp, rumorId: rumorId)
+            try store.addOutbox(noteId: newOp.id, opId: newOp.opId, wrapEventId: wrapId, wrapJson: wrap.signedJSON(), createdAt: stamp)
+            try store.markProcessed(wrapId, at: stamp)
+            let (_, queued) = try ensureAgentStateLocked(agentDeviceId: agentDeviceId, slug: agentName, force: false)
+            let projection = try store.getNote(newOp.id)
+            return AgentWriteResult(
+                noteId: newOp.id,
+                opId: newOp.opId,
+                opKind: newOp.op,
+                previousRevision: previousRevision,
+                createdAt: resultCreatedAt,
+                updatedAt: resultUpdatedAt,
+                deleted: newOp.op == "delete",
+                note: newOp.op == "delete" ? nil : projection,
+                agentRecordQueued: queued
+            )
+        }
+    }
 
     // MARK: mc3 client-state roster, readiness and gate
 
@@ -964,7 +1165,8 @@ public final class SyncEngine {
         let caps = currentCapabilities()
         guard cadenceShouldPublish(nowMs: nowMs, frontier: frontier, build: build, capabilities: caps) else { return 0 }
         let last = try? store.clientState(forDevice: deviceId)
-        let seq = max(settingInt(SyncEngine.clientStateSeqKey) + 1, (last?.seq ?? 0) + 1)
+        let seqKey = SyncEngine.clientStateSeqKey(for: deviceId)
+        let seq = max(settingInt(seqKey) + 1, (last?.seq ?? 0) + 1)
         let state = ClientState(
             device: deviceId,
             platform: BuildInfo.platform,
@@ -982,7 +1184,7 @@ public final class SyncEngine {
         let wrapJson = wrap.signedJSON()
         do {
             try store.storeLocalClientState(state, rumorId: rumorId, wrap: wrap, wrapJson: wrapJson, now: nowMs)
-            try store.setSetting(SyncEngine.clientStateSeqKey, "\(seq)")
+            try store.setSetting(seqKey, "\(seq)")
         } catch {
             return 0
         }

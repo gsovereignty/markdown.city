@@ -73,4 +73,43 @@ class NoteHistoryTest {
         assertEquals(4, store.outboxPendingCount())
         assertEquals(after.first().opId, restored.winOpId)
     }
+
+    @Test
+    fun entriesIncludeDeletesActionsAndSupersededState() {
+        val ops = listOf(
+            put("0000000000000001", 1_000L, "device-a", "One", "body one", listOf("a")),
+            put("0000000000000002", 2_000L, "device-a", "Two", "body two", emptyList()),
+            Operation(
+                op = "delete",
+                id = noteId,
+                deletedAt = 3_000L,
+                device = "device-b",
+                opId = "0000000000000003",
+            ),
+            put("0000000000000004", 4_000L, "device-b", "Four", "body four", listOf("x")),
+        )
+        val entries = NoteHistory.entries(ops, currentWinOpId = "0000000000000004")
+        assertEquals(listOf("0000000000000004", "0000000000000003", "0000000000000002", "0000000000000001"), entries.map { it.opId })
+        assertEquals(listOf("edited", "deleted", "edited", "created"), entries.map { it.action })
+        assertEquals(listOf("put", "delete", "put", "put"), entries.map { it.opKind })
+        assertEquals(listOf(true, false, false, false), entries.map { it.isCurrent })
+        assertEquals(listOf(false, true, true, true), entries.map { it.superseded })
+        assertEquals("", entries[1].title)
+        assertEquals("", entries[1].body)
+        assertEquals(emptyList<String>(), entries[1].tags)
+        assertEquals(3_000L, entries[1].timestamp)
+        assertEquals("device-b", entries[1].device)
+        assertEquals("body four", entries[0].body)
+        assertEquals("body one", entries[3].body)
+        assertEquals(entries[1], NoteHistory.previousEntry(entries, "0000000000000004"))
+        assertEquals(entries[2], NoteHistory.previousEntry(entries, "0000000000000003"))
+        assertEquals(null, NoteHistory.previousEntry(entries, "0000000000000001"))
+
+        // A delete can be the current winning operation.
+        val deletedCurrent = NoteHistory.entries(ops.take(3), currentWinOpId = "0000000000000003")
+        assertEquals(listOf("0000000000000003", "0000000000000002", "0000000000000001"), deletedCurrent.map { it.opId })
+        assertEquals(listOf(true, false, false), deletedCurrent.map { it.isCurrent })
+        assertEquals("deleted", deletedCurrent[0].action)
+        assertEquals("deleted", NoteHistory.entries(ops.take(3), currentWinOpId = "0000000000000003")[0].action)
+    }
 }

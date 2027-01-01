@@ -34,7 +34,11 @@ enum CLI {
 
     static func run(_ args: [String]) {
         guard let cmd = args.first else {
-            print("usage: --cli <create|update|delete|list|get|search|sync|identity|import-identity|pair-qr|import-qr|set-relays|relay-entries|relays|dump-outbox|ingest|stats|set-meta-sharing|meta-put|meta-get|rescan> [--db path] ...")
+            print("usage: --cli <create|update|delete|list|get|search|sync|identity|import-identity|pair-qr|import-qr|set-relays|relay-entries|relays|dump-outbox|ingest|stats|set-meta-sharing|meta-put|meta-get|rescan|agent-write> [--db path] ...")
+            return
+        }
+        if cmd == "agent-write" {
+            AgentWriter.run(args)
             return
         }
         do {

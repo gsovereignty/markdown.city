@@ -62,10 +62,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import city.markdown.core.ClientStateRules
+import city.markdown.core.DeletedNoteSummary
+import city.markdown.core.DeviceActor
 import city.markdown.core.DeviceRosterEntry
 import city.markdown.core.IdentityQR
 import city.markdown.core.Note
-import city.markdown.core.NoteVersion
+import city.markdown.core.NoteDiff
+import city.markdown.core.NoteHistoryEntry
 import city.markdown.core.RelayStatus
 import city.markdown.core.SyncEngine
 import kotlinx.coroutines.CoroutineScope
@@ -149,16 +152,19 @@ private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
             val spacingPx = with(density) { 8.dp.toPx() }
             val availableHeightPx = (constraints.maxHeight - footerPx - verticalPaddingPx).coerceAtLeast(1f)
             val perPage = maxOf(1, ((availableHeightPx + spacingPx) / (rowHeightPx + spacingPx)).toInt())
-            val totalPages = if (vm.notes.isEmpty()) 0 else (vm.notes.size + perPage - 1) / perPage
+            val showingDeleted = vm.showDeletedNotes
+            val totalCount = if (showingDeleted) vm.deletedNotes.size else vm.notes.size
+            val totalPages = if (totalCount == 0) 0 else (totalCount + perPage - 1) / perPage
             val page = vm.listPage.coerceIn(0, maxOf(0, totalPages - 1))
             keyHandle.prev = if (page > 0) { { vm.listPage = page - 1 } } else null
             keyHandle.next = if (page < totalPages - 1) { { vm.listPage = page + 1 } } else null
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
-                    if (vm.notes.isEmpty()) {
+                    if (totalCount == 0) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
-                                if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one."
+                                if (showingDeleted) "No deleted notes"
+                                else if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one."
                                 else "No notes match your search.",
                                 fontSize = 16.sp,
                                 lineHeight = 23.sp,
@@ -166,6 +172,13 @@ private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
                                 color = Color.Black,
                                 textAlign = TextAlign.Center,
                             )
+                        }
+                    } else if (showingDeleted) {
+                        val pageDeleted = vm.deletedNotes.drop(page * perPage).take(perPage)
+                        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pageDeleted.forEach { summary ->
+                                EinkDeletedNoteCard(summary, rowHeight, onClick = { vm.openHistory(summary.noteId) })
+                            }
                         }
                     } else {
                         val pageNotes = vm.notes.drop(page * perPage).take(perPage)
@@ -188,6 +201,16 @@ private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
                         horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        EinkButton(
+                            text = if (vm.showDeletedNotes) "Notes" else "Deleted",
+                            onClick = {
+                                vm.showDeletedNotes = !vm.showDeletedNotes
+                                vm.listPage = 0
+                                vm.refresh()
+                            },
+                            modifier = Modifier.testTag("history-deleted-toggle"),
+                        )
+                        Spacer(Modifier.width(8.dp))
                         EinkButton(
                             text = "+ New note",
                             onClick = { vm.newNote() },
@@ -235,6 +258,54 @@ private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EinkDeletedNoteCard(summary: DeletedNoteSummary, height: Dp, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(4.dp)
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .background(Color.White, shape)
+            .border(2.dp, Color.Black, shape)
+            .clickable(indication = null, interactionSource = interaction, onClick = onClick)
+            .testTag("deleted-note-${summary.noteId}")
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Text(
+                versionDisplayTitle(summary.body, summary.title),
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                lineHeight = 22.sp,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                noteBodySnippet(summary.body).ifEmpty { " " },
+                fontSize = 15.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.Black,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "Deleted ${formatDate(summary.deletedAt)}",
+                fontSize = 14.sp,
+                lineHeight = 18.sp,
+                color = Color.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1093,9 +1164,21 @@ private fun EinkDeviceRosterSection(vm: AppViewModel, onForget: (String) -> Unit
         )
         if (gate == null) return@Column
         Spacer(Modifier.height(8.dp))
-        for (entry in gate.devices) {
+        val humans = gate.devices.filter { !it.isAgent }
+        val agents = gate.devices.filter { it.isAgent }
+        for (entry in humans) {
             EinkDeviceRow(entry, onForget)
             Spacer(Modifier.height(8.dp))
+        }
+        if (agents.isNotEmpty()) {
+            Text("Agents", fontWeight = FontWeight.Bold, fontSize = 16.sp, lineHeight = 22.sp, color = Color.Black)
+            Spacer(Modifier.height(4.dp))
+            Column(Modifier.fillMaxWidth().testTag("agents-roster")) {
+                for (entry in agents) {
+                    EinkDeviceRow(entry, onForget)
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
         }
         for (blocker in gate.blockers) {
             Text(
@@ -1136,7 +1219,8 @@ private fun EinkDeviceRow(entry: DeviceRosterEntry, onForget: (String) -> Unit) 
             }
         }
         Text(
-            "${entry.platform ?: "unknown platform"} · ${clientBuildLabel(entry.build)}",
+            "${entry.platform ?: "unknown platform"} · ${clientBuildLabel(entry.build)}" +
+                (if (entry.isAgent) " · ${entry.deviceId.take(8)}" else ""),
             fontSize = 14.sp,
             lineHeight = 20.sp,
             fontWeight = FontWeight.Medium,
@@ -1329,13 +1413,42 @@ fun EinkUnsavedDialog(vm: AppViewModel) {
     )
 }
 
-/** E-ink note history: paginated static list of saved versions followed by a paginated preview
- *  with a Restore action. No dialogs, animations, or scrolling; hardware page keys work. */
+private fun einkHistoryActionLabel(entry: NoteHistoryEntry): String = when (entry.action) {
+    "created" -> "Created"
+    "deleted" -> "Deleted"
+    else -> "Edited"
+}
+
+private fun einkHistoryTitle(entry: NoteHistoryEntry): String =
+    if (entry.opKind == "delete") "Deleted note" else versionDisplayTitle(entry.body, entry.title)
+
+private fun einkHistoryDiffMarkdown(diff: NoteDiff): String = buildString {
+    if (diff.titleBefore != diff.titleAfter) {
+        append("Title before: ").append(diff.titleBefore.ifEmpty { "(empty)" }).append("\n\n")
+        append("Title after: ").append(diff.titleAfter.ifEmpty { "(empty)" }).append("\n\n")
+    }
+    if (diff.tagsBefore != diff.tagsAfter) {
+        append("Tags before: ").append(if (diff.tagsBefore.isEmpty()) "(none)" else diff.tagsBefore.joinToString(", ")).append("\n\n")
+        append("Tags after: ").append(if (diff.tagsAfter.isEmpty()) "(none)" else diff.tagsAfter.joinToString(", ")).append("\n\n")
+    }
+    if (diff.body.unified.isEmpty()) {
+        append("No body changes")
+    } else {
+        append("```diff\n")
+        append(diff.body.unified)
+        append("\n```\n")
+        if (diff.body.truncated) append("\nDiff truncated at 64 KiB\n")
+        append("\n+${diff.body.addedLines} added · -${diff.body.removedLines} removed")
+    }
+}
+
+/** E-ink note history: paginated static list of all operations (compact actor · action · time
+ *  rows) followed by a paginated preview/diff with Restore/Resurrect. No dialogs or animations. */
 @Composable
 fun EinkHistoryScreen(vm: AppViewModel) {
     // Kept here so returning from the preview stays on the same list page.
     var page by remember { mutableStateOf(0) }
-    val preview = vm.historyPreview
+    val preview = vm.historyPreviewEntry
     if (preview != null) {
         EinkHistoryPreview(vm, preview)
     } else {
@@ -1344,13 +1457,16 @@ fun EinkHistoryScreen(vm: AppViewModel) {
 }
 
 @Composable
-private fun EinkHistoryPreview(vm: AppViewModel, version: NoteVersion) {
-    val isCurrent = vm.isCurrentHistoryVersion(version)
-    var anchorBlock by remember(version.opId) { mutableStateOf(0) }
-    var anchorOffset by remember(version.opId) { mutableStateOf(0) }
+private fun EinkHistoryPreview(vm: AppViewModel, entry: NoteHistoryEntry) {
+    val actor = vm.historyActor(entry)
+    val isCurrent = entry.isCurrent
+    var showDiff by remember(entry.opId) { mutableStateOf(false) }
+    var anchorBlock by remember(entry.opId, showDiff) { mutableStateOf(0) }
+    var anchorOffset by remember(entry.opId, showDiff) { mutableStateOf(0) }
+    val canRestore = entry.opKind == "put" && (vm.historyNoteDeleted || !isCurrent)
     EinkScreen {
         EinkTopBar(
-            title = "Version ${formatDate(version.timestamp)}",
+            title = "Version ${formatDate(entry.timestamp)}",
             navigation = {
                 EinkButton(
                     text = "Back",
@@ -1360,18 +1476,35 @@ private fun EinkHistoryPreview(vm: AppViewModel, version: NoteVersion) {
             },
             actions = {
                 EinkButton(
-                    text = if (isCurrent) "Current version" else "Restore this version",
-                    onClick = { vm.restoreHistoryVersion(version.opId) },
-                    enabled = !isCurrent,
-                    primary = !isCurrent,
-                    modifier = Modifier.testTag("history-restore"),
+                    text = if (showDiff) "Preview" else "Diff",
+                    onClick = { showDiff = !showDiff },
+                    modifier = Modifier.testTag("history-diff-toggle"),
                 )
+                if (entry.opKind == "put") {
+                    EinkButton(
+                        text = when {
+                            vm.historyNoteDeleted -> "Resurrect this version"
+                            isCurrent -> "Current version"
+                            else -> "Restore this version"
+                        },
+                        onClick = { vm.restoreHistoryEntry(entry.opId) },
+                        enabled = canRestore,
+                        primary = canRestore,
+                        modifier = Modifier.testTag("history-restore"),
+                    )
+                }
             },
         )
-        val tags = version.tags.joinToString(" ") { "#$it" }
+        val build = if (actor.deviceType == "agent") actor.build?.let { clientBuildLabel(it) } else null
+        val tags = if (entry.opKind == "put") entry.tags.joinToString(" ") { "#$it" } else ""
         val meta = buildString {
-            append("Saved on ")
-            append(historyDeviceLabel(version.device, vm.engine.deviceId))
+            append(einkHistoryTitle(entry))
+            append(" · ")
+            append(actor.deviceLabel)
+            if (build != null) {
+                append(" · ")
+                append(build)
+            }
             if (tags.isNotEmpty()) {
                 append(" · ")
                 append(tags)
@@ -1388,8 +1521,14 @@ private fun EinkHistoryPreview(vm: AppViewModel, version: NoteVersion) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
         )
         HorizontalDivider(color = Color.Black, thickness = 1.dp)
+        val markdown = when {
+            showDiff -> einkHistoryDiffMarkdown(vm.historyDiff(entry))
+            entry.opKind == "delete" -> "This version deleted the note."
+            entry.body.isBlank() -> "Nothing to read"
+            else -> entry.body
+        }
         EinkReaderPage(
-            markdown = version.body,
+            markdown = markdown,
             textSizeSp = vm.readerTextSize,
             lineSpacingTenths = vm.readerLineSpacingTenths,
             marginDp = vm.readerMargin,
@@ -1440,13 +1579,13 @@ private fun EinkHistoryList(vm: AppViewModel, page: Int, onPageChange: (Int) -> 
             val spacingPx = with(density) { 8.dp.toPx() }
             val availableHeightPx = (constraints.maxHeight - footerPx - verticalPaddingPx).coerceAtLeast(1f)
             val perPage = maxOf(1, ((availableHeightPx + spacingPx) / (rowHeightPx + spacingPx)).toInt())
-            val totalPages = if (vm.historyVersions.isEmpty()) 0 else (vm.historyVersions.size + perPage - 1) / perPage
+            val totalPages = if (vm.historyEntries.isEmpty()) 0 else (vm.historyEntries.size + perPage - 1) / perPage
             val currentPage = page.coerceIn(0, maxOf(0, totalPages - 1))
             keyHandle.prev = if (currentPage > 0) { { onPageChange(currentPage - 1) } } else null
             keyHandle.next = if (currentPage < totalPages - 1) { { onPageChange(currentPage + 1) } } else null
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
-                    if (vm.historyVersions.isEmpty()) {
+                    if (vm.historyEntries.isEmpty()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
                                 "No saved versions for this note.",
@@ -1458,15 +1597,14 @@ private fun EinkHistoryList(vm: AppViewModel, page: Int, onPageChange: (Int) -> 
                             )
                         }
                     } else {
-                        val pageVersions = vm.historyVersions.drop(currentPage * perPage).take(perPage)
+                        val pageEntries = vm.historyEntries.drop(currentPage * perPage).take(perPage)
                         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            pageVersions.forEach { version ->
+                            pageEntries.forEach { entry ->
                                 EinkHistoryCard(
-                                    version = version,
-                                    isCurrent = vm.isCurrentHistoryVersion(version),
-                                    deviceLabel = historyDeviceLabel(version.device, vm.engine.deviceId),
+                                    entry = entry,
+                                    actor = vm.historyActor(entry),
                                     height = rowHeight,
-                                    onClick = { vm.previewHistoryVersion(version.opId) },
+                                    onClick = { vm.previewHistoryEntry(entry.opId) },
                                 )
                             }
                         }
@@ -1491,7 +1629,7 @@ private fun EinkHistoryList(vm: AppViewModel, page: Int, onPageChange: (Int) -> 
 }
 
 @Composable
-private fun EinkHistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabel: String, height: Dp, onClick: () -> Unit) {
+private fun EinkHistoryCard(entry: NoteHistoryEntry, actor: DeviceActor, height: Dp, onClick: () -> Unit) {
     val shape = RoundedCornerShape(4.dp)
     val interaction = remember { MutableInteractionSource() }
     Box(
@@ -1501,12 +1639,12 @@ private fun EinkHistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabe
             .background(Color.White, shape)
             .border(2.dp, Color.Black, shape)
             .clickable(indication = null, interactionSource = interaction, onClick = onClick)
-            .testTag("history-version-${version.opId}")
+            .testTag("history-version-${entry.opId}")
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         Column(Modifier.fillMaxSize()) {
             Text(
-                versionDisplayTitle(version.body, version.title),
+                einkHistoryTitle(entry) + if (entry.isCurrent) " · Current" else " · Superseded",
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp,
                 lineHeight = 22.sp,
@@ -1516,35 +1654,14 @@ private fun EinkHistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabe
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                noteBodySnippet(version.body).ifEmpty { " " },
-                fontSize = 15.sp,
-                lineHeight = 19.sp,
-                fontWeight = FontWeight.Medium,
-                color = Color.Black,
-                minLines = 2,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(2.dp))
-            val meta = buildString {
-                append(formatDate(version.timestamp))
-                append("  ")
-                append(deviceLabel)
-                if (isCurrent) append("  Current")
-                version.tags.take(2).forEach { tag ->
-                    append("  #")
-                    append(tag)
-                }
-                if (version.tags.size > 2) append("  +${version.tags.size - 2}")
-            }
-            Text(
-                meta,
+                "${actor.deviceLabel} · ${einkHistoryActionLabel(entry)} · ${formatDate(entry.timestamp)}",
                 fontSize = 14.sp,
                 lineHeight = 18.sp,
-                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                fontWeight = if (entry.isCurrent) FontWeight.Bold else FontWeight.Normal,
                 color = Color.Black,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("history-actor-${entry.opId}"),
             )
         }
     }

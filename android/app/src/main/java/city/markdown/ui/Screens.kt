@@ -70,10 +70,13 @@ import androidx.compose.ui.unit.sp
 import city.markdown.core.ClientBuildInfo
 import city.markdown.core.ClientGateResult
 import city.markdown.core.ClientStateRules
+import city.markdown.core.DeletedNoteSummary
+import city.markdown.core.DeviceActor
 import city.markdown.core.DeviceRosterEntry
 import city.markdown.core.IdentityQR
 import city.markdown.core.Note
-import city.markdown.core.NoteVersion
+import city.markdown.core.NoteDiff
+import city.markdown.core.NoteHistoryEntry
 import city.markdown.core.RelayStatus
 import city.markdown.core.SyncEngine
 import java.text.SimpleDateFormat
@@ -83,6 +86,11 @@ import kotlinx.coroutines.launch
 
 fun formatDate(ms: Long): String {
     val f = SimpleDateFormat("MMM d, HH:mm", Locale.US)
+    return f.format(Date(ms))
+}
+
+fun formatDateWithZone(ms: Long): String {
+    val f = SimpleDateFormat("MMM d, HH:mm ZZZ", Locale.US)
     return f.format(Date(ms))
 }
 
@@ -102,6 +110,9 @@ fun clientGateStatusText(gate: ClientGateResult?): String {
 
 /** Per-device readiness/caught-up/stale/blocked indicator summary. */
 fun deviceStatusLabel(entry: DeviceRosterEntry): String {
+    if (entry.isAgent) {
+        return if (entry.forgotten) "Agent device · Forgotten" else "Agent device"
+    }
     val parts = ArrayList<String>()
     parts.add(if (!entry.hasRecord) "No record" else if (entry.ready) "Ready" else "Not ready")
     parts.add(if (entry.caughtUp) "Caught up" else "Behind")
@@ -125,9 +136,21 @@ fun DeviceRosterSection(vm: AppViewModel, onForget: (String) -> Unit) {
         )
         if (gate == null) return@Column
         Spacer(Modifier.height(6.dp))
-        for (entry in gate.devices) {
+        val humans = gate.devices.filter { !it.isAgent }
+        val agents = gate.devices.filter { it.isAgent }
+        for (entry in humans) {
             DeviceRosterRow(entry, onForget)
             Spacer(Modifier.height(6.dp))
+        }
+        if (agents.isNotEmpty()) {
+            Text("Agents", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(4.dp))
+            Column(Modifier.fillMaxWidth().testTag("agents-roster")) {
+                for (entry in agents) {
+                    DeviceRosterRow(entry, onForget)
+                    Spacer(Modifier.height(6.dp))
+                }
+            }
         }
         for (blocker in gate.blockers) {
             Text(
@@ -163,7 +186,8 @@ private fun DeviceRosterRow(entry: DeviceRosterEntry, onForget: (String) -> Unit
             }
         }
         Text(
-            "${entry.platform ?: "unknown platform"} · ${clientBuildLabel(entry.build)}",
+            "${entry.platform ?: "unknown platform"} · ${clientBuildLabel(entry.build)}" +
+                (if (entry.isAgent) " · ${entry.deviceId.take(8)}" else ""),
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -393,7 +417,39 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                         )
                     }
                 }
-                if (vm.notes.isEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (vm.showDeletedNotes) "Deleted notes" else "Notes",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            vm.showDeletedNotes = !vm.showDeletedNotes
+                            vm.refresh()
+                        },
+                        modifier = Modifier.testTag("history-deleted-toggle"),
+                    ) {
+                        Text(if (vm.showDeletedNotes) "Show notes" else "Deleted notes")
+                    }
+                }
+                if (vm.showDeletedNotes) {
+                    if (vm.deletedNotes.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("No deleted notes", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(vm.deletedNotes, key = { it.noteId }) { summary ->
+                                DeletedNoteCard(summary, onClick = { vm.openHistory(summary.noteId) })
+                            }
+                        }
+                    }
+                } else if (vm.notes.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one." else "No notes match your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -690,10 +746,64 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
 fun historyDeviceLabel(device: String, currentDevice: String): String =
     if (device == currentDevice) "This device" else device.take(8)
 
+/** Compact Deleted notes list row; tapping opens that note's full history (resurrectable). */
+@Composable
+private fun DeletedNoteCard(summary: DeletedNoteSummary, onClick: () -> Unit) {
+    Card(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .testTag("deleted-note-${summary.noteId}")
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text(
+                versionDisplayTitle(summary.body, summary.title),
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val snippet = noteBodySnippet(summary.body)
+            if (snippet.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    snippet,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp,
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Deleted ${formatDate(summary.deletedAt)}" +
+                    if (summary.tags.isNotEmpty()) " · " + summary.tags.take(3).joinToString(" ") { "#$it" } else "",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun historyActionLabel(entry: NoteHistoryEntry): String = when (entry.action) {
+    "created" -> "Created"
+    "deleted" -> "Deleted"
+    else -> "Edited"
+}
+
+private fun historyEntryTitle(entry: NoteHistoryEntry): String =
+    if (entry.opKind == "delete") "Deleted note" else versionDisplayTitle(entry.body, entry.title)
+
+private fun historyActorBuild(actor: DeviceActor): String? =
+    if (actor.deviceType == "agent") actor.build?.let { clientBuildLabel(it) } else null
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HistoryScreen(vm: AppViewModel) {
-    val preview = vm.historyPreview
+    val preview = vm.historyPreviewEntry
+    var showDiff by remember(preview?.opId) { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -715,12 +825,22 @@ fun HistoryScreen(vm: AppViewModel) {
                     ) {
                         Text("Back", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
+                },
+                actions = {
+                    if (preview != null) {
+                        TextButton(
+                            onClick = { showDiff = !showDiff },
+                            modifier = Modifier.testTag("history-diff-toggle"),
+                        ) {
+                            Text(if (showDiff) "Preview" else "Diff", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                        }
+                    }
                 }
             )
         }
     ) { padding ->
         if (preview == null) {
-            if (vm.historyVersions.isEmpty()) {
+            if (vm.historyEntries.isEmpty()) {
                 Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                     Text("No saved versions for this note.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -729,18 +849,18 @@ fun HistoryScreen(vm: AppViewModel) {
                     Modifier.fillMaxSize().padding(padding).padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(vm.historyVersions, key = { it.opId }) { v ->
+                    items(vm.historyEntries, key = { it.opId }) { entry ->
                         HistoryCard(
-                            version = v,
-                            isCurrent = vm.isCurrentHistoryVersion(v),
-                            deviceLabel = historyDeviceLabel(v.device, vm.engine.deviceId),
-                            onClick = { vm.previewHistoryVersion(v.opId) },
+                            entry = entry,
+                            actor = vm.historyActor(entry),
+                            onClick = { vm.previewHistoryEntry(entry.opId) },
                         )
                     }
                 }
             }
         } else {
-            val isCurrent = vm.isCurrentHistoryVersion(preview)
+            val actor = vm.historyActor(preview)
+            val isCurrent = preview.isCurrent
             Column(Modifier.fillMaxSize().padding(padding).padding(12.dp)) {
                 Surface(
                     modifier = Modifier.fillMaxWidth().weight(1f).testTag("history-preview-body"),
@@ -748,7 +868,13 @@ fun HistoryScreen(vm: AppViewModel) {
                     shape = RoundedCornerShape(6.dp),
                     tonalElevation = 2.dp,
                 ) {
-                    if (preview.body.isBlank()) {
+                    if (showDiff) {
+                        HistoryDiffContent(vm.historyDiff(preview))
+                    } else if (preview.opKind == "delete") {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("This version deleted the note.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else if (preview.body.isBlank()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text("Nothing to read", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -764,13 +890,22 @@ fun HistoryScreen(vm: AppViewModel) {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "${formatDate(preview.timestamp)} · ${historyDeviceLabel(preview.device, vm.engine.deviceId)}",
+                            "${historyEntryTitle(preview)} · ${formatDateWithZone(preview.timestamp)} · ${actor.deviceLabel}",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (preview.tags.isNotEmpty()) {
+                        historyActorBuild(actor)?.let { build ->
+                            Text(
+                                "Agent build: $build",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (preview.opKind == "put" && preview.tags.isNotEmpty()) {
                             Text(
                                 preview.tags.joinToString(" ") { "#$it" },
                                 fontSize = 11.sp,
@@ -780,12 +915,21 @@ fun HistoryScreen(vm: AppViewModel) {
                             )
                         }
                     }
-                    Button(
-                        onClick = { vm.restoreHistoryVersion(preview.opId) },
-                        enabled = !isCurrent,
-                        modifier = Modifier.testTag("history-restore"),
-                    ) {
-                        Text(if (isCurrent) "Current version" else "Restore this version")
+                    if (preview.opKind == "put") {
+                        val canRestore = vm.historyNoteDeleted || !isCurrent
+                        Button(
+                            onClick = { vm.restoreHistoryEntry(preview.opId) },
+                            enabled = canRestore,
+                            modifier = Modifier.testTag("history-restore"),
+                        ) {
+                            Text(
+                                when {
+                                    vm.historyNoteDeleted -> "Resurrect this version"
+                                    isCurrent -> "Current version"
+                                    else -> "Restore this version"
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -794,24 +938,65 @@ fun HistoryScreen(vm: AppViewModel) {
 }
 
 @Composable
-private fun HistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabel: String, onClick: () -> Unit) {
+private fun HistoryDiffContent(diff: NoteDiff) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (diff.titleBefore != diff.titleAfter) {
+            Text("Title", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Before: " + diff.titleBefore.ifEmpty { "(empty)" }, fontSize = 12.sp)
+            Text("After: " + diff.titleAfter.ifEmpty { "(empty)" }, fontSize = 12.sp)
+        }
+        if (diff.tagsBefore != diff.tagsAfter) {
+            Text("Tags", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Before: " + if (diff.tagsBefore.isEmpty()) "(none)" else diff.tagsBefore.joinToString(", "), fontSize = 12.sp)
+            Text("After: " + if (diff.tagsAfter.isEmpty()) "(none)" else diff.tagsAfter.joinToString(", "), fontSize = 12.sp)
+        }
+        Text("Body", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (diff.body.unified.isEmpty()) {
+            Text("No body changes", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Text(diff.body.unified, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            if (diff.body.truncated) {
+                Text("Diff truncated at 64 KiB", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(
+                "+${diff.body.addedLines} added · -${diff.body.removedLines} removed",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HistoryCard(entry: NoteHistoryEntry, actor: DeviceActor, onClick: () -> Unit) {
     Card(
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .testTag("history-version-${version.opId}")
+            .testTag("history-version-${entry.opId}")
     ) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    versionDisplayTitle(version.body, version.title),
+                    historyEntryTitle(entry),
                     fontWeight = FontWeight.Bold,
                     fontSize = 18.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (isCurrent) {
+                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(4.dp)) {
+                    Text(
+                        historyActionLabel(entry),
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+                if (entry.isCurrent) {
                     Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(4.dp)) {
                         Text(
                             "Current",
@@ -822,7 +1007,7 @@ private fun HistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabel: S
                     }
                 }
             }
-            val snippet = noteBodySnippet(version.body)
+            val snippet = if (entry.opKind == "delete") "" else noteBodySnippet(entry.body)
             if (snippet.isNotEmpty()) {
                 Spacer(Modifier.height(3.dp))
                 Text(
@@ -835,12 +1020,24 @@ private fun HistoryCard(version: NoteVersion, isCurrent: Boolean, deviceLabel: S
             }
             Spacer(Modifier.height(4.dp))
             Text(
+                actor.deviceLabel,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("history-actor-${entry.opId}"),
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
                 buildString {
-                    append(formatDate(version.timestamp))
-                    append(" · ")
-                    append(deviceLabel)
-                    version.tags.take(3).forEach { append("  #"); append(it) }
-                    if (version.tags.size > 3) append("  +${version.tags.size - 3}")
+                    append(formatDate(entry.timestamp))
+                    if (entry.superseded) append(" · Superseded")
+                    historyActorBuild(actor)?.let { append(" · "); append(it) }
+                    if (entry.opKind == "put") {
+                        entry.tags.take(3).forEach { append("  #"); append(it) }
+                        if (entry.tags.size > 3) append("  +${entry.tags.size - 3}")
+                    }
                 },
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

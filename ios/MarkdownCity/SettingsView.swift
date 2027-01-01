@@ -19,6 +19,11 @@ struct DeviceRosterRowIOS: View {
     }
 
     private var statusText: String {
+        if entry.isAgent {
+            var parts = ["Agent device"]
+            if entry.forgotten { parts.append("Forgotten") }
+            return parts.joined(separator: " · ")
+        }
         var parts: [String] = []
         parts.append(entry.hasRecord ? (entry.ready ? "Ready" : "Not ready") : "No record")
         parts.append(entry.caughtUp ? "Caught up" : "Behind")
@@ -39,9 +44,10 @@ struct DeviceRosterRowIOS: View {
                     Button("Forget", action: onForget)
                         .font(.caption)
                         .accessibilityIdentifier("device-forget-\(entry.deviceId)")
+                        .accessibilityLabel("Forget \(entry.label)")
                 }
             }
-            Text("\(entry.platform ?? "unknown platform") · \(buildText)")
+            Text("\(entry.platform ?? "unknown platform") · \(buildText)" + (entry.isAgent ? " · \(String(entry.deviceId.prefix(8)))" : ""))
                 .font(.caption2)
                 .foregroundColor(.secondary)
             Text("Caps: \(capsText) · Last synced: \(lastSyncedText)")
@@ -311,10 +317,26 @@ struct SettingsView: View {
                     .foregroundColor(.secondary)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(gate.devices) { entry in
+                    ForEach(gate.devices.filter { !$0.isAgent }) { entry in
                         DeviceRosterRowIOS(entry: entry) {
                             pendingForgetDeviceId = entry.deviceId
                         }
+                    }
+                    let agents = gate.devices.filter { $0.isAgent }
+                    if !agents.isEmpty {
+                        Text("Agents")
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundColor(.secondary)
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(agents) { entry in
+                                DeviceRosterRowIOS(entry: entry) {
+                                    pendingForgetDeviceId = entry.deviceId
+                                }
+                            }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("agents-roster")
                     }
                 }
                 .accessibilityElement(children: .contain)

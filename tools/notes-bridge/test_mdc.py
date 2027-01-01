@@ -240,7 +240,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(res["returned"], 1)
         self.assertIs(res["truncated"], False)
         note = res["notes"][0]
-        self.assertEqual(list(note.keys()), ["id", "title", "tags", "updated_at", "updated_at_iso", "snippet"])
+        self.assertEqual(list(note.keys()), ["id", "revision", "title", "tags", "updated_at", "updated_at_iso", "snippet"])
         self.assertNotIn("body", note)
         self.assertEqual(note["updated_at_iso"], expected_iso(BASE + 2000))
 
@@ -347,9 +347,10 @@ class CliTests(unittest.TestCase):
         note = res["note"]
         self.assertEqual(
             list(note.keys()),
-            ["id", "title", "body", "tags", "created_at", "created_at_iso", "updated_at",
+            ["id", "revision", "title", "body", "tags", "created_at", "created_at_iso", "updated_at",
              "updated_at_iso", "body_chars", "body_truncated"],
         )
+        self.assertEqual(note["revision"], "op" + nid(2)[-12:])
         self.assertEqual(note["id"], nid(2))
         self.assertEqual(note["title"], "Beta")
         self.assertEqual(note["body"], "line one\nline   two **bold** with 50%_off\\path")
@@ -631,7 +632,7 @@ class McpTests(unittest.TestCase):
         tools = r["result"]["tools"]
         self.assertEqual(
             [t["name"] for t in tools],
-            ["search_notes", "get_note", "list_recent", "list_tags", "notes_status"],
+            ["search_notes", "get_note", "list_recent", "list_tags", "notes_status", "get_note_history"],
         )
         annotations = {
             "readOnlyHint": True, "destructiveHint": False,

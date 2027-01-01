@@ -55,8 +55,75 @@ public struct NoteVersion: Equatable, Identifiable {
     }
 }
 
+/// One history row for a note including puts and delete tombstones (Agent Tooling Spec §12.1).
+/// `opKind` is `put` or `delete`; `action` is `created`, `edited`, or `deleted`;
+/// `superseded` is the inverse of `isCurrent` (only the winning operation is current).
+public struct NoteHistoryEntry: Equatable, Identifiable {
+    public var opId: String
+    public var opKind: String
+    public var timestamp: Int64
+    public var action: String
+    public var title: String
+    public var body: String
+    public var tags: [String]
+    public var device: String
+    public var isCurrent: Bool
+    public var superseded: Bool
+    public var id: String { opId }
+
+    public init(opId: String, opKind: String, timestamp: Int64, action: String, title: String, body: String, tags: [String], device: String, isCurrent: Bool, superseded: Bool) {
+        self.opId = opId
+        self.opKind = opKind
+        self.timestamp = timestamp
+        self.action = action
+        self.title = title
+        self.body = body
+        self.tags = tags
+        self.device = device
+        self.isCurrent = isCurrent
+        self.superseded = superseded
+    }
+}
+
+/// Summary of a tombstoned note for the Deleted notes view (title/body come from its last put).
+public struct DeletedNoteSummary: Equatable, Identifiable {
+    public var noteId: String
+    public var title: String
+    public var body: String
+    public var tags: [String]
+    public var deletedAt: Int64
+    public var deleteOpId: String
+    public var lastPutOpId: String?
+    public var id: String { noteId }
+
+    public init(noteId: String, title: String, body: String, tags: [String], deletedAt: Int64, deleteOpId: String, lastPutOpId: String?) {
+        self.noteId = noteId
+        self.title = title
+        self.body = body
+        self.tags = tags
+        self.deletedAt = deletedAt
+        self.deleteOpId = deleteOpId
+        self.lastPutOpId = lastPutOpId
+    }
+}
+
 /// Builds the note history list (newest first) from the operations store.
 public enum NoteHistory {
+    /// Builds a Deleted notes row from the tombstoned projection and its operation log.
+    public static func deletedSummary(note: Note, ops: [Operation]) -> DeletedNoteSummary {
+        let sorted = ops.sorted { Operation.compare($0, $1) < 0 }
+        let lastPut = sorted.last(where: { $0.op == "put" })
+        return DeletedNoteSummary(
+            noteId: note.id,
+            title: lastPut?.title ?? "",
+            body: lastPut?.body ?? "",
+            tags: lastPut?.tags ?? [],
+            deletedAt: note.updatedAt,
+            deleteOpId: note.winOpId,
+            lastPutOpId: lastPut?.opId
+        )
+    }
+    /// Saved put-only snapshots (newest first), retained for restore/preview compatibility.
     public static func versions(from ops: [Operation]) -> [NoteVersion] {
         var seen = Set<String>()
         var puts: [Operation] = []
@@ -74,6 +141,251 @@ public enum NoteHistory {
                 device: $0.device
             )
         }
+    }
+
+    /// Full history entries (puts and deletes, including superseded/losing operations) newest-first.
+    public static func entries(from ops: [Operation], currentWinOpId: String?) -> [NoteHistoryEntry] {
+        var seen = Set<String>()
+        var unique: [Operation] = []
+        for op in ops where seen.insert(op.opId).inserted { unique.append(op) }
+        unique.sort { Operation.compare($0, $1) < 0 }
+        let firstPutId = unique.first(where: { $0.op == "put" })?.opId
+        return unique.reversed().map { op in
+            let isPut = op.op == "put"
+            let action: String
+            if !isPut {
+                action = "deleted"
+            } else if op.opId == firstPutId {
+                action = "created"
+            } else {
+                action = "edited"
+            }
+            let isCurrent = currentWinOpId != nil && op.opId == currentWinOpId!
+            return NoteHistoryEntry(
+                opId: op.opId,
+                opKind: op.op,
+                timestamp: op.ts,
+                action: action,
+                title: isPut ? (op.title ?? "") : "",
+                body: isPut ? (op.body ?? "") : "",
+                tags: isPut ? (op.tags ?? []) : [],
+                device: op.device,
+                isCurrent: isCurrent,
+                superseded: !isCurrent
+            )
+        }
+    }
+
+    /// The entry immediately preceding `opId` in total order (next older revision), if any.
+    public static func previousEntry(in entries: [NoteHistoryEntry], opId: String) -> NoteHistoryEntry? {
+        guard let idx = entries.firstIndex(where: { $0.opId == opId }) else { return nil }
+        return entries.indices.contains(idx + 1) ? entries[idx + 1] : nil
+    }
+}
+
+/// Line-based unified body diff result (same algorithm/cap as the bridge tool diff).
+public struct BodyDiff: Equatable {
+    public var unified: String
+    public var truncated: Bool
+    public var addedLines: Int
+    public var removedLines: Int
+    public var beforeChars: Int
+    public var afterChars: Int
+}
+
+/// Deterministic before/after diff between two note revisions (Agent Tooling Spec §12.1).
+public struct NoteDiff: Equatable {
+    public var titleBefore: String
+    public var titleAfter: String
+    public var tagsBefore: [String]
+    public var tagsAfter: [String]
+    public var body: BodyDiff
+}
+
+public enum NoteDiffBuilder {
+    public static let diffCapBytes = 65536
+
+    private enum Token {
+        case equal(String)
+        case remove(String)
+        case add(String)
+    }
+
+    private static func splitLines(_ text: String) -> [String] {
+        if text.isEmpty { return [] }
+        var out: [String] = []
+        var start = text.startIndex
+        var i = text.startIndex
+        while i < text.endIndex {
+            let c = text[i]
+            if c == "\n" || c == "\r" {
+                out.append(String(text[start..<i]))
+                var next = text.index(after: i)
+                if c == "\r" && next < text.endIndex && text[next] == "\n" { next = text.index(after: next) }
+                i = next
+                start = i
+            } else {
+                i = text.index(after: i)
+            }
+        }
+        if start < text.endIndex { out.append(String(text[start..<text.endIndex])) }
+        return out
+    }
+
+    private static func editScript(before: [String], after: [String]) -> [Token] {
+        var tokens: [Token] = []
+        var prefix = 0
+        while prefix < before.count && prefix < after.count && before[prefix] == after[prefix] {
+            tokens.append(.equal(before[prefix]))
+            prefix += 1
+        }
+        var beforeEnd = before.count
+        var afterEnd = after.count
+        var suffix: [String] = []
+        while beforeEnd > prefix && afterEnd > prefix && before[beforeEnd - 1] == after[afterEnd - 1] {
+            suffix.append(before[beforeEnd - 1])
+            beforeEnd -= 1
+            afterEnd -= 1
+        }
+        let a = Array(before[prefix..<beforeEnd])
+        let b = Array(after[prefix..<afterEnd])
+        let n = a.count
+        let m = b.count
+        if n == 0 {
+            for line in b { tokens.append(.add(line)) }
+        } else if m == 0 {
+            for line in a { tokens.append(.remove(line)) }
+        } else if n * m > 4_000_000 {
+            for line in a { tokens.append(.remove(line)) }
+            for line in b { tokens.append(.add(line)) }
+        } else {
+            var dp = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
+            for i in stride(from: n - 1, through: 0, by: -1) {
+                for j in stride(from: m - 1, through: 0, by: -1) {
+                    dp[i][j] = a[i] == b[j] ? dp[i + 1][j + 1] + 1 : max(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+            var i = 0
+            var j = 0
+            while i < n && j < m {
+                if a[i] == b[j] {
+                    tokens.append(.equal(a[i])); i += 1; j += 1
+                } else if dp[i + 1][j] >= dp[i][j + 1] {
+                    tokens.append(.remove(a[i])); i += 1
+                } else {
+                    tokens.append(.add(b[j])); j += 1
+                }
+            }
+            while i < n { tokens.append(.remove(a[i])); i += 1 }
+            while j < m { tokens.append(.add(b[j])); j += 1 }
+        }
+        for line in suffix.reversed() { tokens.append(.equal(line)) }
+        return tokens
+    }
+
+    private static func formatRange(_ start0: Int, _ count: Int) -> String {
+        if count == 0 { return "\(start0),0" }
+        let beginning = start0 + 1
+        return count == 1 ? "\(beginning)" : "\(beginning),\(count)"
+    }
+
+    public static func bodyDiff(before: String, after: String) -> BodyDiff {
+        let tokens = editScript(before: splitLines(before), after: splitLines(after))
+        var changeIndices: [Int] = []
+        for idx in tokens.indices {
+            if case .equal = tokens[idx] {} else { changeIndices.append(idx) }
+        }
+        var added = 0
+        var removed = 0
+        for t in tokens {
+            switch t {
+            case .add: added += 1
+            case .remove: removed += 1
+            case .equal: break
+            }
+        }
+        var out: [String] = []
+        if let firstChange = changeIndices.first {
+            out.append("--- before")
+            out.append("+++ after")
+            var groups: [(Int, Int)] = []
+            var first = firstChange
+            var last = firstChange
+            for k in 1..<max(1, changeIndices.count) where changeIndices.count > 1 {
+                let next = changeIndices[k]
+                let between = next - last - 1
+                if between <= 6 {
+                    last = next
+                } else {
+                    groups.append((first, last))
+                    first = next
+                    last = next
+                }
+            }
+            groups.append((first, last))
+            for (gFirst, gLast) in groups {
+                let start = max(0, gFirst - 3)
+                let end = min(tokens.count, gLast + 4)
+                var oldBefore = 0
+                var newBefore = 0
+                if start > 0 {
+                    for idx in 0..<start {
+                        switch tokens[idx] {
+                        case .equal: oldBefore += 1; newBefore += 1
+                        case .remove: oldBefore += 1
+                        case .add: newBefore += 1
+                        }
+                    }
+                }
+                var oldCount = 0
+                var newCount = 0
+                var hunkLines: [String] = []
+                for idx in start..<end {
+                    switch tokens[idx] {
+                    case .equal(let line): oldCount += 1; newCount += 1; hunkLines.append(" " + line)
+                    case .remove(let line): oldCount += 1; hunkLines.append("-" + line)
+                    case .add(let line): newCount += 1; hunkLines.append("+" + line)
+                    }
+                }
+                out.append("@@ -\(formatRange(oldBefore, oldCount)) +\(formatRange(newBefore, newCount)) @@")
+                out.append(contentsOf: hunkLines)
+            }
+        }
+        let full = out.joined(separator: "\n")
+        let fullBytes = Array(full.utf8)
+        let truncated = fullBytes.count > diffCapBytes
+        var unified = full
+        if truncated {
+            var sb = ""
+            var used = 0
+            for scalar in full.unicodeScalars {
+                let piece = String(scalar)
+                let size = piece.utf8.count
+                if used + size > diffCapBytes { break }
+                sb.append(piece)
+                used += size
+            }
+            unified = sb
+        }
+        return BodyDiff(
+            unified: unified,
+            truncated: truncated,
+            addedLines: added,
+            removedLines: removed,
+            beforeChars: before.unicodeScalars.count,
+            afterChars: after.unicodeScalars.count
+        )
+    }
+
+    public static func diff(
+        beforeTitle: String, beforeBody: String, beforeTags: [String],
+        afterTitle: String, afterBody: String, afterTags: [String]
+    ) -> NoteDiff {
+        NoteDiff(
+            titleBefore: beforeTitle, titleAfter: afterTitle,
+            tagsBefore: beforeTags, tagsAfter: afterTags,
+            body: bodyDiff(before: beforeBody, after: afterBody)
+        )
     }
 }
 

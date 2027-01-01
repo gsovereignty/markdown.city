@@ -35,8 +35,8 @@ public final class SQLiteStore {
             let msg = db != nil ? String(cString: sqlite3_errmsg(db)) : "open failed"
             throw StoreError.sqlite(msg)
         }
-        try exec("PRAGMA journal_mode=WAL;")
         try exec("PRAGMA busy_timeout=5000;")
+        try exec("PRAGMA journal_mode=WAL;")
         try exec("PRAGMA foreign_keys=ON;")
         try migrate()
     }
@@ -124,6 +124,19 @@ public final class SQLiteStore {
 
     private func errMsg() -> String { db != nil ? String(cString: sqlite3_errmsg(db)) : "no db" }
 
+    /// Runs `body` inside one BEGIN IMMEDIATE transaction, rolling back on any thrown error.
+    public func withImmediateTransaction<T>(_ body: () throws -> T) throws -> T {
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let result = try body()
+            try exec("COMMIT;")
+            return result
+        } catch {
+            try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
     public func exec(_ sql: String) throws {
         if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
             throw StoreError.sqlite(errMsg())
@@ -191,6 +204,14 @@ public final class SQLiteStore {
 
     public func listNotes() throws -> [Note] {
         let s = try prepare("SELECT id,title,body,tags,created_at,updated_at,deleted,win_ts,win_rank,win_device,win_op_id FROM notes WHERE deleted=0 ORDER BY updated_at DESC, id ASC", [])
+        defer { finalize(s) }
+        var out: [Note] = []
+        while sqlite3_step(s) == SQLITE_ROW { out.append(rowToNote(s)) }
+        return out
+    }
+
+    public func listDeletedNotes() throws -> [Note] {
+        let s = try prepare("SELECT id,title,body,tags,created_at,updated_at,deleted,win_ts,win_rank,win_device,win_op_id FROM notes WHERE deleted=1 ORDER BY updated_at DESC, id ASC", [])
         defer { finalize(s) }
         var out: [Note] = []
         while sqlite3_step(s) == SQLITE_ROW { out.append(rowToNote(s)) }
@@ -267,7 +288,7 @@ public final class SQLiteStore {
         }
     }
 
-    private func applyOperationLocked(_ op: Operation, rumorId: String) throws -> Bool {
+    func applyOperationLocked(_ op: Operation, rumorId: String) throws -> Bool {
         let ins = try prepare("INSERT OR IGNORE INTO ops(note_id,op_id,rumor_id,op_json,ts,rank,device) VALUES(?,?,?,?,?,?,?)", [op.id, op.opId, rumorId, op.toJSONString(), op.ts, op.rank, op.device])
         defer { finalize(ins) }
         guard sqlite3_step(ins) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
@@ -304,6 +325,20 @@ public final class SQLiteStore {
         var out: [Operation] = []
         while sqlite3_step(s) == SQLITE_ROW { out.append(try Operation.parse(json: columnText(s, 0))) }
         return out
+    }
+
+    public func maxOpTs(noteId: String) throws -> Int64 {
+        let s = try prepare("SELECT COALESCE(MAX(ts), 0) FROM ops WHERE note_id=?", [noteId])
+        defer { finalize(s) }
+        if sqlite3_step(s) == SQLITE_ROW { return sqlite3_column_int64(s, 0) }
+        return 0
+    }
+
+    public func op(noteId: String, opId: String) throws -> Operation? {
+        let s = try prepare("SELECT op_json FROM ops WHERE note_id=? AND op_id=?", [noteId, opId])
+        defer { finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { return nil }
+        return try Operation.parse(json: columnText(s, 0))
     }
 
     // MARK: outbox and processed events
@@ -424,7 +459,7 @@ public final class SQLiteStore {
         }
     }
 
-    private func applyClientStateLocked(_ state: ClientState, rumorId: String, receivedAt: Int64) throws -> Bool {
+    func applyClientStateLocked(_ state: ClientState, rumorId: String, receivedAt: Int64) throws -> Bool {
         let dup = try prepare("SELECT 1 FROM client_states WHERE rumor_id=?", [rumorId])
         let dupRow = sqlite3_step(dup) == SQLITE_ROW
         finalize(dup)

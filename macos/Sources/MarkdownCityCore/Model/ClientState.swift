@@ -178,6 +178,9 @@ public struct ClientState: Equatable {
 
     public static let baselineCapabilities = ["client-state-1", "mc1"]
     public static let currentCapabilities = ["client-state-1", "mc1", "mc2"]
+    public static let agentCapability = "agent"
+    public static let agentNamePrefix = "agent-name-"
+    public static let agentWriteCapability = "agent-write-1"
 
     public static let staleAfterMs: Int64 = 30 * 24 * 60 * 60 * 1000
     public static let heartbeatIntervalMs: Int64 = 24 * 60 * 60 * 1000
@@ -191,6 +194,20 @@ public struct ClientState: Equatable {
 
     public static func isValidDeviceId(_ s: String) -> Bool {
         !s.isEmpty && s.count <= 64
+    }
+
+    /// True when a Device Roster Record advertises the companion-agent capability.
+    public static func isAgent(capabilities: [String]) -> Bool {
+        capabilities.contains(agentCapability)
+    }
+
+    /// Agent name slug from the `agent-name-<slug>` capability token, if present.
+    public static func agentName(capabilities: [String]) -> String? {
+        for token in capabilities where token.hasPrefix(agentNamePrefix) {
+            let slug = String(token.dropFirst(agentNamePrefix.count))
+            if !slug.isEmpty { return slug }
+        }
+        return nil
     }
 
     public static func isValidCapabilityToken(_ s: String) -> Bool {
@@ -348,12 +365,14 @@ public struct DeviceRosterEntry: Equatable, Identifiable {
     public var forgotten: Bool
     public var blocked: Bool
     public var reasons: [String]
+    public var isAgent: Bool
+    public var agentName: String?
 
     public init(
         deviceId: String, label: String, isSelf: Bool, hasRecord: Bool, platform: String?,
         build: ClientBuildInfo?, capabilities: [String], lastSyncedAt: Int64?, updatedAt: Int64?,
         seq: Int64?, stale: Bool, caughtUp: Bool, ready: Bool, forgotten: Bool, blocked: Bool,
-        reasons: [String]
+        reasons: [String], isAgent: Bool = false, agentName: String? = nil
     ) {
         self.deviceId = deviceId
         self.label = label
@@ -371,6 +390,8 @@ public struct DeviceRosterEntry: Equatable, Identifiable {
         self.forgotten = forgotten
         self.blocked = blocked
         self.reasons = reasons
+        self.isAgent = isAgent
+        self.agentName = agentName
     }
 }
 
@@ -497,12 +518,16 @@ public enum ClientStateRules {
             let isForgotten = forgotten.contains(deviceId)
             let stale = record != nil && nowMs - record!.lastSyncedAt > ClientState.staleAfterMs
             let capabilities = record?.capabilities ?? []
+            let isAgent = ClientState.isAgent(capabilities: capabilities)
+            let agentName = isAgent ? ClientState.agentName(capabilities: capabilities) : nil
             let hasRequired = record != nil && requiredList.allSatisfy { capabilities.contains($0) }
             let deviceFrontier = deviceId == ownDeviceId ? localFrontier : (record?.frontier ?? ClientFrontier.empty)
             let caughtUp = record != nil && isCaughtUp(deviceFrontier: deviceFrontier, accountFrontier: account)
             let ready = record != nil && hasRequired && !isForgotten
             var reasons: [String] = []
-            if !isForgotten {
+            // Agent devices are companion writer identities, not long-lived sync peers:
+            // they never block the Note Summary Sidecar readiness/caught-up gate (§4.4).
+            if !isForgotten && !isAgent {
                 if record == nil {
                     reasons.append(reasonMissingRecord)
                 } else {
@@ -512,9 +537,13 @@ public enum ClientStateRules {
                 }
             }
             let blocked = !reasons.isEmpty
+            // Agent Tooling Spec §4.4/§16.1: forgetting an agent removes its roster row from the
+            // gate while the client_states row is retained so history labels still resolve.
+            if isAgent && isForgotten { continue }
+            let label = isAgent ? "\(agentName ?? "agent") (agent)" : devicesLabel(deviceId)
             devices.append(DeviceRosterEntry(
                 deviceId: deviceId,
-                label: devicesLabel(deviceId),
+                label: label,
                 isSelf: deviceId == ownDeviceId,
                 hasRecord: record != nil,
                 platform: record?.platform,
@@ -528,7 +557,9 @@ public enum ClientStateRules {
                 ready: ready,
                 forgotten: isForgotten,
                 blocked: blocked,
-                reasons: reasons
+                reasons: reasons,
+                isAgent: isAgent,
+                agentName: agentName
             ))
             if blocked {
                 blockers.append(GateBlocker(
@@ -554,6 +585,21 @@ public enum ClientStateRules {
             blockers: blockers,
             devices: devices
         )
+    }
+
+    /// Resolves a Note Operation device id to its human-readable attribution (§4.3).
+    public static func resolveActor(deviceId: String, ownDeviceId: String, records: [ClientState]) -> DeviceActor {
+        if deviceId == ownDeviceId {
+            return DeviceActor(deviceId: deviceId, deviceType: "this-device", deviceLabel: "This device", agentName: nil, agentDeviceId: deviceId)
+        }
+        guard let record = records.first(where: { $0.device == deviceId }) else {
+            return DeviceActor(deviceId: deviceId, deviceType: "unknown", deviceLabel: devicesLabel(deviceId), agentName: nil, agentDeviceId: deviceId)
+        }
+        if ClientState.isAgent(capabilities: record.capabilities) {
+            let name = ClientState.agentName(capabilities: record.capabilities) ?? "agent"
+            return DeviceActor(deviceId: deviceId, deviceType: "agent", deviceLabel: "\(name) (agent)", agentName: name, agentDeviceId: deviceId, build: record.build)
+        }
+        return DeviceActor(deviceId: deviceId, deviceType: "device", deviceLabel: devicesLabel(deviceId), agentName: nil, agentDeviceId: deviceId, build: record.build)
     }
 
     public static func shortCommit(_ gitCommit: String?) -> String {

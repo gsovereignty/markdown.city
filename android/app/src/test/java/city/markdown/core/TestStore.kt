@@ -20,6 +20,9 @@ class TestStore : NoteStore {
 
     override fun listNotes(): List<Note> = sorted(false)
 
+    override fun listDeletedNotes(): List<Note> =
+        notes.values.filter { it.deleted }.sortedWith(compareByDescending<Note> { it.updatedAt }.thenBy { it.id })
+
     override fun searchNotes(query: String): List<Note> {
         val needle = query.trim().lowercase()
         if (needle.isEmpty()) return listNotes()

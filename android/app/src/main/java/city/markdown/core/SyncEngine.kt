@@ -98,6 +98,14 @@ class SyncEngine(
             store.setSetting("device_id", deviceId)
         }
 
+        // Per-device client-state sequence keys (Agent Tooling Spec §4.3): migrate a legacy
+        // single host sequence key to the host device key when the host key is absent.
+        val hostSeqKey = clientStateSeqKey(deviceId)
+        val legacySeq = store.getSetting(legacyClientStateSeqKey)
+        if (store.getSetting(hostSeqKey) == null && legacySeq != null) {
+            store.setSetting(hostSeqKey, legacySeq)
+        }
+
         // URLs stay in the legacy relays array; optional NIP-65 read/write roles live in relay_entries.
         val storedURLs = ArrayList<String>()
         val seenKeys = HashSet<String>()
@@ -284,7 +292,25 @@ class SyncEngine(
     }
 
     fun listNotes(): List<Note> = store.listNotes()
+    fun listDeletedNotes(): List<Note> = store.listDeletedNotes()
     fun searchNotes(q: String): List<Note> = store.searchNotes(q)
+
+    /** Resurrects a deleted note from a historical put snapshot, preserving created_at. */
+    fun resurrectNote(id: String, sourceOpId: String): Note {
+        val existing = store.getNote(id) ?: throw IllegalArgumentException("note not found: $id")
+        if (!existing.deleted) throw IllegalArgumentException("note is not deleted: $id")
+        val src = store.allOps(id).firstOrNull { it.opId == sourceOpId && it.op == "put" }
+            ?: throw IllegalArgumentException("version not found: $sourceOpId")
+        val t = maxOf(now(), existing.winTs + 1)
+        val op = Operation(
+            v = 1, op = "put", id = id,
+            title = src.title ?: "", body = src.body ?: "", tags = src.tags ?: emptyList(),
+            createdAt = src.createdAt ?: existing.createdAt, updatedAt = t,
+            device = deviceId, opId = Operation.randomOpId(),
+        )
+        persistLocal(op)
+        return store.getNote(id)!!
+    }
 
     // MARK: mc3 client-state roster, readiness and gate
 
@@ -918,7 +944,7 @@ class SyncEngine(
         val caps = currentCapabilities()
         if (!cadenceShouldPublish(nowMs, frontier, build, caps)) return 0
         val last = store.clientStateFor(deviceId)
-        val seq = maxOf(settingLong("client_state_seq") + 1, (last?.seq ?: 0L) + 1)
+        val seq = maxOf(settingLong(clientStateSeqKey(deviceId)) + 1, (last?.seq ?: 0L) + 1)
         val state = ClientState(
             device = deviceId,
             platform = BuildInfo.PLATFORM,
@@ -934,7 +960,7 @@ class SyncEngine(
         val wrap = GiftWrap.createClientStateWrap(state, identityPriv, identityPubHex, nowMs)
         val wrapId = wrap.id ?: return 0
         store.storeLocalClientState(state, rumorId, wrap, wrap.signedJson(), nowMs)
-        store.setSetting(clientStateSeqKey, seq.toString())
+        store.setSetting(clientStateSeqKey(deviceId), seq.toString())
         val wrapJson = wrap.signedJson()
         var acked = false
         for (relay in writeRelays) {
@@ -983,8 +1009,11 @@ class SyncEngine(
         /** Local exclusion list of forgotten device ids (JSON array, settings key). */
         const val forgottenDevicesKey = "forgotten_devices"
 
-        /** Persisted queued mc3 sequence number (settings key). */
-        const val clientStateSeqKey = "client_state_seq"
+        /** Legacy single host Device Roster Record sequence key (migrated to per-device keys). */
+        const val legacyClientStateSeqKey = "client_state_seq"
+
+        /** Per-device persisted sequence key: `client_state_seq:<device-id>`. */
+        fun clientStateSeqKey(deviceId: String): String = "client_state_seq:$deviceId"
 
         /** A relay URL must be a ws:// or wss:// URL with a non-empty host and no whitespace. */
         fun isValidRelayUrl(raw: String): Boolean = RelayDirectory.isValidRelayURL(raw)

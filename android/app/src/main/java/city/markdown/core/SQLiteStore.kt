@@ -23,6 +23,7 @@ interface NoteStore {
     fun getSetting(key: String): String?
     fun setSetting(key: String, value: String)
     fun listNotes(): List<Note>
+    fun listDeletedNotes(): List<Note>
     fun searchNotes(query: String): List<Note>
     fun getNote(id: String): Note?
     fun opCount(): Int
@@ -205,6 +206,15 @@ class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(c
     override fun listNotes(): List<Note> {
         val out = ArrayList<Note>()
         readableDatabase.rawQuery("SELECT $NOTE_COLS FROM notes WHERE deleted=0 ORDER BY updated_at DESC, id ASC", null).use { c ->
+            while (c.moveToNext()) out.add(rowToNote(c))
+        }
+        return out
+    }
+
+    @Synchronized
+    override fun listDeletedNotes(): List<Note> {
+        val out = ArrayList<Note>()
+        readableDatabase.rawQuery("SELECT $NOTE_COLS FROM notes WHERE deleted=1 ORDER BY updated_at DESC, id ASC", null).use { c ->
             while (c.moveToNext()) out.add(rowToNote(c))
         }
         return out

@@ -8,9 +8,13 @@ import city.markdown.core.AndroidSQLiteStore
 import city.markdown.core.AppUpdater
 import city.markdown.core.ClientGateResult
 import city.markdown.core.ClientStateRules
+import city.markdown.core.DeletedNoteSummary
+import city.markdown.core.DeviceActor
 import city.markdown.core.Note
+import city.markdown.core.NoteDiff
+import city.markdown.core.NoteDiffBuilder
 import city.markdown.core.NoteHistory
-import city.markdown.core.NoteVersion
+import city.markdown.core.NoteHistoryEntry
 import city.markdown.core.RelayStatus
 import city.markdown.core.Sidecar
 import city.markdown.core.SyncEngine
@@ -84,14 +88,25 @@ class AppViewModel(
         private set
     var screen by mutableStateOf("list") // "list" | "editor" | "settings" | "history"
     var readingMode by mutableStateOf(false)
-    /** Saved versions of the open note (newest first) while the history screen is open. */
-    var historyVersions by mutableStateOf<List<NoteVersion>>(emptyList())
+    /** Full history entries (puts and deletes, newest first) while the history screen is open. */
+    var historyEntries by mutableStateOf<List<NoteHistoryEntry>>(emptyList())
         private set
-    /** Selected history version for preview; null shows the version list. */
+    /** Note whose history is open (may be a deleted note opened from Deleted notes). */
+    var historyNoteId by mutableStateOf<String?>(null)
+        private set
+    /** True when the history's note projection is a delete tombstone (enables Resurrect). */
+    var historyNoteDeleted by mutableStateOf(false)
+        private set
+    /** Selected history entry for preview; null shows the version list. */
     var historyPreviewOpId by mutableStateOf<String?>(null)
         private set
-    val historyPreview: NoteVersion?
-        get() = historyPreviewOpId?.let { opId -> historyVersions.firstOrNull { it.opId == opId } }
+    val historyPreviewEntry: NoteHistoryEntry?
+        get() = historyPreviewOpId?.let { opId -> historyEntries.firstOrNull { it.opId == opId } }
+    /** Deleted notes (tombstoned projections with last put content) for history/resurrect. */
+    var deletedNotes by mutableStateOf<List<DeletedNoteSummary>>(emptyList())
+        private set
+    /** Whether the list screen shows deleted notes instead of live notes. */
+    var showDeletedNotes by mutableStateOf(false)
     var relaysText by mutableStateOf("")
     var identityNsec by mutableStateOf("")
     var showNsec by mutableStateOf(false)
@@ -158,6 +173,11 @@ class AppViewModel(
             emptyList()
         }
         pendingCount = try { store.outboxPendingCount() } catch (e: Exception) { pendingCount }
+        deletedNotes = try {
+            store.listDeletedNotes().map { n -> NoteHistory.deletedSummary(n, store.allOps(n.id)) }
+        } catch (e: Exception) {
+            emptyList()
+        }
         reconcileSelection()
         refreshSelectedMeta()
         refreshClientRoster()
@@ -307,14 +327,24 @@ class AppViewModel(
         readingMode = reading
     }
 
-    /** Opens the saved-version history for the currently open note. */
+    /** Opens the full history for the currently open note. */
     fun openHistory() {
-        val id = selectedId ?: return
-        historyVersions = try {
-            NoteHistory.versions(store.allOps(id))
+        openHistory(selectedId)
+    }
+
+    /** Opens full history (puts and deletes) for any note, including a deleted note. */
+    fun openHistory(noteId: String?) {
+        val id = noteId ?: return
+        historyNoteId = id
+        try {
+            val ops = store.allOps(id)
+            val note = store.getNote(id)
+            historyEntries = NoteHistory.entries(ops, note?.winOpId)
+            historyNoteDeleted = note?.deleted ?: false
         } catch (e: Exception) {
             statusMessage = "History error: ${e.message}"
-            emptyList()
+            historyEntries = emptyList()
+            historyNoteDeleted = false
         }
         historyPreviewOpId = null
         screen = "history"
@@ -322,40 +352,67 @@ class AppViewModel(
 
     fun closeHistory() {
         historyPreviewOpId = null
+        historyNoteId = null
+        historyNoteDeleted = false
         screen = if (selectedId != null) "editor" else "list"
     }
 
-    fun previewHistoryVersion(opId: String) {
-        if (historyVersions.any { it.opId == opId }) historyPreviewOpId = opId
+    fun previewHistoryEntry(opId: String) {
+        if (historyEntries.any { it.opId == opId }) historyPreviewOpId = opId
     }
 
     fun closeHistoryPreview() {
         historyPreviewOpId = null
     }
 
-    fun isCurrentHistoryVersion(version: NoteVersion): Boolean =
-        selectedId?.let { store.getNote(it)?.winOpId } == version.opId
+    /** Resolves a history row's actor label (This device, agent, device, or short id). */
+    fun historyActor(entry: NoteHistoryEntry): DeviceActor {
+        val records = try { store.listClientStates() } catch (e: Exception) { emptyList() }
+        return ClientStateRules.resolveActor(entry.device, engine.deviceId, records)
+    }
 
-    /** Restores an older version by saving its content as a new edit (keeps full history, syncs). */
-    fun restoreHistoryVersion(opId: String): Boolean {
-        val id = selectedId ?: return false
+    /** Diff between entry and the immediately preceding revision by total order. */
+    fun historyDiff(entry: NoteHistoryEntry): NoteDiff {
+        val previous = NoteHistory.previousEntry(historyEntries, entry.opId)
+        return NoteDiffBuilder.diff(
+            previous?.title ?: "",
+            previous?.body ?: "",
+            previous?.tags ?: emptyList(),
+            entry.title,
+            entry.body,
+            entry.tags,
+        )
+    }
+
+    /** Restores a put entry by saving its content as a new edit, or resurrects a deleted note. */
+    fun restoreHistoryEntry(opId: String): Boolean {
+        val entry = historyEntries.firstOrNull { it.opId == opId } ?: return false
+        if (entry.opKind != "put") return false
+        val id = historyNoteId ?: selectedId ?: return false
         val existing = store.getNote(id)
-        if (existing == null || existing.deleted) {
+        if (existing == null) {
             statusMessage = "This note was deleted on another device."
             closeHistory()
             refresh()
             return false
         }
-        val version = historyVersions.firstOrNull { it.opId == opId } ?: return false
         return try {
-            engine.updateNote(id, version.title, version.body, version.tags)
+            if (existing.deleted) {
+                engine.resurrectNote(id, entry.opId)
+            } else {
+                if (entry.isCurrent) return false
+                engine.updateNote(id, entry.title, entry.body, entry.tags)
+            }
+            selectedId = id
             loadDraft(id)
             refresh()
             readingMode = true
             setReaderAnchor(0, 0)
             historyPreviewOpId = null
+            historyNoteId = null
+            historyNoteDeleted = false
             screen = "editor"
-            statusMessage = "Restored version from ${formatDate(version.timestamp)} (queued for sync)"
+            statusMessage = "Restored version from ${formatDate(entry.timestamp)} (new edit, queued for sync)"
             true
         } catch (e: Exception) {
             statusMessage = "Restore failed: ${e.message}"

@@ -121,6 +121,25 @@ data class ClientState(
         /** Capabilities advertised by this build. Keep sorted and unique. */
         val CURRENT_CAPABILITIES = listOf("client-state-1", "mc1", "mc2")
 
+        /** Companion-agent capability convention (Agent Tooling Spec §4.3). */
+        const val AGENT_CAPABILITY = "agent"
+        const val AGENT_NAME_PREFIX = "agent-name-"
+        const val AGENT_WRITE_CAPABILITY = "agent-write-1"
+
+        /** True when a Device Roster Record advertises the companion-agent capability. */
+        fun isAgent(capabilities: List<String>): Boolean = capabilities.contains(AGENT_CAPABILITY)
+
+        /** Agent name slug from the `agent-name-<slug>` capability token, if present. */
+        fun agentName(capabilities: List<String>): String? {
+            for (token in capabilities) {
+                if (token.startsWith(AGENT_NAME_PREFIX)) {
+                    val slug = token.substring(AGENT_NAME_PREFIX.length)
+                    if (slug.isNotEmpty()) return slug
+                }
+            }
+            return null
+        }
+
         const val STALE_AFTER_MS = 30L * 24L * 60L * 60L * 1000L
         const val HEARTBEAT_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
@@ -270,6 +289,8 @@ data class DeviceRosterEntry(
     val forgotten: Boolean,
     val blocked: Boolean,
     val reasons: List<String>,
+    val isAgent: Boolean = false,
+    val agentName: String? = null,
 )
 
 data class GateBlocker(
@@ -282,6 +303,16 @@ data class GateBlocker(
     val lastSyncedAt: Long?,
     val capabilities: List<String>,
     val reasons: List<String>,
+)
+
+/** Human-readable attribution for a Note Operation device id (Agent Tooling Spec §4.3). */
+data class DeviceActor(
+    val deviceId: String,
+    val deviceType: String,
+    val deviceLabel: String,
+    val agentName: String?,
+    val agentDeviceId: String,
+    val build: ClientBuildInfo? = null,
 )
 
 data class ClientGateResult(
@@ -366,12 +397,16 @@ object ClientStateRules {
             val isForgotten = deviceId in forgotten
             val stale = record != null && nowMs - record.lastSyncedAt > ClientState.STALE_AFTER_MS
             val capabilities = record?.capabilities ?: emptyList()
+            val isAgent = ClientState.isAgent(capabilities)
+            val agentName = if (isAgent) ClientState.agentName(capabilities) else null
             val hasRequired = record != null && requiredList.all { capabilities.contains(it) }
             val deviceFrontier = if (deviceId == ownDeviceId) localFrontier else (record?.frontier ?: ClientFrontier.EMPTY)
             val caughtUp = record != null && isCaughtUp(deviceFrontier, account)
             val ready = record != null && hasRequired && !isForgotten
             val reasons = ArrayList<String>()
-            if (!isForgotten) {
+            // Agent devices are companion writer identities, not long-lived sync peers:
+            // they never block the Note Summary Sidecar readiness/caught-up gate (§4.4).
+            if (!isForgotten && !isAgent) {
                 if (record == null) {
                     reasons.add(REASON_MISSING_RECORD)
                 } else {
@@ -381,10 +416,14 @@ object ClientStateRules {
                 }
             }
             val blocked = reasons.isNotEmpty()
+            // Agent Tooling Spec §4.4/§16.1: forgetting an agent removes its roster row from the
+            // gate while the client_states row is retained so history labels still resolve.
+            if (isAgent && isForgotten) continue
+            val label = if (isAgent) "${agentName ?: "agent"} (agent)" else devicesLabel(deviceId)
             devices.add(
                 DeviceRosterEntry(
                     deviceId = deviceId,
-                    label = devicesLabel(deviceId),
+                    label = label,
                     isSelf = deviceId == ownDeviceId,
                     hasRecord = record != null,
                     platform = record?.platform,
@@ -399,6 +438,8 @@ object ClientStateRules {
                     forgotten = isForgotten,
                     blocked = blocked,
                     reasons = reasons,
+                    isAgent = isAgent,
+                    agentName = agentName,
                 )
             )
             if (blocked) {
@@ -427,6 +468,20 @@ object ClientStateRules {
             blockers = blockers,
             devices = devices,
         )
+    }
+
+    /** Resolves a Note Operation device id to its human-readable attribution (§4.3). */
+    fun resolveActor(deviceId: String, ownDeviceId: String, records: List<ClientState>): DeviceActor {
+        if (deviceId == ownDeviceId) {
+            return DeviceActor(deviceId, "this-device", "This device", null, deviceId)
+        }
+        val record = records.firstOrNull { it.device == deviceId }
+            ?: return DeviceActor(deviceId, "unknown", devicesLabel(deviceId), null, deviceId)
+        if (ClientState.isAgent(record.capabilities)) {
+            val name = ClientState.agentName(record.capabilities) ?: "agent"
+            return DeviceActor(deviceId, "agent", "$name (agent)", name, deviceId, record.build)
+        }
+        return DeviceActor(deviceId, "device", devicesLabel(deviceId), null, deviceId, record.build)
     }
 
     fun shortCommit(gitCommit: String?): String {

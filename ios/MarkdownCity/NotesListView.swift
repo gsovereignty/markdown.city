@@ -1,6 +1,29 @@
 import SwiftUI
 import MarkdownCityCore
 
+private struct DeletedNoteRowIOS: View {
+    let summary: DeletedNoteSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(MarkdownNoteTitle.displayTitle(body: summary.body, storedTitle: summary.title))
+                .font(.callout)
+                .lineLimit(1)
+            Text("Deleted \(formatDate(summary.deletedAt))")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            if !summary.tags.isEmpty {
+                Text(summary.tags.map { "#" + $0 }.joined(separator: " "))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct NotesListView: View {
     @EnvironmentObject var model: AppModel
     /// Explicit navigation path so relaunching with a selected note still lands on the list.
@@ -13,7 +36,24 @@ struct NotesListView: View {
     var body: some View {
         NavigationStack(path: $path) {
             Group {
-                if model.notes.isEmpty {
+                if model.showDeletedNotes {
+                    if model.deletedNotes.isEmpty {
+                        deletedEmptyState
+                    } else {
+                        List {
+                            ForEach(model.deletedNotes) { summary in
+                                Button(action: { model.openHistory(noteId: summary.noteId) }) {
+                                    DeletedNoteRowIOS(summary: summary)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("deleted-note-\(summary.noteId)")
+                            }
+                        }
+                        .listStyle(.plain)
+                        .accessibilityIdentifier("deleted-notes-list")
+                    }
+                } else if model.notes.isEmpty {
                     emptyState
                 } else {
                     List {
@@ -38,6 +78,13 @@ struct NotesListView: View {
                 prompt: "Search notes"
             )
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(model.showDeletedNotes ? "Notes" : "Deleted") {
+                        model.showDeletedNotes.toggle()
+                        model.refresh()
+                    }
+                    .accessibilityIdentifier("history-deleted-toggle")
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button(action: { requestNew() }) {
                         Label("New Note", systemImage: "plus")
@@ -62,7 +109,11 @@ struct NotesListView: View {
             }
             .onChange(of: model.selectedId) { newValue in
                 model.selectionChanged()
-                if newValue == nil { path = [] }
+                if newValue == nil {
+                    path = []
+                } else if path.isEmpty, let id = newValue {
+                    path = [id]
+                }
             }
             .onChange(of: model.searchText) { _ in model.refresh() }
             .sheet(isPresented: $model.showSettings) {
@@ -70,6 +121,9 @@ struct NotesListView: View {
             }
             .sheet(isPresented: $model.showSyncDetails) {
                 SyncDetailsView().environmentObject(model)
+            }
+            .sheet(isPresented: $model.showHistory) {
+                HistoryView().environmentObject(model)
             }
             .confirmationDialog(
                 "Unsaved changes",
@@ -114,6 +168,20 @@ struct NotesListView: View {
         } else {
             path = []
         }
+    }
+
+    private var deletedEmptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "trash")
+                .font(.system(size: 34))
+                .foregroundColor(.secondary)
+            Text("No deleted notes")
+                .font(.callout)
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("deleted-empty-state")
     }
 
     private var emptyState: some View {

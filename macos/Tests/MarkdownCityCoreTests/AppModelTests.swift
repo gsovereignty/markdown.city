@@ -376,4 +376,99 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(model.settingsMessage.contains("AI metadata sharing disabled"))
         XCTAssertThrowsError(try model.engine.publishSidecar(noteId: noteId, summary: "x", keywords: [], model: "m"))
     }
+
+    @MainActor
+    func testAgentHistoryDeletedNotesRosterForgetAndResurrect() async throws {
+        let model = try makeModel("agent-tooling")
+        try model.engine.setRelays(["wss://relay.example"])
+        var clock: Int64 = 1_766_700_000_000
+        model.engine.now = { clock }
+        let mcode = "44444444-4444-4444-8444-444444444444"
+        let claude = "55555555-5555-4555-8555-555555555555"
+
+        let liveV1 = try model.engine.agentWrite(
+            action: .create, agentDeviceId: mcode, agentName: "mcode",
+            noteId: nil, expectedOpId: nil, sourceOpId: nil,
+            content: AgentContent(title: "Agent Live", body: "# Agent Live\n\nline one", tags: ["agent"])
+        )
+        clock += 1000
+        _ = try model.engine.agentWrite(
+            action: .update, agentDeviceId: claude, agentName: "claude-code",
+            noteId: liveV1.noteId, expectedOpId: liveV1.opId, sourceOpId: nil,
+            content: AgentContent(title: "Agent Live", body: "# Agent Live\n\nline two", tags: ["agent", "edited"])
+        )
+        clock += 1000
+        let goneV1 = try model.engine.agentWrite(
+            action: .create, agentDeviceId: mcode, agentName: "mcode",
+            noteId: nil, expectedOpId: nil, sourceOpId: nil,
+            content: AgentContent(title: "Agent Gone", body: "# Agent Gone\n\ngone body", tags: ["gone"])
+        )
+        clock += 1000
+        let goneDelete = try model.engine.agentWrite(
+            action: .delete, agentDeviceId: mcode, agentName: "mcode",
+            noteId: goneV1.noteId, expectedOpId: goneV1.opId, sourceOpId: nil, content: nil
+        )
+        model.refresh()
+        XCTAssertEqual(model.notes.map { $0.id }, [liveV1.noteId])
+        XCTAssertEqual(model.deletedNotes.map { $0.noteId }, [goneV1.noteId])
+        XCTAssertEqual(model.deletedNotes.first?.title, "Agent Gone")
+        XCTAssertEqual(model.deletedNotes.first?.body, "# Agent Gone\n\ngone body")
+        XCTAssertEqual(model.deletedNotes.first?.deleteOpId, goneDelete.opId)
+
+        // Fresh successful sync publishes the agent roster records and opens the gate.
+        let transport = FakeRelayTransport()
+        model.syncNow(client: transport)
+        for _ in 0..<400 where model.syncing {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(model.syncing)
+        XCTAssertTrue(model.clientGate.allowed)
+        XCTAssertEqual(
+            model.clientGate.devices.filter { $0.isAgent }.map { $0.label }.sorted(),
+            ["claude-code (agent)", "mcode (agent)"]
+        )
+
+        // History rows resolve agent actors, action/current state, and exact diff.
+        model.openHistory(noteId: liveV1.noteId)
+        XCTAssertTrue(model.showHistory)
+        XCTAssertEqual(model.historyEntries.map { $0.action }, ["edited", "created"])
+        XCTAssertEqual(model.historyEntries.map { $0.isCurrent }, [true, false])
+        XCTAssertEqual(model.historyEntries.map { $0.superseded }, [false, true])
+        XCTAssertEqual(model.historyActor(for: model.historyEntries[0]).deviceLabel, "claude-code (agent)")
+        XCTAssertEqual(model.historyActor(for: model.historyEntries[1]).deviceLabel, "mcode (agent)")
+        XCTAssertNotNil(model.historyActor(for: model.historyEntries[0]).build)
+        let diff = model.historyDiff(for: model.historyEntries[0])
+        XCTAssertEqual(diff.titleBefore, "Agent Live")
+        XCTAssertEqual(diff.titleAfter, "Agent Live")
+        XCTAssertEqual(diff.tagsBefore, ["agent"])
+        XCTAssertEqual(diff.tagsAfter, ["agent", "edited"])
+        XCTAssertEqual(diff.body.addedLines, 1)
+        XCTAssertEqual(diff.body.removedLines, 1)
+        XCTAssertTrue(diff.body.unified.contains("-line one"))
+        XCTAssertTrue(diff.body.unified.contains("+line two"))
+
+        // Forgetting the agent excludes it from the gate but history labels still resolve.
+        model.forgetDevice(mcode)
+        XCTAssertTrue(model.clientGate.allowed)
+        XCTAssertNil(model.clientGate.devices.first { $0.deviceId == mcode })
+        XCTAssertEqual(model.historyActor(for: model.historyEntries[1]).deviceLabel, "mcode (agent)")
+
+        // Deleted note history is reachable and restoring a put resurrects it.
+        model.closeHistory()
+        model.openHistory(noteId: goneV1.noteId)
+        XCTAssertTrue(model.historyNoteDeleted)
+        XCTAssertEqual(model.historyEntries.map { $0.action }, ["deleted", "created"])
+        XCTAssertEqual(model.historyActor(for: model.historyEntries[0]).deviceLabel, "mcode (agent)")
+        XCTAssertFalse(model.restoreHistoryEntry(model.historyEntries[0]))
+        let putEntry = model.historyEntries[1]
+        XCTAssertTrue(model.restoreHistoryEntry(putEntry))
+        XCTAssertFalse(model.showHistory)
+        XCTAssertFalse(try XCTUnwrap(try model.store.getNote(goneV1.noteId)).deleted)
+        XCTAssertEqual(model.draftBody, "# Agent Gone\n\ngone body")
+        XCTAssertTrue(model.statusMessage.hasPrefix("Restored version from"))
+        model.refresh()
+        XCTAssertTrue(model.deletedNotes.isEmpty)
+        XCTAssertTrue(model.notes.contains { $0.id == goneV1.noteId })
+    }
 }
+
