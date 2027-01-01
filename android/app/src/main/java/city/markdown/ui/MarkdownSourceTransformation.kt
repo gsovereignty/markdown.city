@@ -2,6 +2,7 @@ package city.markdown.ui
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -9,6 +10,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import city.markdown.core.MarkdownSourceLine
 import city.markdown.core.MarkdownSourceToken
@@ -26,6 +28,15 @@ import city.markdown.core.MarkdownSourceTokenizer
  * Kept isolated in this class so a future Compose upgrade can migrate to TextFieldState +
  * OutputTransformation without touching the screens.
  */
+/** Line height for a heading line so wrapped larger heading spans never overlap vertically. */
+internal fun markdownHeadingLineHeight(level: Int): TextUnit = when (level) {
+    1 -> 36.sp
+    2 -> 30.sp
+    3 -> 26.sp
+    4 -> 24.sp
+    else -> 21.sp
+}
+
 class MarkdownSourceVisualTransformation(
     private val markerColor: Color = Color.Unspecified,
     private val checkboxColor: Color = Color.Unspecified,
@@ -71,6 +82,7 @@ class MarkdownSourceVisualTransformation(
                 fenceLength = fence.second
                 fencedLine = true
             }
+            val lineStart = builder.length
             val heading = line.headingLevel?.let { headingStyle(it) }
             for (token in line.tokens) {
                 val style = tokenStyle(token, heading, fencedLine)
@@ -81,6 +93,14 @@ class MarkdownSourceVisualTransformation(
                 } else {
                     builder.append(token.text)
                 }
+            }
+            val level = line.headingLevel
+            if (level != null && builder.length > lineStart) {
+                builder.addStyle(
+                    ParagraphStyle(lineHeight = markdownHeadingLineHeight(level)),
+                    lineStart,
+                    builder.length,
+                )
             }
         }
         val result = builder.toAnnotatedString()

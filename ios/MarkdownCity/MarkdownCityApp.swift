@@ -22,7 +22,9 @@ struct MarkdownCityIOSApp: App {
             })
             #if DEBUG
             // UI-test hook: legacy flows assert explicit-sync behavior; opt out of close-triggered auto-sync.
-            if ProcessInfo.processInfo.arguments.contains("--ui-testing-disable-auto-sync") {
+            if ProcessInfo.processInfo.arguments.contains("--ui-testing-disable-auto-sync"), m.autoSyncOnClose {
+                // Only write when currently enabled so a relaunch doesn't overwrite
+                // a restored last-sync status message.
                 m.setAutoSyncOnClose(false)
             }
             #endif

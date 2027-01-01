@@ -242,7 +242,7 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         let weeklyRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Weekly Plan")).firstMatch
         XCTAssertTrue(weeklyRow.waitForExistence(timeout: 10))
         waitForLabel(anyElement(app, "status-label"), toContain: "Saved")
-        waitForLabel(anyElement(app, "pending-count-label"), toContain: "2 notes pending")
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "1 note pending")
         XCTAssertEqual(anyElement(app, "last-synced-label").label, "Last synced: Never")
         attach(app, "04-list-with-note")
 
@@ -387,7 +387,7 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         let alert = app.alerts["Import new identity?"]
         XCTAssertTrue(alert.waitForExistence(timeout: 10), "Identity replacement warning alert did not appear")
         XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "1 local note")).firstMatch.exists)
-        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "2 pending changes")).firstMatch.exists)
+        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "1 pending change")).firstMatch.exists)
         attach(app, "14-settings-import-warning")
         alert.buttons["Cancel"].tap()
         waitForLabel(anyElement(app, "settings-status"), toContain: "Identity import cancelled")
@@ -434,11 +434,11 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         closeSettings(app)
 
         createNote(app, body: "# Offline Note\n\nsaved locally", tags: "offline")
-        waitForLabel(anyElement(app, "pending-count-label"), toContain: "2 notes pending")
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "1 note pending")
 
         app.buttons["sync-button"].tap()
         waitForLabel(anyElement(app, "status-label"), toContain: "Sync failed", timeout: 30)
-        waitForLabel(anyElement(app, "pending-count-label"), toContain: "2 notes pending")
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "1 note pending")
         XCTAssertTrue(app.buttons["status-retry-button"].waitForExistence(timeout: 5))
         attach(app, "18-sync-failed-status")
 
@@ -448,7 +448,7 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         XCTAssertTrue(lastSynced.waitForExistence(timeout: 5))
         XCTAssertTrue(lastSynced.label.hasPrefix("Last synced:"))
         XCTAssertFalse(lastSynced.label.contains("Never"))
-        XCTAssertTrue(anyElement(app, "sync-details-pending").label.contains("2 notes pending"))
+        XCTAssertTrue(anyElement(app, "sync-details-pending").label.contains("1 note pending"))
         waitForLabel(anyElement(app, "sync-details-summary"), toContain: "Sync failed: no relay reachable")
         let relayRow = anyElement(app, "relay-status-0")
         XCTAssertTrue(relayRow.waitForExistence(timeout: 5))
@@ -470,7 +470,7 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
             Thread.sleep(forTimeInterval: 0.25)
         }
         XCTAssertTrue(reenabled, "Retry did not complete")
-        XCTAssertTrue(anyElement(app, "sync-details-pending").label.contains("2 notes pending"))
+        XCTAssertTrue(anyElement(app, "sync-details-pending").label.contains("1 note pending"))
         waitForLabel(anyElement(app, "sync-details-summary"), toContain: "Sync failed: no relay reachable")
         app.buttons["sync-details-done-button"].tap()
         attach(app, "20-after-retry-list")
@@ -479,7 +479,7 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         app.terminate()
         let relaunched = launchApp(reset: false)
         XCTAssertTrue(relaunched.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Offline Note")).firstMatch.waitForExistence(timeout: 15))
-        waitForLabel(anyElement(relaunched, "pending-count-label"), toContain: "2 notes pending")
+        waitForLabel(anyElement(relaunched, "pending-count-label"), toContain: "1 note pending")
         let persistedSync = anyElement(relaunched, "last-synced-label")
         XCTAssertTrue(persistedSync.waitForExistence(timeout: 5))
         XCTAssertFalse(persistedSync.label.contains("Never"))
@@ -487,20 +487,20 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         attach(relaunched, "20b-offline-relaunch-pending")
     }
 
-    func testIssuePlanDefaultEditSaveStateQuickTodoAndSettingsToggles() throws {
+    func testIssuePlanDefaultEditSaveStateInboxAndSettingsToggles() throws {
         let app = launchApp(reset: true)
 
-        // New notes open in Edit mode with a persistent save-state chip (MC-2/MC-3).
+        // New notes open in Edit mode as an unsaved draft (MC-2/MC-3).
         app.buttons["new-note-button"].tap()
         let body = app.textViews["note-body"]
         XCTAssertTrue(body.waitForExistence(timeout: 10), "editor should open in Edit mode")
-        let saveState = anyElement(app, "save-state-label")
-        XCTAssertTrue(saveState.waitForExistence(timeout: 5))
-        XCTAssertTrue(saveState.label.contains("Saved ✓"), "initial save state: " + saveState.label)
+        XCTAssertFalse(anyElement(app, "save-state-label").exists, "blank new draft should not show a save-state chip")
         let saveButton = app.buttons["save-button"]
-        XCTAssertFalse(saveButton.isEnabled, "clean editor should disable Save")
+        XCTAssertFalse(saveButton.isEnabled, "blank new draft should disable Save")
         pasteText("# Issue Plan Note\n\n**bold** and *italic*", into: body, app: app)
         dismissKeyboard(app)
+        let saveState = anyElement(app, "save-state-label")
+        XCTAssertTrue(saveState.waitForExistence(timeout: 5))
         XCTAssertTrue(saveState.label.contains("Unsaved changes"), "dirty save state: " + saveState.label)
         XCTAssertTrue(saveButton.isEnabled)
         attach(app, "issue-01-editor-unsaved")
@@ -512,26 +512,32 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         app.buttons["back-button"].tap()
         XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
 
-        // Quick-append todo from the list without opening the target note (MC-7).
-        let quickAdd = app.buttons["todo-quick-add-button"]
+        // Quick-append inbox from the list without opening it: plain text, no checkbox.
+        let quickAdd = app.buttons["inbox-quick-add-button"]
         XCTAssertTrue(quickAdd.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["new-note-button"].exists)
+        XCTAssertTrue(app.buttons["sync-button"].exists)
         quickAdd.tap()
-        let todoField = app.textFields["todo-quick-add-field"]
-        XCTAssertTrue(todoField.waitForExistence(timeout: 5))
-        todoField.tap()
-        todoField.typeText("buy milk")
-        app.buttons["todo-quick-add-confirm"].tap()
+        let inboxField = app.textFields["inbox-quick-add-field"]
+        XCTAssertTrue(inboxField.waitForExistence(timeout: 5))
+        inboxField.tap()
+        inboxField.typeText("buy milk")
+        app.buttons["inbox-quick-add-confirm"].tap()
         XCTAssertTrue(anyElement(app, "notes-list").waitForExistence(timeout: 5))
-        let todoRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "buy milk")).firstMatch
-        XCTAssertTrue(todoRow.waitForExistence(timeout: 10), "quick todo should create/update the todo note row")
-        todoRow.tap()
-        let todoBody = app.textViews["note-body"]
-        XCTAssertTrue(todoBody.waitForExistence(timeout: 10))
-        XCTAssertTrue(((todoBody.value as? String) ?? "").contains("- [ ] buy milk"))
-        attach(app, "issue-03-todo-note-edit")
+        let inboxRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "buy milk")).firstMatch
+        XCTAssertTrue(inboxRow.waitForExistence(timeout: 10), "quick inbox should create/update the inbox note row")
+        inboxRow.tap()
+        let inboxBody = app.textViews["note-body"]
+        XCTAssertTrue(inboxBody.waitForExistence(timeout: 10))
+        let inboxValue = (inboxBody.value as? String) ?? ""
+        XCTAssertTrue(inboxValue.contains("# inbox"), "inbox body: " + inboxValue)
+        XCTAssertTrue(inboxValue.contains("buy milk"))
+        XCTAssertFalse(inboxValue.contains("- [ ]"), "inbox append must not add a checkbox")
+        attach(app, "issue-03-inbox-note-edit")
         tapSegment(app, "Reading")
-        XCTAssertTrue(app.staticTexts["☐"].waitForExistence(timeout: 5))
-        attach(app, "issue-04-todo-checkbox-reading")
+        XCTAssertTrue(app.staticTexts["buy milk"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["☐"].exists)
+        attach(app, "issue-04-inbox-note-reading")
         app.buttons["back-button"].tap()
         XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
 
@@ -552,6 +558,28 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         noteRow.tap()
         XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10), "setting off should open Reading mode")
         attach(app, "issue-06-reading-mode-setting-off")
+    }
+
+    func testEmptyNewNoteIsNotSavedAndLeavesNothingToDelete() throws {
+        let app = launchApp(reset: true)
+        XCTAssertTrue(anyElement(app, "empty-list-state").waitForExistence(timeout: 10))
+
+        app.buttons["new-note-button"].tap()
+        let body = app.textViews["note-body"]
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        XCTAssertFalse(anyElement(app, "save-state-label").exists, "blank new note has no save-state chip")
+        XCTAssertFalse(app.buttons["save-button"].isEnabled, "blank new note cannot be saved")
+        XCTAssertFalse(app.buttons["delete-button"].isEnabled, "unsaved draft has nothing to delete")
+
+        // Leaving the blank draft creates no note, no tombstone, and no pending change.
+        app.buttons["back-button"].tap()
+        XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
+        XCTAssertTrue(anyElement(app, "empty-list-state").waitForExistence(timeout: 10))
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "0 notes pending")
+        app.buttons["history-deleted-toggle"].tap()
+        XCTAssertTrue(anyElement(app, "deleted-empty-state").waitForExistence(timeout: 10))
+        app.buttons["history-deleted-toggle"].tap()
+        XCTAssertTrue(anyElement(app, "empty-list-state").waitForExistence(timeout: 10))
     }
 
     func testNoteHistoryPreviewAndRestore() throws {
@@ -590,7 +618,7 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         let versionRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "history-version-"))
         let newestRow = versionRows.element(boundBy: 0)
         XCTAssertTrue(newestRow.waitForExistence(timeout: 10))
-        XCTAssertGreaterThanOrEqual(versionRows.count, 4) // initial blank version + three saves
+        XCTAssertGreaterThanOrEqual(versionRows.count, 3) // create on first save + two edits
         XCTAssertTrue(newestRow.label.contains("History Three"), "Newest row label: \(newestRow.label)")
         XCTAssertTrue(newestRow.label.contains("Current"), "Newest row label: \(newestRow.label)")
         attach(app, "27-history-list")
@@ -790,10 +818,10 @@ final class LocalRelayE2ETests: MarkdownCityUITestCase {
         // 5) Failed relay: pending outbox survives; fix relay and Retry publishes it.
         setRelay(app, "ws://127.0.0.1:59999")
         createNote(app, body: "# Retry Note\n\nqueued while relay down", tags: "retry")
-        waitForLabel(anyElement(app, "pending-count-label"), toContain: "2 notes pending")
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "1 note pending")
         app.buttons["sync-button"].tap()
         waitForLabel(anyElement(app, "status-label"), toContain: "Sync failed", timeout: 30)
-        waitForLabel(anyElement(app, "pending-count-label"), toContain: "2 notes pending")
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "1 note pending")
         XCTAssertTrue(app.buttons["status-retry-button"].waitForExistence(timeout: 5))
         attach(app, "23-e2e-failed-relay-pending")
 
@@ -801,7 +829,7 @@ final class LocalRelayE2ETests: MarkdownCityUITestCase {
         app.terminate()
         app = launchApp(reset: false)
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Retry Note")).firstMatch.waitForExistence(timeout: 15))
-        waitForLabel(anyElement(app, "pending-count-label"), toContain: "2 notes pending")
+        waitForLabel(anyElement(app, "pending-count-label"), toContain: "1 note pending")
         waitForLabel(anyElement(app, "status-label"), toContain: "Sync failed")
         setRelay(app, "ws://127.0.0.1:7777")
         app.buttons["status-retry-button"].tap()

@@ -74,6 +74,31 @@ final class TodoAppendTests: XCTestCase {
     }
 }
 
+final class InboxAppendTests: XCTestCase {
+    func testNormalizeAndAppendPlainText() {
+        XCTAssertNil(InboxAppend.normalize("  \n\t "))
+        XCTAssertEqual(InboxAppend.normalize("  buy milk\nand eggs  "), "buy milk and eggs")
+        XCTAssertEqual(InboxAppend.appendItem(body: "", text: "  thing "), "thing")
+        XCTAssertEqual(InboxAppend.appendItem(body: "# inbox", text: "a\n\nb"), "# inbox\na b")
+        XCTAssertEqual(InboxAppend.appendItem(body: "x\n", text: "y"), "x\ny")
+        XCTAssertEqual(InboxAppend.appendItem(body: "x\r\n", text: "y"), "x\r\ny")
+        XCTAssertNil(InboxAppend.appendItem(body: "x", text: "  \n "))
+    }
+
+    func testTargetResolutionOrder() {
+        func note(_ id: String, _ title: String, _ body: String, tags: [String] = [], updated: Int64) -> Note {
+            Note(id: id, title: title, body: body, tags: tags, createdAt: 1, updatedAt: updated)
+        }
+        let tagged = note("tagged", "Shopping", "# Shopping", tags: ["inbox"], updated: 50)
+        let olderTitled = note("old", "inbox", "# inbox", updated: 10)
+        let newerDerived = note("new", "Other", "# Inbox", updated: 30)
+        XCTAssertEqual(InboxAppend.resolveTarget(in: [tagged, olderTitled, newerDerived])?.id, "new")
+        XCTAssertEqual(InboxAppend.resolveTarget(in: [tagged, olderTitled])?.id, "old")
+        XCTAssertEqual(InboxAppend.resolveTarget(in: [tagged])?.id, "tagged")
+        XCTAssertNil(InboxAppend.resolveTarget(in: [note("x", "Other", "plain", tags: ["work"], updated: 1)]))
+    }
+}
+
 final class StoreConcurrencyTests: XCTestCase {
     func testConcurrentOperationsAndSettingsStayConsistent() throws {
         let dir = NSTemporaryDirectory() + "/mc-store-lock-\(UUID().uuidString)"
@@ -223,8 +248,8 @@ final class IssuePlanAppModelTests: XCTestCase {
         let model = try AppModel(dbPath: tempDB("save-state"), syncTransport: FakeRelayTransport())
         model.setAutoSyncOnClose(false)
         model.requestNewNote()
-        XCTAssertEqual(model.saveState, .savedQueued)
-        XCTAssertEqual(model.saveStateLabel, "Saved ✓ · queued for sync")
+        XCTAssertEqual(model.saveState, .none)
+        XCTAssertEqual(model.saveStateLabel, "")
         XCTAssertEqual(model.saveButtonTitle, "Saved ✓")
         XCTAssertFalse(model.isDirty)
 
@@ -249,9 +274,9 @@ final class IssuePlanAppModelTests: XCTestCase {
         let transport = CountingRelayTransport()
         let model = try AppModel(dbPath: tempDB("auto-on"), syncTransport: transport)
         model.requestNewNote()
-        let id = try XCTUnwrap(model.selectedId)
         model.draftBody = "# Auto sync"
         model.saveDraft()
+        let id = try XCTUnwrap(model.selectedId)
         model.requestSelection(nil)
         let synced = await waitFor { !model.syncing && model.lastSync != nil && model.pendingCount == 0 }
         XCTAssertTrue(synced)
@@ -298,6 +323,8 @@ final class IssuePlanAppModelTests: XCTestCase {
         let deleteTransport = CountingRelayTransport()
         let deleting = try AppModel(dbPath: tempDB("auto-delete"), syncTransport: deleteTransport)
         deleting.requestNewNote()
+        deleting.draftBody = "# Delete me"
+        deleting.saveDraft()
         deleting.deleteSelected()
         let deletedSynced = await waitFor { !deleting.syncing && deleting.lastSync != nil && deleting.pendingCount == 0 }
         XCTAssertTrue(deletedSynced)
@@ -357,54 +384,56 @@ final class IssuePlanAppModelTests: XCTestCase {
     }
 
     @MainActor
-    func testQuickTodoCreatesTargetAppendsAndPreservesDirtyDraft() throws {
-        let model = try AppModel(dbPath: tempDB("quick-todo"))
+    func testInboxCreatesTargetAppendsAndPreservesDirtyDraft() throws {
+        let model = try AppModel(dbPath: tempDB("quick-inbox"))
         model.setAutoSyncOnClose(false)
-        XCTAssertFalse(model.quickAppendTodo(text: "  \n "))
-        XCTAssertEqual(model.statusMessage, "Enter todo text first.")
+        XCTAssertFalse(model.quickAppendInbox(text: "  \n "))
+        XCTAssertEqual(model.statusMessage, "Enter inbox text first.")
 
-        XCTAssertTrue(model.quickAppendTodo(text: "  buy milk\nand eggs  "))
+        XCTAssertTrue(model.quickAppendInbox(text: "  buy milk\nand eggs  "))
         XCTAssertEqual(model.notes.count, 1)
         let targetId = try XCTUnwrap(model.notes.first?.id)
-        XCTAssertEqual(model.notes.first?.title, "todo")
-        XCTAssertEqual(model.notes.first?.body, "# todo\n- [ ] buy milk and eggs")
+        XCTAssertEqual(model.notes.first?.title, "inbox")
+        XCTAssertEqual(model.notes.first?.body, "# inbox\nbuy milk and eggs")
         XCTAssertEqual(model.pendingCount, 1)
-        XCTAssertNil(model.selectedId, "quick todo does not open the note")
-        XCTAssertTrue(model.statusMessage.contains("Added todo to todo (queued for sync)"))
+        XCTAssertNil(model.selectedId, "quick inbox does not open the note")
+        XCTAssertTrue(model.statusMessage.contains("Added to inbox (inbox, queued for sync)"))
 
-        XCTAssertTrue(model.quickAppendTodo(text: "second item"))
+        XCTAssertTrue(model.quickAppendInbox(text: "second item"))
         XCTAssertEqual(model.notes.count, 1)
-        XCTAssertEqual(model.notes.first?.body, "# todo\n- [ ] buy milk and eggs\n- [ ] second item")
+        XCTAssertEqual(model.notes.first?.body, "# inbox\nbuy milk and eggs\nsecond item")
         XCTAssertEqual(model.pendingCount, 2)
 
-        // Tagged todo note is used when no note is titled todo.
-        let tagged = try model.engine.createNote(title: "Shopping", body: "# Shopping", tags: ["todo"])
-        let titledLater = try model.engine.createNote(title: "Other", body: "# Other", tags: [])
-        _ = titledLater
+        // Tagged inbox note is used when no note is titled inbox.
+        let tagged = try model.engine.createNote(title: "Shopping", body: "# Shopping", tags: ["inbox"])
+        _ = try model.engine.createNote(title: "Other", body: "# Other", tags: [])
         model.refresh()
-        // Existing titled "todo" note still wins over a tagged note.
-        XCTAssertTrue(model.quickAppendTodo(text: "still todo"))
-        XCTAssertEqual(try model.store.getNote(targetId)?.body.hasSuffix("- [ ] still todo"), true)
-        XCTAssertFalse(try model.store.getNote(tagged.id)?.body.contains("still todo") ?? true)
+        // Existing titled "inbox" note still wins over a tagged note.
+        XCTAssertTrue(model.quickAppendInbox(text: "still inbox"))
+        XCTAssertEqual(try model.store.getNote(targetId)?.body.hasSuffix("\nstill inbox"), true)
+        XCTAssertFalse(try model.store.getNote(tagged.id)?.body.contains("still inbox") ?? true)
 
-        // With no titled note, the newest tagged todo note is targeted.
-        let model2 = try AppModel(dbPath: tempDB("quick-todo-tag"))
+        // With no titled note, the newest tagged inbox note is targeted.
+        let model2 = try AppModel(dbPath: tempDB("quick-inbox-tag"))
         model2.setAutoSyncOnClose(false)
-        let older = try model2.engine.createNote(title: "Shopping", body: "# Shopping", tags: ["todo"])
-        let newer = try model2.engine.createNote(title: "Errands", body: "# Errands", tags: ["todo"])
+        var clock: Int64 = 1_766_700_000_000
+        model2.engine.now = { clock }
+        let older = try model2.engine.createNote(title: "Shopping", body: "# Shopping", tags: ["inbox"])
+        clock += 1000
+        let newer = try model2.engine.createNote(title: "Errands", body: "# Errands", tags: ["inbox"])
         model2.refresh()
-        XCTAssertTrue(model2.quickAppendTodo(text: "tag target"))
-        XCTAssertEqual(try model2.store.getNote(newer.id)?.body, "# Errands\n- [ ] tag target")
+        XCTAssertTrue(model2.quickAppendInbox(text: "tag target"))
+        XCTAssertEqual(try model2.store.getNote(newer.id)?.body, "# Errands\ntag target")
         XCTAssertEqual(try model2.store.getNote(older.id)?.body, "# Shopping")
 
-        // Open dirty target: draft and appended todo save together.
+        // Open dirty target: draft and appended inbox line save together.
         model.requestSelection(targetId)
         XCTAssertFalse(model.readingMode)
         model.draftBody = "my draft body"
         XCTAssertTrue(model.isDirty)
-        XCTAssertTrue(model.quickAppendTodo(text: "with draft"))
+        XCTAssertTrue(model.quickAppendInbox(text: "with draft"))
         XCTAssertFalse(model.isDirty)
-        XCTAssertEqual(model.draftBody, "my draft body\n- [ ] with draft")
-        XCTAssertEqual(try model.store.getNote(targetId)?.body, "my draft body\n- [ ] with draft")
+        XCTAssertEqual(model.draftBody, "my draft body\nwith draft")
+        XCTAssertEqual(try model.store.getNote(targetId)?.body, "my draft body\nwith draft")
     }
 }

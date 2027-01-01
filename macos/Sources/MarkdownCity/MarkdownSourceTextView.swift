@@ -8,6 +8,7 @@ import MarkdownCityCore
 /// rewriting characters: markers stay visible and editable and the binding round-trips exactly.
 struct MarkdownSourceTextView: NSViewRepresentable {
     @Binding var text: String
+    var editorSession: Int = 0
 
     static let baseFontSize: CGFloat = 13
 
@@ -19,6 +20,10 @@ struct MarkdownSourceTextView: NSViewRepresentable {
         case 4: return 18
         default: return 16
         }
+    }
+
+    static func headingLineHeight(_ level: Int) -> CGFloat {
+        ceil(headingFontSize(level) * 1.3)
     }
 
     static func baseAttributes() -> [NSAttributedString.Key: Any] {
@@ -70,14 +75,36 @@ struct MarkdownSourceTextView: NSViewRepresentable {
 
         scrollView.documentView = textView
         context.coordinator.textView = textView
+        context.coordinator.lastSession = editorSession
         textView.string = text
         context.coordinator.applyStyling(to: textView, text: text)
+        Self.scrollToStart(textView, in: scrollView)
         return scrollView
+    }
+
+    static func scrollToStart(_ textView: NSTextView, in scrollView: NSScrollView) {
+        let start = NSRange(location: 0, length: 0)
+        textView.setSelectedRange(start)
+        textView.scrollRangeToVisible(start)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? NSTextView else { return }
+        let sessionChanged = context.coordinator.lastSession != editorSession
+        if sessionChanged {
+            // If IME marked text is active, retry on the next update instead of losing the reset.
+            guard !textView.hasMarkedText() else { return }
+            context.coordinator.lastSession = editorSession
+            if textView.string != text {
+                textView.string = text
+            }
+            context.coordinator.applyStyling(to: textView, text: text)
+            Self.scrollToStart(textView, in: scrollView)
+            return
+        }
         guard textView.string != text, !textView.hasMarkedText() else { return }
         let previous = textView.selectedRange()
         textView.string = text
@@ -124,6 +151,7 @@ struct MarkdownSourceTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MarkdownSourceTextView
         weak var textView: NSTextView?
+        var lastSession = 0
         private var pendingRestyle = false
 
         init(_ parent: MarkdownSourceTextView) {
@@ -177,6 +205,7 @@ struct MarkdownSourceTextView: NSViewRepresentable {
 
             var offset = 0
             for (lineIndex, line) in lines.enumerated() {
+                let lineOffset = offset
                 let heading = line.headingLevel
                 let size = heading.map(MarkdownSourceTextView.headingFontSize) ?? MarkdownSourceTextView.baseFontSize
                 let lineFont: NSFont = heading != nil
@@ -212,6 +241,18 @@ struct MarkdownSourceTextView: NSViewRepresentable {
                         }
                     }
                     offset += length
+                }
+                if heading != nil {
+                    let style = NSMutableParagraphStyle()
+                    style.minimumLineHeight = MarkdownSourceTextView.headingLineHeight(line.headingLevel ?? 6)
+                    let lineLength = offset - lineOffset + (lineIndex < lines.count - 1 ? 1 : 0)
+                    if lineLength > 0, lineOffset + lineLength <= storage.length {
+                        storage.addAttribute(
+                            .paragraphStyle,
+                            value: style,
+                            range: NSRange(location: lineOffset, length: lineLength)
+                        )
+                    }
                 }
                 if lineIndex < lines.count - 1 {
                     offset += 1

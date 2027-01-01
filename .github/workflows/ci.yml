@@ -18,6 +18,59 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      apple: ${{ steps.apple.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Apple-relevant changes
+        id: apple
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          should_run=false
+          reason=""
+          if [[ "$REF_NAME" == refs/tags/v* ]]; then
+            should_run=true
+            reason="release tag"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            should_run=true
+            reason="manual dispatch"
+          else
+            base="$BEFORE_SHA"
+            if [[ "$EVENT_NAME" == "pull_request" ]]; then
+              base="$PR_BASE_SHA"
+            fi
+            if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+              should_run=true
+              reason="no base commit to compare"
+            elif ! git cat-file -e "$base^{commit}" 2>/dev/null || ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+              should_run=true
+              reason="base or head commit unavailable"
+            else
+              changed="$(git diff --name-only "$base" "$HEAD_SHA")"
+              if printf '%s\n' "$changed" | grep -Eq '^(macos/|ios/|shared/|scripts/(build-macos-app\.sh|package-macos-dmg\.sh|test-ios\.sh|build-ios-app\.sh)$|\.github/workflows/ci\.yml$)'; then
+                should_run=true
+                reason="Apple-relevant files changed"
+              else
+                reason="no Apple-relevant files changed"
+              fi
+            fi
+          fi
+          echo "changed=$should_run" >> "$GITHUB_OUTPUT"
+          echo "Apple job: $should_run ($reason)"
+
   android:
     name: Android tests and release APK
     runs-on: ubuntu-latest
@@ -78,6 +131,8 @@ jobs:
 
   apple:
     name: macOS and iOS tests, app, and DMG
+    needs: changes
+    if: needs.changes.outputs.apple == 'true'
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4

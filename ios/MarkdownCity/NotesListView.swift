@@ -24,49 +24,49 @@ private struct DeletedNoteRowIOS: View {
     }
 }
 
-struct QuickTodoSheetIOS: View {
+struct QuickInboxSheetIOS: View {
     @EnvironmentObject var model: AppModel
     @FocusState private var fieldFocused: Bool
 
     private var trimmed: String {
-        model.quickTodoText.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.quickInboxText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                TextField("Todo item", text: $model.quickTodoText)
+                TextField("Inbox item", text: $model.quickInboxText)
                     .textFieldStyle(.roundedBorder)
                     .focused($fieldFocused)
                     .submitLabel(.done)
                     .onSubmit {
-                        if !trimmed.isEmpty { model.submitQuickTodo() }
+                        if !trimmed.isEmpty { model.submitQuickInbox() }
                     }
-                    .accessibilityIdentifier("todo-quick-add-field")
-                if !model.quickTodoError.isEmpty {
-                    Text(model.quickTodoError)
+                    .accessibilityIdentifier("inbox-quick-add-field")
+                if !model.quickInboxError.isEmpty {
+                    Text(model.quickInboxError)
                         .font(.caption)
                         .foregroundColor(.red)
                         .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("todo-quick-add-error")
+                        .accessibilityIdentifier("inbox-quick-add-error")
                 }
-                Text("Appends a checklist item to your todo note without opening it.")
+                Text("Appends plain text to your inbox note without opening it.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer(minLength: 0)
             }
             .padding(16)
-            .navigationTitle("Add todo")
+            .navigationTitle("Add to inbox")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { model.cancelQuickTodo() }
-                        .accessibilityIdentifier("todo-quick-add-cancel")
+                    Button("Cancel") { model.cancelQuickInbox() }
+                        .accessibilityIdentifier("inbox-quick-add-cancel")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Add") { model.submitQuickTodo() }
+                    Button("Add") { model.submitQuickInbox() }
                         .disabled(trimmed.isEmpty)
-                        .accessibilityIdentifier("todo-quick-add-confirm")
+                        .accessibilityIdentifier("inbox-quick-add-confirm")
                 }
             }
             .onAppear { fieldFocused = true }
@@ -79,6 +79,7 @@ struct NotesListView: View {
     @EnvironmentObject var model: AppModel
     /// Explicit navigation path so relaunching with a selected note still lands on the list.
     @State private var path: [String] = []
+    private let newNoteRoute = "__new-note__"
 
     private var trimmedSearch: String {
         model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,41 +87,7 @@ struct NotesListView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            Group {
-                if model.showDeletedNotes {
-                    if model.deletedNotes.isEmpty {
-                        deletedEmptyState
-                    } else {
-                        List {
-                            ForEach(model.deletedNotes) { summary in
-                                Button(action: { model.openHistory(noteId: summary.noteId) }) {
-                                    DeletedNoteRowIOS(summary: summary)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("deleted-note-\(summary.noteId)")
-                            }
-                        }
-                        .listStyle(.plain)
-                        .accessibilityIdentifier("deleted-notes-list")
-                    }
-                } else if model.notes.isEmpty {
-                    emptyState
-                } else {
-                    List {
-                        ForEach(model.notes, id: \.id) { note in
-                            Button(action: { requestOpen(note.id) }) {
-                                NoteRowView(note: note)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("note-row")
-                        }
-                    }
-                    .listStyle(.plain)
-                    .accessibilityIdentifier("notes-list")
-                }
-            }
+            content
             .navigationTitle("Markdown City")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(
@@ -141,10 +108,10 @@ struct NotesListView: View {
                         Label("New Note", systemImage: "plus")
                     }
                     .accessibilityIdentifier("new-note-button")
-                    Button(action: { model.presentQuickTodo() }) {
-                        Label("Add todo", systemImage: "checklist")
+                    Button(action: { model.presentQuickInbox() }) {
+                        Label("Inbox", systemImage: "tray")
                     }
-                    .accessibilityIdentifier("todo-quick-add-button")
+                    .accessibilityIdentifier("inbox-quick-add-button")
                     Button(action: { model.syncNow() }) {
                         if model.syncing {
                             HStack(spacing: 4) {
@@ -171,12 +138,10 @@ struct NotesListView: View {
                 NoteDetailView()
             }
             .onChange(of: model.selectedId) { newValue in
-                model.selectionChanged()
-                if newValue == nil {
-                    path = []
-                } else if path.isEmpty, let id = newValue {
-                    path = [id]
-                }
+                handleSelectedIdChange(newValue)
+            }
+            .onChange(of: model.isNewNoteDraft) { isNew in
+                handleNewDraftFlagChange(isNew)
             }
             .onChange(of: model.searchText) { _ in model.refresh() }
             .sheet(isPresented: $model.showSettings) {
@@ -188,8 +153,8 @@ struct NotesListView: View {
             .sheet(isPresented: $model.showHistory) {
                 HistoryView().environmentObject(model)
             }
-            .sheet(isPresented: $model.showQuickTodo) {
-                QuickTodoSheetIOS().environmentObject(model)
+            .sheet(isPresented: $model.showQuickInbox) {
+                QuickInboxSheetIOS().environmentObject(model)
             }
             .confirmationDialog(
                 "Unsaved changes",
@@ -214,6 +179,75 @@ struct NotesListView: View {
         }
     }
 
+    @ViewBuilder
+    private var content: some View {
+        if model.showDeletedNotes {
+            if model.deletedNotes.isEmpty {
+                deletedEmptyState
+            } else {
+                deletedList
+            }
+        } else if model.notes.isEmpty {
+            emptyState
+        } else {
+            notesList
+        }
+    }
+
+    private var deletedList: some View {
+        List {
+            ForEach(model.deletedNotes) { summary in
+                deletedRow(summary)
+            }
+        }
+        .listStyle(.plain)
+        .accessibilityIdentifier("deleted-notes-list")
+    }
+
+    private func deletedRow(_ summary: DeletedNoteSummary) -> some View {
+        Button(action: { model.openHistory(noteId: summary.noteId) }) {
+            DeletedNoteRowIOS(summary: summary)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("deleted-note-\(summary.noteId)")
+    }
+
+    private var notesList: some View {
+        List {
+            ForEach(model.notes, id: \.id) { note in
+                noteRow(note)
+            }
+        }
+        .listStyle(.plain)
+        .accessibilityIdentifier("notes-list")
+    }
+
+    private func noteRow(_ note: Note) -> some View {
+        Button(action: { requestOpen(note.id) }) {
+            NoteRowView(note: note)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("note-row")
+    }
+
+    private func handleSelectedIdChange(_ newValue: String?) {
+        model.selectionChanged()
+        if let id = newValue {
+            if path.isEmpty { path = [id] }
+        } else {
+            path = model.isNewNoteDraft ? [newNoteRoute] : []
+        }
+    }
+
+    private func handleNewDraftFlagChange(_ isNew: Bool) {
+        guard !isNew else { return }
+        guard model.selectedId == nil else { return }
+        guard path.count == 1, path.first == newNoteRoute else { return }
+        path = []
+    }
+
     private func requestOpen(_ id: String) {
         model.requestSelection(id)
         if !model.showUnsavedDialog, model.selectedId == id {
@@ -223,8 +257,8 @@ struct NotesListView: View {
 
     private func requestNew() {
         model.requestNewNote()
-        if !model.showUnsavedDialog, let id = model.selectedId {
-            path = [id]
+        if !model.showUnsavedDialog, model.selectedId != nil || model.isNewNoteDraft {
+            path = [model.selectedId ?? newNoteRoute]
         }
     }
 

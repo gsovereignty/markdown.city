@@ -216,5 +216,27 @@ External sources used:
 - Android Developers — VisualTransformation reference (`OffsetMapping.Identity` for same-character-count transforms): https://developer.android.com/reference/kotlin/androidx/compose/ui/text/input/VisualTransformation
 - Android Developers — Configure text fields (state-based `TextFieldState`/`OutputTransformation`, Compose 1.13 deprecation note): https://developer.android.com/develop/ui/compose/text/user-input
 - Android Developers — OutlinedTextField reference (value overloads deprecated in newer versions; state overload replaces): https://developer.android.com/reference/kotlin/androidx/compose/material3/OutlinedTextField.composable
+
+## 11. Follow-up fixes (2027-01-01)
+
+After MC-1…MC-9, five follow-up issues from the problem log were fixed (the MC-F4 Inbox flow supersedes the quick-todo plan details in §3 WS-6):
+
+| ID | Issue | Implementation |
+|---|---|---|
+| MC-F1 | CI rebuilds Apple artifacts even when Apple code did not change | `.github/workflows/ci.yml` `changes` job path-filters the `apple` job; always runs on `refs/tags/v*`, `workflow_dispatch`, missing/all-zero base or unavailable base/head, otherwise only when `macos/`, `ios/`, `shared/`, the four macOS/iOS scripts, or the workflow file changed |
+| MC-F2 | Edit mode opens at end of file; wrapped heading lines overlap vertically | `AppModel.editorSession` resets macOS/iOS text views to selection 0 + top on document change (IME-safe retry); heading `minimumLineHeight`/`ParagraphStyle(lineHeight=...)` on macOS, iOS, Android |
+| MC-F3 | Empty notes saved then deleted | New notes are lazy in-memory drafts (`isNewNoteDraft`); blank new drafts can't save and leave no op/tombstone; existing note can't be saved empty; Save/History/Delete/Publish states updated |
+| MC-F4 | No quick inbox capture; quick todo added a checkbox | `InboxAppend` (Swift/Kotlin) appends plain text to newest `inbox` titled/tagged note or creates `# inbox`; UI renamed **Inbox** with placement next to Sync and `+` on all native surfaces incl. e-ink |
+| MC-F5 | Android edit page overcrowded; editor not focused/scrolled into view | Standard and e-ink edit mode render only a full-screen `BasicTextField` with keyboard, initial cursor 0, focus/show/imePadding/bring-into-view; reading mode keeps existing chrome |
+
+Automated verification (2027-01-01):
+- `cd macos && swift test`: **159 tests, 0 failures**; `swift build`: passed.
+- Android JVM (`./gradlew testDebugUnitTest assembleDebug compileDebugAndroidTestKotlin`): passed (includes `InboxAppendTest`, `MarkdownHeadingLineHeightTest`).
+- Android instrumentation: `IssuePlanUiTest` **10/10 passed**; `AgentToolingUiTest` + `DevicesRosterUiTest` **9/9 passed** on `emulator-5554` (API 33).
+- iOS: full `MarkdownCityUITests` class ran 6 tests — 5 passed, `testOfflineSyncFailureDetailsRetryAndPending` failed on relaunch because the DEBUG `--ui-testing-disable-auto-sync` hook overwrote the restored last-sync failure status; fixed in `MarkdownCityApp.swift` (only write when currently enabled), targeted rerun passed, and `QRAndRelayRoleUITests` passed. `./scripts/test-ios.sh` rerun after the final edits: shared package **159 tests**, app project **137 tests**, simulator build **passed** (`exit=0`), refreshing `dist/ios/MarkdownCity.app`.
+- CI YAML parse check passed (`YAML OK`); the inline path-filter shell was simulated in a temp git repo for web-only, Apple-change, version tag, manual dispatch, zero-base, unknown-base, and PR cases (results in `evidence/ux-audit/issue-plan/followup/ci-path-filter.txt`). No GitHub Actions run was performed.
+- Live macOS verification with a scratch release build and isolated `/tmp/mc-five-verify.sqlite`: editor opens at top, wrapped heading spacing clean, blank new draft not persisted, toolbar order `+`, Inbox, Sync, Settings, Inbox appended `# inbox\nbuy milk` then `\ncall plumber` as plain text on the same note; screenshots in `evidence/ux-audit/issue-plan/followup/macos/`.
+- Live Android verification on the debug build (`city.markdown.debug`) on `emulator-5554`: toolbar order search, Sync, Inbox, `+`; New note opens a full-screen focused edit box with only the keyboard; typed wrapped ATX heading rendered with clean line spacing; saving then reopening the note returned the focused minimal editor at the top; screenshots in `evidence/ux-audit/issue-plan/followup/android/`.
+
 - Apple Developer Documentation — SwiftUI `TextEditor(text:selection:)` with `AttributedString` (iOS 26.0+/macOS 26.0+): https://developer.apple.com/documentation/swiftui/texteditor/init(text:selection:)
 - Apple Developer Documentation — `symbolEffect` availability (iOS 17.0+/macOS 14.0+): https://developer.apple.com/documentation/swiftui/contenttransition/symboleffect

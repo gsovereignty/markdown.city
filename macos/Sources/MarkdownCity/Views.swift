@@ -54,7 +54,7 @@ struct EditorView: View {
 
     var body: some View {
         Group {
-            if model.selectedId == nil {
+            if !model.hasOpenEditor {
                 VStack(spacing: 12) {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 44))
@@ -97,7 +97,7 @@ struct EditorView: View {
                         .accessibilityIdentifier("editor-mode")
                     }
                     if !model.readingMode {
-                        MarkdownSourceTextView(text: $model.draftBody)
+                        MarkdownSourceTextView(text: $model.draftBody, editorSession: model.editorSession)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .accessibilityIdentifier("note-body")
                             .overlay(
@@ -204,22 +204,24 @@ struct EditorView: View {
                             Label(model.saveButtonTitle, systemImage: model.isDirty ? "square.and.arrow.down" : "checkmark")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.selectedId == nil || !model.isDirty)
+                        .disabled(!model.isDirty)
                         .keyboardShortcut("s", modifiers: .command)
                         .accessibilityIdentifier("save-button")
                         Button(action: { model.requestPublishPublic() }) {
                             Label("Publish…", systemImage: "globe")
                         }
-                        .disabled(model.publishingPublicNote)
+                        .disabled(model.selectedId == nil || model.publishingPublicNote)
                         .help("Publish this note publicly")
                         .accessibilityIdentifier("publish-button")
                         Button(action: { model.openHistory() }) {
                             Label("History", systemImage: "clock.arrow.circlepath")
                         }
+                        .disabled(model.selectedId == nil)
                         .accessibilityIdentifier("history-button")
                         Button(role: .destructive, action: { confirmDelete = true }) {
                             Label("Delete", systemImage: "trash")
                         }
+                        .disabled(model.selectedId == nil)
                         .accessibilityIdentifier("delete-button")
                         Spacer()
                         if let n = try? model.store.getNote(model.selectedId ?? "") {
@@ -1748,42 +1750,42 @@ struct DeletedNoteRowView: View {
     }
 }
 
-struct QuickTodoSheet: View {
+struct QuickInboxSheet: View {
     @EnvironmentObject var model: AppModel
 
     private var trimmed: String {
-        model.quickTodoText.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.quickInboxText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Add todo")
+            Text("Add to inbox")
                 .font(.title3).fontWeight(.semibold)
-            Text("Appends a checklist item to your todo note without opening it.")
+            Text("Appends plain text to your inbox note without opening it.")
                 .font(.caption)
                 .foregroundColor(.secondary)
-            TextField("Todo item", text: $model.quickTodoText)
+            TextField("Inbox item", text: $model.quickInboxText)
                 .textFieldStyle(.roundedBorder)
-                .accessibilityIdentifier("todo-quick-add-field")
+                .accessibilityIdentifier("inbox-quick-add-field")
                 .onSubmit {
-                    if !trimmed.isEmpty { model.submitQuickTodo() }
+                    if !trimmed.isEmpty { model.submitQuickInbox() }
                 }
-            if !model.quickTodoError.isEmpty {
-                Text(model.quickTodoError)
+            if !model.quickInboxError.isEmpty {
+                Text(model.quickInboxError)
                     .font(.caption)
                     .foregroundColor(.red)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("todo-quick-add-error")
+                    .accessibilityIdentifier("inbox-quick-add-error")
             }
             HStack {
                 Spacer()
-                Button("Cancel") { model.cancelQuickTodo() }
+                Button("Cancel") { model.cancelQuickInbox() }
                     .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("todo-quick-add-cancel")
-                Button("Add") { model.submitQuickTodo() }
+                    .accessibilityIdentifier("inbox-quick-add-cancel")
+                Button("Add") { model.submitQuickInbox() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(trimmed.isEmpty)
-                    .accessibilityIdentifier("todo-quick-add-confirm")
+                    .accessibilityIdentifier("inbox-quick-add-confirm")
             }
         }
         .padding(18)
@@ -1925,9 +1927,9 @@ struct ContentView: View {
                     Button(action: { model.requestNewNote() }) { Label("New Note", systemImage: "plus") }
                         .help("New note")
                         .accessibilityIdentifier("new-note-button")
-                    Button(action: { model.presentQuickTodo() }) { Label("Add todo", systemImage: "checklist") }
-                        .help("Add todo")
-                        .accessibilityIdentifier("todo-quick-add-button")
+                    Button(action: { model.presentQuickInbox() }) { Label("Inbox", systemImage: "tray") }
+                        .help("Add to inbox")
+                        .accessibilityIdentifier("inbox-quick-add-button")
                     Button(action: { model.syncNow() }) {
                         if model.syncing {
                             HStack(spacing: 4) {
@@ -1955,7 +1957,7 @@ struct ContentView: View {
         .sheet(isPresented: $model.showSettings) { SettingsView().environmentObject(model) }
         .sheet(isPresented: $model.showSyncDetails) { SyncDetailsView().environmentObject(model) }
         .sheet(isPresented: $model.showHistory) { HistoryView().environmentObject(model) }
-        .sheet(isPresented: $model.showQuickTodo) { QuickTodoSheet().environmentObject(model) }
+        .sheet(isPresented: $model.showQuickInbox) { QuickInboxSheet().environmentObject(model) }
         .sheet(
             isPresented: Binding(
                 get: { model.publishingPublicNote || model.showPublishResult },

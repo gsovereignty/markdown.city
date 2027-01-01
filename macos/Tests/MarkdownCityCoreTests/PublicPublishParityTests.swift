@@ -720,11 +720,11 @@ final class PublicPublishParityTests: XCTestCase {
         let transport = FakeRelayTransport()
         let model = try makeModel("state", transport: transport, nowMs: { 1_766_700_100_000 })
         model.requestNewNote()
-        let id = try XCTUnwrap(model.selectedId)
         let originalBody = "# State\n\nBody text.\n"
         model.draftBody = originalBody
         model.draftTags = "tag"
         model.saveDraft()
+        let id = try XCTUnwrap(model.selectedId)
         model.requestPublishPublic()
         XCTAssertTrue(model.showPublishConfirm)
         model.publishSummary = "  Summary  "

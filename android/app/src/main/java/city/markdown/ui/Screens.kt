@@ -41,10 +41,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -84,11 +86,15 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
@@ -935,14 +941,14 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                         modifier = Modifier.testTag("menu-sync").alpha(if (vm.syncing) 0.5f else 1f),
                     )
                     NavigationDrawerItem(
-                        label = { Text("Add todo") },
+                        label = { Text("Inbox") },
                         selected = false,
-                        icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                        icon = { Icon(Icons.Filled.Inbox, contentDescription = null) },
                         onClick = {
                             scope.launch { drawerState.close() }
-                            vm.presentQuickTodo()
+                            vm.presentQuickInbox()
                         },
-                        modifier = Modifier.testTag("menu-add-todo"),
+                        modifier = Modifier.testTag("menu-inbox"),
                     )
                     NavigationDrawerItem(
                         label = { Text(if (vm.showDeletedNotes) "Notes" else "Deleted notes") },
@@ -1021,6 +1027,12 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                                 contentDescription = if (vm.syncing) "Syncing" else "Sync",
                             )
                         }
+                        IconButton(
+                            onClick = { vm.presentQuickInbox() },
+                            modifier = Modifier.testTag("inbox-quick-add-button"),
+                        ) {
+                            Icon(Icons.Filled.Inbox, contentDescription = "Inbox")
+                        }
                         FilledIconButton(
                             onClick = { vm.newNote() },
                             modifier = Modifier.testTag("new-note"),
@@ -1064,56 +1076,56 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
     if (showSyncDetails) {
         SyncDetailsDialog(vm, scope) { showSyncDetails = false }
     }
-    if (vm.showQuickTodo) {
-        QuickTodoDialog(vm)
+    if (vm.showQuickInbox) {
+        QuickInboxDialog(vm)
     }
 }
 
-/** Quick-append todo dialog reachable from the list without opening the todo note (MC-7). */
+/** Quick-append inbox dialog reachable from the list without opening the inbox note. */
 @Composable
-private fun QuickTodoDialog(vm: AppViewModel) {
+private fun QuickInboxDialog(vm: AppViewModel) {
     AlertDialog(
-        onDismissRequest = { vm.cancelQuickTodo() },
-        modifier = Modifier.testTag("todo-quick-add-dialog"),
-        title = { Text("Add todo") },
+        onDismissRequest = { vm.cancelQuickInbox() },
+        modifier = Modifier.testTag("inbox-quick-add-dialog"),
+        title = { Text("Add to inbox") },
         text = {
             Column {
                 Text(
-                    "Appends \"- [ ] text\" to your newest todo note, or creates one if none exists.",
+                    "Appends plain text to your newest inbox note, or creates one if none exists.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
-                    value = vm.quickTodoText,
-                    onValueChange = { vm.quickTodoText = it },
-                    label = { Text("Todo") },
-                    placeholder = { Text("What to do?") },
+                    value = vm.quickInboxText,
+                    onValueChange = { vm.quickInboxText = it },
+                    label = { Text("Inbox item") },
+                    placeholder = { Text("What needs routing?") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("todo-quick-add-field"),
+                    modifier = Modifier.fillMaxWidth().testTag("inbox-quick-add-field"),
                 )
-                if (vm.quickTodoError.isNotEmpty()) {
+                if (vm.quickInboxError.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        vm.quickTodoError,
+                        vm.quickInboxError,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.testTag("todo-quick-add-error"),
+                        modifier = Modifier.testTag("inbox-quick-add-error"),
                     )
                 }
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { vm.submitQuickTodo() },
-                enabled = vm.quickTodoText.isNotBlank(),
-                modifier = Modifier.testTag("todo-quick-add-confirm"),
+                onClick = { vm.submitQuickInbox() },
+                enabled = vm.quickInboxText.isNotBlank(),
+                modifier = Modifier.testTag("inbox-quick-add-confirm"),
             ) { Text("Add") }
         },
         dismissButton = {
             TextButton(
-                onClick = { vm.cancelQuickTodo() },
-                modifier = Modifier.testTag("todo-quick-add-cancel"),
+                onClick = { vm.cancelQuickInbox() },
+                modifier = Modifier.testTag("inbox-quick-add-cancel"),
             ) { Text("Cancel") }
         },
     )
@@ -1249,9 +1261,86 @@ fun NoteCard(note: Note, onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MinimalEditorScreen(vm: AppViewModel) {
+    val density = LocalDensity.current
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val bodyRequester = remember { BringIntoViewRequester() }
+    var bodyField by remember { mutableStateOf(TextFieldValue(vm.draftBody, TextRange(0))) }
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    val markerColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val checkboxColor = MaterialTheme.colorScheme.primary
+    val codeBackground: Color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    val bodyTransformation = remember(markerColor, checkboxColor, codeBackground) {
+        MarkdownSourceVisualTransformation(
+            markerColor = markerColor,
+            checkboxColor = checkboxColor,
+            codeBackground = codeBackground,
+        )
+    }
+    LaunchedEffect(vm.editorSession) {
+        bodyField = TextFieldValue(vm.draftBody, TextRange(0))
+        withFrameNanos {}
+        runCatching { focusRequester.requestFocus() }
+        keyboardController?.show()
+        runCatching { bodyRequester.bringIntoView() }
+    }
+    LaunchedEffect(vm.draftBody) {
+        if (bodyField.text != vm.draftBody) {
+            val location = bodyField.selection.start.coerceIn(0, vm.draftBody.length)
+            bodyField = bodyField.copy(text = vm.draftBody, selection = TextRange(location))
+        }
+    }
+    LaunchedEffect(imeBottom) {
+        if (imeBottom > 0) {
+            withFrameNanos {}
+            runCatching { bodyRequester.bringIntoView() }
+        }
+    }
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) { padding ->
+        BasicTextField(
+            value = bodyField,
+            onValueChange = {
+                bodyField = it
+                vm.draftBody = it.text
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
+                .focusRequester(focusRequester)
+                .bringIntoViewRequester(bodyRequester)
+                .testTag("body-field"),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+            ),
+            visualTransformation = bodyTransformation,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            decorationBox = { innerTextField ->
+                Box(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    innerTextField()
+                }
+            },
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
+    if (!vm.readingMode) {
+        MinimalEditorScreen(vm)
+        return
+    }
     var confirmDelete by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var bodyField by remember { mutableStateOf(TextFieldValue(vm.draftBody, TextRange(vm.draftBody.length))) }

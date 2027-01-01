@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -44,6 +46,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -54,12 +57,15 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -86,8 +92,8 @@ import kotlinx.coroutines.CoroutineScope
 fun EinkListScreen(vm: AppViewModel, scope: CoroutineScope) {
     var menuOpen by remember { mutableStateOf(false) }
     var showSyncDetails by remember { mutableStateOf(false) }
-    if (vm.showQuickTodo) {
-        EinkQuickTodoDialog(vm)
+    if (vm.showQuickInbox) {
+        EinkQuickInboxDialog(vm)
         return
     }
     if (showSyncDetails) {
@@ -106,42 +112,43 @@ fun EinkListScreen(vm: AppViewModel, scope: CoroutineScope) {
     EinkListMain(vm, scope, onMenu = { menuOpen = true })
 }
 
-/** Static high-contrast quick-append todo dialog (MC-7); no animation. */
+/** Static high-contrast quick-append inbox dialog; no animation. */
 @Composable
-private fun EinkQuickTodoDialog(vm: AppViewModel) {
+private fun EinkQuickInboxDialog(vm: AppViewModel) {
     EinkDialogScreen(
-        title = "Add todo",
-        message = "Appends \"- [ ] text\" to your newest todo note, or creates one if none exists.",
-        onBack = { vm.cancelQuickTodo() },
+        title = "Add to inbox",
+        message = "Appends plain text to your newest inbox note, or creates one if none exists.",
+        modifier = Modifier.testTag("inbox-quick-add-dialog"),
+        onBack = { vm.cancelQuickInbox() },
         actions = listOf(
-            EinkDialogAction(label = "Cancel", onClick = { vm.cancelQuickTodo() }, testTag = "todo-quick-add-cancel"),
+            EinkDialogAction(label = "Cancel", onClick = { vm.cancelQuickInbox() }, testTag = "inbox-quick-add-cancel"),
             EinkDialogAction(
                 label = "Add",
-                onClick = { vm.submitQuickTodo() },
+                onClick = { vm.submitQuickInbox() },
                 primary = true,
-                enabled = vm.quickTodoText.isNotBlank(),
-                testTag = "todo-quick-add-confirm",
+                enabled = vm.quickInboxText.isNotBlank(),
+                testTag = "inbox-quick-add-confirm",
             ),
         ),
         extraContent = {
             EinkTextField(
-                value = vm.quickTodoText,
-                onValueChange = { vm.quickTodoText = it },
-                label = "Todo",
-                placeholder = "What to do?",
+                value = vm.quickInboxText,
+                onValueChange = { vm.quickInboxText = it },
+                label = "Inbox item",
+                placeholder = "What needs routing?",
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
-                modifierForField = Modifier.testTag("todo-quick-add-field"),
+                modifierForField = Modifier.testTag("inbox-quick-add-field"),
             )
-            if (vm.quickTodoError.isNotEmpty()) {
+            if (vm.quickInboxError.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    vm.quickTodoError,
+                    vm.quickInboxError,
                     fontSize = 14.sp,
                     lineHeight = 19.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.Black,
-                    modifier = Modifier.testTag("todo-quick-add-error"),
+                    modifier = Modifier.testTag("inbox-quick-add-error"),
                 )
             }
         },
@@ -271,13 +278,9 @@ private fun EinkListMain(vm: AppViewModel, scope: CoroutineScope, onMenu: () -> 
                         )
                         Spacer(Modifier.width(8.dp))
                         EinkButton(
-                            text = if (vm.showDeletedNotes) "Notes" else "Deleted",
-                            onClick = {
-                                vm.showDeletedNotes = !vm.showDeletedNotes
-                                vm.listPage = 0
-                                vm.refresh()
-                            },
-                            modifier = Modifier.testTag("history-deleted-toggle"),
+                            text = "Inbox",
+                            onClick = { vm.presentQuickInbox() },
+                            modifier = Modifier.testTag("list-inbox"),
                         )
                         Spacer(Modifier.width(8.dp))
                         EinkButton(
@@ -285,6 +288,16 @@ private fun EinkListMain(vm: AppViewModel, scope: CoroutineScope, onMenu: () -> 
                             onClick = { vm.newNote() },
                             primary = true,
                             modifier = Modifier.testTag("new-note"),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        EinkButton(
+                            text = if (vm.showDeletedNotes) "Notes" else "Deleted",
+                            onClick = {
+                                vm.showDeletedNotes = !vm.showDeletedNotes
+                                vm.listPage = 0
+                                vm.refresh()
+                            },
+                            modifier = Modifier.testTag("history-deleted-toggle"),
                         )
                     }
                     Spacer(Modifier.height(8.dp))
@@ -526,12 +539,12 @@ private fun EinkMenuScreen(
             )
             Spacer(Modifier.height(8.dp))
             EinkButton(
-                text = "Add todo",
+                text = "Inbox",
                 onClick = {
                     onClose()
-                    vm.presentQuickTodo()
+                    vm.presentQuickInbox()
                 },
-                modifier = Modifier.fillMaxWidth().testTag("menu-add-todo"),
+                modifier = Modifier.fillMaxWidth().testTag("menu-inbox"),
             )
             Spacer(Modifier.height(8.dp))
             EinkButton(
@@ -689,7 +702,68 @@ private fun EinkRelayStatusRow(relay: RelayStatus, index: Int) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun EinkMinimalEditorScreen(vm: AppViewModel) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val bodyRequester = remember { BringIntoViewRequester() }
+    var bodyField by remember { mutableStateOf(TextFieldValue(vm.draftBody, TextRange(0))) }
+    val bodyTransformation = remember {
+        MarkdownSourceVisualTransformation(
+            markerColor = Color.Black,
+            checkboxColor = Color.Black,
+            codeBackground = null,
+        )
+    }
+    LaunchedEffect(vm.editorSession) {
+        bodyField = TextFieldValue(vm.draftBody, TextRange(0))
+        withFrameNanos {}
+        runCatching { focusRequester.requestFocus() }
+        keyboardController?.show()
+        runCatching { bodyRequester.bringIntoView() }
+    }
+    LaunchedEffect(vm.draftBody) {
+        if (bodyField.text != vm.draftBody) {
+            val location = bodyField.selection.start.coerceIn(0, vm.draftBody.length)
+            bodyField = bodyField.copy(text = vm.draftBody, selection = TextRange(location))
+        }
+    }
+    EinkScreen {
+        BasicTextField(
+            value = bodyField,
+            onValueChange = {
+                bodyField = it
+                vm.draftBody = it.text
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRequester(focusRequester)
+                .bringIntoViewRequester(bodyRequester)
+                .testTag("body-field"),
+            textStyle = TextStyle(
+                color = Color.Black,
+                fontSize = 16.sp,
+                lineHeight = 24.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+            ),
+            visualTransformation = bodyTransformation,
+            cursorBrush = SolidColor(Color.Black),
+            decorationBox = { innerTextField ->
+                Box(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    innerTextField()
+                }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
+    if (!vm.readingMode) {
+        EinkMinimalEditorScreen(vm)
+        return
+    }
     var confirmDelete by remember { mutableStateOf(false) }
     var showDisplayPanel by remember { mutableStateOf(false) }
     val context = LocalContext.current

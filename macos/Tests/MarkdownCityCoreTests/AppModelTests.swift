@@ -41,12 +41,31 @@ final class AppModelTests: XCTestCase {
         let model = try makeModel("edit")
         model.requestNewNote()
         XCTAssertFalse(model.readingMode)
-        XCTAssertNotNil(model.selectedId)
-        XCTAssertEqual(model.draftTitle, "Untitled")
-        XCTAssertEqual(model.pendingCount, 1)
-        XCTAssertEqual(model.statusMessage, "Created note (queued for sync)")
+        XCTAssertNil(model.selectedId)
+        XCTAssertTrue(model.isNewNoteDraft)
+        XCTAssertTrue(model.hasOpenEditor)
+        XCTAssertEqual(model.draftTitle, "")
+        XCTAssertEqual(model.draftBody, "")
+        XCTAssertEqual(model.pendingCount, 0)
+        XCTAssertEqual(model.notes.count, 0)
+        XCTAssertEqual(model.statusMessage, "New note — not saved yet")
         XCTAssertFalse(model.isDirty)
+        XCTAssertEqual(model.saveState, .none)
+        XCTAssertEqual(model.saveStateLabel, "")
 
+        // A blank new draft is not persisted and leaves nothing to delete.
+        model.saveDraft()
+        XCTAssertEqual(model.statusMessage, "Add some text before saving.")
+        XCTAssertEqual(model.notes.count, 0)
+        XCTAssertEqual(model.pendingCount, 0)
+        XCTAssertNil(model.selectedId)
+        model.deleteSelected()
+        XCTAssertEqual(model.statusMessage, "Discarded new note.")
+        XCTAssertEqual(model.notes.count, 0)
+        XCTAssertEqual(model.pendingCount, 0)
+        XCTAssertFalse(model.hasOpenEditor)
+
+        model.requestNewNote()
         model.draftBody = "# Hello World\n\nSome **body** text"
         model.draftTags = "alpha, beta ,, "
         XCTAssertTrue(model.isDirty)
@@ -54,9 +73,11 @@ final class AppModelTests: XCTestCase {
 
         model.saveDraft()
         XCTAssertFalse(model.isDirty)
+        XCTAssertFalse(model.isNewNoteDraft)
+        XCTAssertNotNil(model.selectedId)
         XCTAssertEqual(model.draftTitle, "Hello World")
         XCTAssertEqual(model.draftTags, "alpha, beta")
-        XCTAssertEqual(model.pendingCount, 2)
+        XCTAssertEqual(model.pendingCount, 1)
         XCTAssertEqual(model.statusMessage, "Saved ✓ (queued for sync)")
         XCTAssertEqual(model.notes.count, 1)
         XCTAssertEqual(model.notes[0].title, "Hello World")
@@ -65,19 +86,49 @@ final class AppModelTests: XCTestCase {
 
         model.saveDraft()
         XCTAssertEqual(model.statusMessage, "No changes to save")
-        XCTAssertEqual(model.pendingCount, 2)
+        XCTAssertEqual(model.pendingCount, 1)
+    }
+
+    @MainActor
+    func testEmptyNoteGuardPreventsClearingExistingNoteAndAllowsDiscardWithoutTombstone() throws {
+        let model = try makeModel("empty-guard")
+        model.requestNewNote()
+        model.draftBody = "# Keep me\n\nbody"
+        model.saveDraft()
+        let id = try XCTUnwrap(model.selectedId)
+        let pendingAfterSave = model.pendingCount
+
+        model.draftBody = "   \n\t"
+        model.draftTags = ""
+        model.saveDraft()
+        XCTAssertEqual(model.statusMessage, "Can't save an empty note. Add text or delete it.")
+        XCTAssertTrue(model.isDirty)
+        XCTAssertEqual(try model.store.getNote(id)?.body, "# Keep me\n\nbody")
+        XCTAssertEqual(model.pendingCount, pendingAfterSave)
+
+        // Discarding an unsaved new draft never writes a tombstone.
+        model.requestNewNote()
+        XCTAssertTrue(model.showUnsavedDialog)
+        model.discardAndPerformPending()
+        XCTAssertTrue(model.isNewNoteDraft)
+        XCTAssertNil(model.selectedId)
+        model.deleteSelected()
+        XCTAssertEqual(model.pendingCount, pendingAfterSave)
+        XCTAssertEqual(try model.store.getNote(id)?.deleted, false)
     }
 
     @MainActor
     func testUnsavedChangesCancelDiscardAndSavePaths() throws {
         let model = try makeModel("guard")
         model.requestNewNote()
-        let firstId = model.selectedId!
+        XCTAssertNil(model.selectedId)
         model.draftBody = "first note body"
         model.saveDraft()
+        let firstId = try XCTUnwrap(model.selectedId)
 
         model.requestNewNote()
-        let secondId = model.selectedId!
+        XCTAssertNil(model.selectedId)
+        XCTAssertTrue(model.isNewNoteDraft)
         model.draftBody = "second draft body"
         XCTAssertTrue(model.isDirty)
 
@@ -86,7 +137,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(model.showUnsavedDialog)
         model.cancelPending()
         XCTAssertFalse(model.showUnsavedDialog)
-        XCTAssertEqual(model.selectedId, secondId)
+        XCTAssertNil(model.selectedId)
+        XCTAssertTrue(model.isNewNoteDraft)
         XCTAssertEqual(model.draftBody, "second draft body")
         XCTAssertTrue(model.isDirty)
 
@@ -99,8 +151,9 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.draftBody, "first note body")
         XCTAssertFalse(model.readingMode)
         XCTAssertFalse(model.isDirty)
-        let saved = try model.store.getNote(secondId)!
-        XCTAssertEqual(saved.body, "second draft body")
+        let second = try XCTUnwrap(model.notes.first { $0.body == "second draft body" })
+        let secondId = second.id
+        XCTAssertEqual(try model.store.getNote(secondId)?.body, "second draft body")
 
         // Discard and switch throws away the draft.
         model.requestSelection(secondId)
@@ -110,14 +163,17 @@ final class AppModelTests: XCTestCase {
         model.discardAndPerformPending()
         XCTAssertEqual(model.selectedId, firstId)
         XCTAssertEqual(model.draftBody, "first note body")
-        XCTAssertEqual(try model.store.getNote(secondId)!.body, "second draft body")
+        XCTAssertEqual(try model.store.getNote(secondId)?.body, "second draft body")
 
         // Dirty guard also covers creating a new note.
         model.draftBody = "dirty edit"
         model.requestNewNote()
         XCTAssertTrue(model.showUnsavedDialog)
         model.discardAndPerformPending()
-        XCTAssertEqual(model.notes.count, 3)
+        XCTAssertEqual(model.notes.count, 2)
+        XCTAssertTrue(model.isNewNoteDraft)
+        XCTAssertNil(model.selectedId)
+        XCTAssertEqual(model.draftBody, "")
         XCTAssertFalse(model.readingMode)
     }
 
@@ -206,7 +262,7 @@ final class AppModelTests: XCTestCase {
         model.draftBody = "body"
         model.saveDraft()
         let warning = try XCTUnwrap(model.importWarningMessage())
-        XCTAssertTrue(warning.contains("1 local note and 2 pending changes"))
+        XCTAssertTrue(warning.contains("1 local note and 1 pending change"))
         XCTAssertTrue(warning.contains("remain addressed to the previous identity"))
 
         let newPriv = SyncEngine.newIdentity()
@@ -293,7 +349,7 @@ final class AppModelTests: XCTestCase {
 
         model.openHistory()
         XCTAssertTrue(model.showHistory)
-        XCTAssertEqual(model.historyVersions.count, 3) // initial blank put + two saves
+        XCTAssertEqual(model.historyVersions.count, 2) // create on first save + second save
         XCTAssertEqual(model.historyPreviewOpId, model.historyVersions.first?.opId)
         XCTAssertEqual(model.historyPreview?.body, "# V2\n\nbody two")
         XCTAssertTrue(model.isCurrentHistoryVersion(model.historyVersions[0]))
@@ -313,11 +369,11 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.draftTitle, "V1")
         XCTAssertTrue(model.readingMode)
         XCTAssertTrue(model.statusMessage.hasPrefix("Restored version from"))
-        XCTAssertEqual(model.pendingCount, 4)
+        XCTAssertEqual(model.pendingCount, 3)
         XCTAssertEqual(model.notes.first?.body, "# V1\n\nbody one")
 
         model.openHistory()
-        XCTAssertEqual(model.historyVersions.count, 4)
+        XCTAssertEqual(model.historyVersions.count, 3)
         XCTAssertEqual(model.historyVersions.first?.body, "# V1\n\nbody one")
         XCTAssertTrue(model.isCurrentHistoryVersion(model.historyVersions.first!))
         model.closeHistory()

@@ -1,11 +1,14 @@
 package city.markdown
 
 import android.content.Context
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.ViewModel
@@ -121,7 +124,7 @@ class IssuePlanUiTest {
     }
 
     @Test
-    fun standardEditorDefaultsToEditShowsSaveStateAndPersistsDraftEdit() {
+    fun standardEditorOpensMinimalFocusedAndPersistsDraftEdit() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val dbName = "issue-plan-editor-${System.nanoTime()}.sqlite"
         ctx.deleteDatabase(dbName)
@@ -136,18 +139,26 @@ class IssuePlanUiTest {
             assertEquals("editor", vm.screen)
             assertFalse("opening a note should land in Edit mode by default", vm.readingMode)
         }
-        composeRule.onNodeWithTag("body-field").assertExists()
-        composeRule.onNodeWithTag("save-state-label").assertTextContains("Saved ✓ · synced", substring = true)
-        composeRule.onNodeWithTag("save-button").assertIsNotEnabled()
+        composeRule.onNodeWithTag("body-field").assertExists().assertIsFocused()
+        val selection = composeRule.onNodeWithTag("body-field").fetchSemanticsNode().config
+            .getOrNull(SemanticsProperties.TextSelectionRange)
+        assertTrue("edit box should open with the cursor at the start", selection != null && selection.start == 0)
 
-        composeRule.runOnIdle { vm.draftBody = vm.draftBody + "\n\nmore" }
+        // Edit mode is only the edit box: no top bar, tags, save chip, status, or action chrome.
+        for (tag in listOf(
+            "save-state-label", "save-button", "tags-field", "editor-sync", "editor-status",
+            "editor-history", "editor-publish", "editor-image-upload", "editor-image-guidance",
+            "markdown-reading",
+        )) {
+            composeRule.onNodeWithTag(tag).assertDoesNotExist()
+        }
+        composeRule.onNodeWithText("Edit note").assertDoesNotExist()
+
+        composeRule.runOnIdle {
+            vm.draftBody = vm.draftBody + "\n\nmore"
+            assertTrue(vm.saveDraft())
+        }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("save-state-label").assertTextContains("Unsaved changes", substring = true)
-        composeRule.onNodeWithTag("save-button").assertIsEnabled()
-        composeRule.onNodeWithTag("save-button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("save-state-label").assertTextContains("queued for sync", substring = true)
-        composeRule.onNodeWithTag("save-button").assertIsNotEnabled()
         composeRule.runOnIdle {
             assertTrue(store.getNote(noteId)!!.body.endsWith("more"))
             assertTrue(store.hasPendingOutbox(noteId))
@@ -156,29 +167,67 @@ class IssuePlanUiTest {
     }
 
     @Test
-    fun standardQuickTodoCreatesTodoWithoutOpeningNoteAndRejectsBlank() {
+    fun editorSessionResetsCursorToTopWhenOpeningAnotherNote() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val dbName = "issue-plan-todo-${System.nanoTime()}.sqlite"
+        val dbName = "issue-plan-session-${System.nanoTime()}.sqlite"
         ctx.deleteDatabase(dbName)
         val store = seedStore(ctx, dbName)
         val (vm, vmStore) = buildVm(ctx, store)
         composeRule.runOnIdle { vm.refresh() }
         composeRule.setContent { MarkdownCityTheme(eink = false) { AppRoot(vm) } }
 
-        composeRule.onNodeWithTag("menu-button").performClick()
+        composeRule.runOnIdle { vm.openNote(noteId) }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("menu-add-todo").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("todo-quick-add-confirm").assertIsNotEnabled()
-        composeRule.onNodeWithTag("todo-quick-add-field").performTextInput("buy milk")
-        composeRule.onNodeWithTag("todo-quick-add-confirm").assertIsEnabled().performClick()
+        val firstSession = composeRule.runOnIdle { vm.editorSession }
+        val firstSelection = composeRule.onNodeWithTag("body-field").fetchSemanticsNode().config
+            .getOrNull(SemanticsProperties.TextSelectionRange)
+        assertTrue("first open should place the cursor at the start", firstSelection != null && firstSelection.start == 0)
+
+        composeRule.runOnIdle { vm.openNote(otherId) }
         composeRule.waitForIdle()
         composeRule.runOnIdle {
-            assertFalse(vm.showQuickTodo)
-            val todo = vm.notes.firstOrNull { it.title.equals("todo", ignoreCase = true) }
-            assertTrue("todo note should be created", todo != null)
-            assertTrue(todo!!.body.endsWith("- [ ] buy milk"))
-            assertTrue(store.hasPendingOutbox(todo.id))
+            assertTrue("opening another note should start a new editor session", vm.editorSession > firstSession)
+        }
+        val secondSelection = composeRule.onNodeWithTag("body-field").fetchSemanticsNode().config
+            .getOrNull(SemanticsProperties.TextSelectionRange)
+        assertTrue("second open should place the cursor at the start", secondSelection != null && secondSelection.start == 0)
+        cleanup(ctx, dbName, vmStore, store)
+    }
+
+    @Test
+    fun standardInboxQuickAddAppendsPlainTextWithoutOpeningNoteAndRejectsBlank() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "issue-plan-inbox-${System.nanoTime()}.sqlite"
+        ctx.deleteDatabase(dbName)
+        val store = seedStore(ctx, dbName)
+        val (vm, vmStore) = buildVm(ctx, store)
+        composeRule.runOnIdle { vm.refresh() }
+        composeRule.setContent { MarkdownCityTheme(eink = false) { AppRoot(vm) } }
+
+        composeRule.onNodeWithTag("toolbar-sync").assertExists()
+        composeRule.onNodeWithTag("inbox-quick-add-button").assertExists()
+        composeRule.onNodeWithTag("new-note").assertExists()
+        val syncLeft = composeRule.onNodeWithTag("toolbar-sync").fetchSemanticsNode().boundsInRoot.left
+        val inboxLeft = composeRule.onNodeWithTag("inbox-quick-add-button").fetchSemanticsNode().boundsInRoot.left
+        val newLeft = composeRule.onNodeWithTag("new-note").fetchSemanticsNode().boundsInRoot.left
+        assertTrue("Inbox should sit next to Sync and +", syncLeft < inboxLeft && inboxLeft < newLeft)
+
+        composeRule.onNodeWithTag("inbox-quick-add-button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inbox-quick-add-dialog").assertExists()
+        composeRule.onNodeWithTag("inbox-quick-add-confirm").assertIsNotEnabled()
+        composeRule.onNodeWithTag("inbox-quick-add-field").performTextInput("buy milk")
+        composeRule.onNodeWithTag("inbox-quick-add-confirm").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            assertFalse(vm.showQuickInbox)
+            assertEquals("list", vm.screen)
+            val inbox = vm.notes.firstOrNull { it.title.equals("inbox", ignoreCase = true) }
+            assertTrue("inbox note should be created", inbox != null)
+            assertEquals("# inbox\nbuy milk", inbox!!.body)
+            assertFalse("inbox append must not add a checkbox", inbox.body.contains("- [ ]"))
+            assertTrue(store.hasPendingOutbox(inbox.id))
+            assertTrue(vm.statusMessage.contains("Added to inbox"))
             assertTrue(vm.statusMessage.contains("queued for sync"))
         }
         cleanup(ctx, dbName, vmStore, store)
@@ -211,7 +260,7 @@ class IssuePlanUiTest {
     }
 
     @Test
-    fun einkQuickTodoAndSearchClearWorkWithStaticControls() {
+    fun einkInboxAndSearchClearWorkWithStaticControls() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val dbName = "issue-plan-eink-${System.nanoTime()}.sqlite"
         ctx.deleteDatabase(dbName)
@@ -226,17 +275,50 @@ class IssuePlanUiTest {
         composeRule.waitForIdle()
         composeRule.runOnIdle { assertEquals(2, vm.notes.size) }
 
-        composeRule.onNodeWithTag("menu-button").performClick()
+        val syncLeft = composeRule.onNodeWithTag("list-sync").fetchSemanticsNode().boundsInRoot.left
+        val inboxLeft = composeRule.onNodeWithTag("list-inbox").fetchSemanticsNode().boundsInRoot.left
+        val newLeft = composeRule.onNodeWithTag("new-note").fetchSemanticsNode().boundsInRoot.left
+        assertTrue("e-ink Inbox should sit between Sync and + New note", syncLeft < inboxLeft && inboxLeft < newLeft)
+
+        composeRule.onNodeWithTag("list-inbox").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("menu-add-todo").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("todo-quick-add-field").performTextInput("eink task")
-        composeRule.onNodeWithTag("todo-quick-add-confirm").performClick()
+        composeRule.onNodeWithTag("inbox-quick-add-dialog").assertExists()
+        composeRule.onNodeWithTag("inbox-quick-add-field").performTextInput("eink task")
+        composeRule.onNodeWithTag("inbox-quick-add-confirm").performClick()
         composeRule.waitForIdle()
         composeRule.runOnIdle {
-            val todo = vm.notes.firstOrNull { it.title.equals("todo", ignoreCase = true) }
-            assertTrue(todo != null && todo.body.endsWith("- [ ] eink task"))
+            val inbox = vm.notes.firstOrNull { it.title.equals("inbox", ignoreCase = true) }
+            assertTrue(inbox != null)
+            assertEquals("# inbox\neink task", inbox!!.body)
+            assertFalse(inbox.body.contains("- [ ]"))
         }
+        cleanup(ctx, dbName, vmStore, store)
+    }
+
+    @Test
+    fun einkEditorOpensMinimalFocusedEditBoxOnly() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "issue-plan-eink-editor-${System.nanoTime()}.sqlite"
+        ctx.deleteDatabase(dbName)
+        val store = seedStore(ctx, dbName)
+        val (vm, vmStore) = buildVm(ctx, store, einkDetected = true)
+        composeRule.runOnIdle { vm.refresh() }
+        composeRule.setContent { MarkdownCityTheme(eink = true) { AppRoot(vm) } }
+
+        composeRule.onNodeWithTag("note-title-$noteId", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            assertEquals("editor", vm.screen)
+            assertFalse(vm.readingMode)
+        }
+        composeRule.onNodeWithTag("body-field").assertExists().assertIsFocused()
+        val selection = composeRule.onNodeWithTag("body-field").fetchSemanticsNode().config
+            .getOrNull(SemanticsProperties.TextSelectionRange)
+        assertTrue("e-ink edit box should open with the cursor at the start", selection != null && selection.start == 0)
+        for (tag in listOf("save-state-label", "save-button", "tags-field", "editor-back", "editor-sync", "editor-history")) {
+            composeRule.onNodeWithTag(tag).assertDoesNotExist()
+        }
+        composeRule.onNodeWithText("Edit note").assertDoesNotExist()
         cleanup(ctx, dbName, vmStore, store)
     }
 

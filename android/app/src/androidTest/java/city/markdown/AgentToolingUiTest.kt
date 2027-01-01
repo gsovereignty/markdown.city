@@ -192,12 +192,16 @@ class AgentToolingUiTest {
         composeRule.mainClock.autoAdvance = true
         composeRule.waitForIdle()
 
-        // The orange "+" button creates a note and opens the editor.
+        // The orange "+" button opens an unsaved draft; nothing is persisted until Save.
         composeRule.onNodeWithTag("new-note").performClick()
         composeRule.waitForIdle()
         composeRule.runOnIdle {
             assertEquals("editor", vm.screen)
-            assertTrue(vm.notes.any { it.title == "Untitled" })
+            assertTrue(vm.isNewNoteDraft)
+            assertTrue(vm.notes.none { it.title == "Untitled" })
+            vm.draftBody = "# Saved later"
+            assertTrue(vm.saveDraft())
+            assertTrue(vm.notes.any { it.title == "Saved later" })
         }
         composeRule.runOnIdle { vmStore.clear() }
         store.close()

@@ -539,9 +539,10 @@ fun EinkDialogScreen(
     onBack: (() -> Unit)?,
     actions: List<EinkDialogAction>,
     extraContent: (@Composable ColumnScope.() -> Unit)? = null,
+    modifier: Modifier = Modifier,
 ) {
     androidx.activity.compose.BackHandler(enabled = onBack != null) { onBack?.invoke() }
-    EinkScreen {
+    EinkScreen(modifier = modifier) {
         Column(
             Modifier
                 .fillMaxSize()

@@ -17,10 +17,14 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var autoSyncOnClose: Bool = true
     /// True when the selected note has an unpublished outbox row ("queued for sync").
     @Published public private(set) var selectedHasPendingOutbox: Bool = false
-    /// True while the quick-append todo sheet/dialog is presented.
-    @Published public var showQuickTodo: Bool = false
-    @Published public var quickTodoText: String = ""
-    @Published public var quickTodoError: String = ""
+    /// True while the quick-append inbox sheet/dialog is presented.
+    @Published public var showQuickInbox: Bool = false
+    @Published public var quickInboxText: String = ""
+    @Published public var quickInboxError: String = ""
+    /// True while the editor holds a new note that has not been persisted yet.
+    @Published public private(set) var isNewNoteDraft: Bool = false
+    /// Incremented whenever a different note/document is opened so editors can reset to the top.
+    @Published public private(set) var editorSession: Int = 0
 
     @Published public var draftTitle: String = ""
     @Published public var draftBody: String = ""
@@ -100,6 +104,8 @@ public final class AppModel: ObservableObject {
     private var loadedTitle = ""
     private var loadedBody = ""
     private var loadedTags = ""
+    /// Identity of the document currently loaded in the editor (nil for no note, "__new__" for a new draft).
+    private var editorDocumentKey: String?
     /// Note id whose open session created a local Note Operation (for close-triggered auto-sync).
     private var sessionLocalChangeNoteId: String?
     /// Deferred auto-sync request when a close happened while another sync was running.
@@ -146,9 +152,12 @@ public final class AppModel: ObservableObject {
     public static let openNotesInEditKey = "ui_open_notes_in_edit"
     public static let autoSyncOnCloseKey = "ui_auto_sync_on_close"
 
+    /// True when an existing note or an unsaved new-note draft is open in the editor.
+    public var hasOpenEditor: Bool { selectedId != nil || isNewNoteDraft }
+
     /// True when the editor fields differ from the baseline last loaded/saved for this note.
     public var isDirty: Bool {
-        guard selectedId != nil else { return false }
+        guard hasOpenEditor else { return false }
         return draftTitle != loadedTitle || draftBody != loadedBody || draftTags != loadedTags
     }
 
@@ -156,8 +165,9 @@ public final class AppModel: ObservableObject {
     public enum EditorSaveState: Equatable { case none, unsaved, savedQueued, savedSynced }
 
     public var saveState: EditorSaveState {
-        guard selectedId != nil else { return .none }
+        guard hasOpenEditor else { return .none }
         if isDirty { return .unsaved }
+        if isNewNoteDraft { return .none }
         return selectedHasPendingOutbox ? .savedQueued : .savedSynced
     }
 
@@ -171,7 +181,7 @@ public final class AppModel: ObservableObject {
     }
 
     public var saveButtonTitle: String {
-        guard selectedId != nil else { return "Save" }
+        guard hasOpenEditor else { return "Save" }
         return isDirty ? "Save" : "Saved ✓"
     }
 
@@ -275,8 +285,21 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    private func beginEditorDocument(_ key: String?) {
+        guard editorDocumentKey != key else { return }
+        editorDocumentKey = key
+        editorSession &+= 1
+    }
+
     public func loadDraft(_ id: String?) {
+        if id == nil && isNewNoteDraft {
+            // Keep the in-memory new-note draft; it has no store row yet.
+            refreshSelectedMeta()
+            refreshSaveState()
+            return
+        }
         guard let id = id, let n = try? store.getNote(id), !n.deleted else {
+            beginEditorDocument(nil)
             draftTitle = ""
             draftBody = ""
             draftTags = ""
@@ -287,6 +310,7 @@ public final class AppModel: ObservableObject {
             refreshSaveState()
             return
         }
+        beginEditorDocument(id)
         draftTitle = n.title
         draftBody = n.body
         draftTags = n.tags.joined(separator: ", ")
@@ -303,11 +327,12 @@ public final class AppModel: ObservableObject {
 
     /// Called by the sidebar selection binding; prompts before discarding unsaved edits.
     public func requestSelection(_ id: String?) {
-        if id == selectedId { return }
+        if id == selectedId && !(id == nil && isNewNoteDraft) { return }
         if isDirty {
             pendingAction = .select(id)
             showUnsavedDialog = true
         } else {
+            isNewNoteDraft = false
             selectedId = id
             loadDraft(id)
             if id != nil { readingMode = !openNotesInEditMode }
@@ -335,29 +360,63 @@ public final class AppModel: ObservableObject {
     private func createNewNote(suppressAutoSync: Bool) {
         let hadPreviousSessionChange = sessionLocalChangeNoteId != nil
         sessionLocalChangeNoteId = nil
-        do {
-            let n = try engine.createNote(title: "Untitled", body: "", tags: [])
-            searchText = ""
-            refresh()
-            selectedId = n.id
-            loadDraft(n.id)
-            readingMode = false
-            sessionLocalChangeNoteId = n.id
-            statusMessage = "Created note (queued for sync)"
-            if hadPreviousSessionChange && !suppressAutoSync && autoSyncOnClose { requestAutoSync() }
-        } catch {
-            statusMessage = "Create failed: \(error.localizedDescription)"
-        }
+        isNewNoteDraft = true
+        selectedId = nil
+        draftTitle = ""
+        draftBody = ""
+        draftTags = ""
+        loadedTitle = ""
+        loadedBody = ""
+        loadedTags = ""
+        readingMode = false
+        beginEditorDocument("__new__")
+        searchText = ""
+        refresh()
+        statusMessage = "New note — not saved yet"
+        if hadPreviousSessionChange && !suppressAutoSync && autoSyncOnClose { requestAutoSync() }
     }
 
     public func saveDraft() {
+        let tags = parsedTags
+        let trimmedBody = draftBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isNewNoteDraft {
+            guard !trimmedBody.isEmpty || !tags.isEmpty else {
+                statusMessage = "Add some text before saving."
+                return
+            }
+            let derivedTitle = MarkdownNoteTitle.derive(from: draftBody)
+            let title = derivedTitle.isEmpty ? "Untitled" : derivedTitle
+            do {
+                let created = try engine.createNote(title: title, body: draftBody, tags: tags)
+                sessionLocalChangeNoteId = created.id
+                isNewNoteDraft = false
+                selectedId = created.id
+                draftTitle = title
+                editorDocumentKey = created.id
+                loadDraft(created.id)
+                refresh()
+                if syncing {
+                    savedDuringSyncCount += 1
+                    statusMessage = "Saved ✓ · queued for sync (sync in progress — publishes on next sync)"
+                } else {
+                    statusMessage = "Saved ✓ (queued for sync)"
+                }
+            } catch {
+                statusMessage = "Save failed: \(error.localizedDescription)"
+            }
+            return
+        }
         guard let id = selectedId else { return }
         guard let existing = try? store.getNote(id), !existing.deleted else {
             statusMessage = "This note was deleted on another device."
             refresh()
             return
         }
-        let tags = parsedTags
+        if trimmedBody.isEmpty && tags.isEmpty
+            && !existing.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            statusMessage = "Can't save an empty note. Add text or delete it."
+            return
+        }
         // The stored title is kept for sync compatibility, but the user never edits it directly:
         // derive it from the markdown heading (or first line) whenever the note is saved.
         let derivedTitle = MarkdownNoteTitle.derive(from: draftBody)
@@ -407,6 +466,7 @@ public final class AppModel: ObservableObject {
         pendingAction = nil
         switch action {
         case .select(let id):
+            isNewNoteDraft = false
             selectedId = id
             loadDraft(id)
             if id != nil { readingMode = !openNotesInEditMode }
@@ -435,6 +495,14 @@ public final class AppModel: ObservableObject {
     }
 
     public func deleteSelected() {
+        if isNewNoteDraft {
+            isNewNoteDraft = false
+            selectedId = nil
+            loadDraft(nil)
+            refresh()
+            statusMessage = "Discarded new note."
+            return
+        }
         guard let id = selectedId else { return }
         do {
             _ = try engine.deleteNote(id: id)
@@ -449,81 +517,82 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: quick-append todo (MC-7)
+    // MARK: quick-append inbox
 
-    public func presentQuickTodo() {
-        quickTodoText = ""
-        quickTodoError = ""
-        showQuickTodo = true
+    public func presentQuickInbox() {
+        quickInboxText = ""
+        quickInboxError = ""
+        showQuickInbox = true
     }
 
-    public func cancelQuickTodo() {
-        showQuickTodo = false
-        quickTodoError = ""
+    public func cancelQuickInbox() {
+        showQuickInbox = false
+        quickInboxError = ""
     }
 
-    public func submitQuickTodo() {
-        if quickAppendTodo(text: quickTodoText) {
-            showQuickTodo = false
-            quickTodoText = ""
-            quickTodoError = ""
+    public func submitQuickInbox() {
+        if quickAppendInbox(text: quickInboxText) {
+            showQuickInbox = false
+            quickInboxText = ""
+            quickInboxError = ""
         } else {
-            quickTodoError = statusMessage
+            quickInboxError = statusMessage
         }
     }
 
-    /// Appends "- [ ] <text>" to the newest note titled todo, else tagged todo, else creates one.
+    /// Appends plain text to the newest note titled inbox, else tagged inbox, else creates one.
     @discardableResult
-    public func quickAppendTodo(text: String) -> Bool {
-        guard let normalized = TodoAppend.normalize(text) else {
-            statusMessage = "Enter todo text first."
+    public func quickAppendInbox(text: String) -> Bool {
+        guard let normalized = InboxAppend.normalize(text) else {
+            statusMessage = "Enter inbox text first."
             return false
         }
         do {
             let liveNotes = try store.listNotes()
-            let target = TodoAppend.resolveTarget(in: liveNotes)
+            let target = InboxAppend.resolveTarget(in: liveNotes)
             if let target = target {
-                return try appendTodoToExisting(target: target, normalized: normalized)
+                return try appendInboxToExisting(target: target, normalized: normalized)
             }
-            let body = TodoAppend.appendTodo(body: "# todo", text: normalized) ?? ("# todo\n" + TodoAppend.prefix + normalized)
-            let created = try engine.createNote(title: "todo", body: body, tags: [])
+            let body = InboxAppend.appendItem(body: InboxAppend.heading, text: normalized)
+                ?? (InboxAppend.heading + "\n" + normalized)
+            let created = try engine.createNote(title: InboxAppend.noteTitle, body: body, tags: [])
             searchText = ""
             refresh()
-            statusMessage = "Added todo to \(created.title.isEmpty ? "todo" : created.title) (queued for sync)"
+            statusMessage = "Added to inbox (\(created.title.isEmpty ? InboxAppend.noteTitle : created.title), queued for sync)"
             return true
         } catch {
-            statusMessage = "Add todo failed: \(error.localizedDescription)"
+            statusMessage = "Add to inbox failed: \(error.localizedDescription)"
             return false
         }
     }
 
-    private func appendTodoToExisting(target: Note, normalized: String) throws -> Bool {
+    private func appendInboxToExisting(target: Note, normalized: String) throws -> Bool {
         let isOpen = target.id == selectedId
         if isOpen && isDirty {
-            guard let appended = TodoAppend.appendTodo(body: draftBody, text: normalized) else { return false }
+            guard let appended = InboxAppend.appendItem(body: draftBody, text: normalized) else { return false }
             draftBody = appended
             saveDraft()
             if isDirty {
                 // Save failed: keep the user's draft (including the appended line) intact.
                 return false
             }
-            let title = draftTitle.isEmpty ? "todo" : draftTitle
-            statusMessage = "Added todo to \(title) (queued for sync)"
+            let title = draftTitle.isEmpty ? InboxAppend.noteTitle : draftTitle
+            statusMessage = "Added to inbox (\(title), queued for sync)"
             return true
         }
         guard let fresh = try store.getNote(target.id), !fresh.deleted else {
-            statusMessage = "Todo note no longer exists. Try again."
+            statusMessage = "Inbox note no longer exists. Try again."
             refresh()
             return false
         }
-        guard let newBody = TodoAppend.appendTodo(body: fresh.body, text: normalized) else { return false }
+        guard let newBody = InboxAppend.appendItem(body: fresh.body, text: normalized) else { return false }
         let derivedTitle = MarkdownNoteTitle.derive(from: newBody)
-        let title = derivedTitle.isEmpty ? (fresh.title.isEmpty ? "Untitled" : fresh.title) : derivedTitle
+        let title = derivedTitle.isEmpty ? (fresh.title.isEmpty ? InboxAppend.noteTitle : fresh.title) : derivedTitle
         _ = try engine.updateNote(id: fresh.id, title: title, body: newBody, tags: fresh.tags)
         if isOpen { sessionLocalChangeNoteId = fresh.id }
         if isOpen { loadDraft(fresh.id) }
         refresh()
-        statusMessage = "Added todo to \(title) (queued for sync)"
+        statusMessage = "Added to inbox (\(title), queued for sync)"
         return true
     }
 
@@ -1205,6 +1274,7 @@ public final class AppModel: ObservableObject {
     private func resurrectFromHistory(noteId: String, sourceOpId: String, timestamp: Int64) -> Bool {
         do {
             _ = try engine.resurrectNote(id: noteId, sourceOpId: sourceOpId)
+            isNewNoteDraft = false
             selectedId = noteId
             loadDraft(noteId)
             refresh()
