@@ -81,7 +81,7 @@ class AppViewModel(
     var searchText by mutableStateOf("")
     var statusMessage by mutableStateOf("Ready")
     var syncing by mutableStateOf(false)
-        private set
+        internal set
     var lastSummary by mutableStateOf<SyncSummary?>(null)
         private set
     var pendingCount by mutableStateOf(0)

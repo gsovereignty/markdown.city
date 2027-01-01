@@ -1,8 +1,13 @@
 package city.markdown
 
 import android.content.Context
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -155,6 +160,51 @@ class AgentToolingUiTest {
     }
 
     @Test
+    fun standardToolbarSyncAnimatesWhileSyncingAndPlusCreatesNote() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "agent-ui-toolbar-${System.nanoTime()}.sqlite"
+        ctx.deleteDatabase(dbName)
+        val store = seedStore(ctx, dbName)
+        val (vm, vmStore) = buildVm(ctx, store)
+        composeRule.setContent { MarkdownCityTheme(eink = false) { AppRoot(vm) } }
+        composeRule.onNodeWithTag("toolbar-sync").assertExists().assertIsEnabled()
+        composeRule.onNodeWithTag("new-note").assertExists().assertIsEnabled()
+
+        // While syncing, the sync button is disabled, reports Syncing, and rotates.
+        composeRule.mainClock.autoAdvance = false
+        composeRule.runOnIdle { vm.syncing = true }
+        composeRule.mainClock.advanceTimeBy(100)
+        composeRule.onNodeWithTag("toolbar-sync").assertIsNotEnabled()
+        composeRule.onNodeWithContentDescription("Syncing").assertExists()
+        val first = composeRule.onNodeWithTag("toolbar-sync").captureToImage().toPixelMap()
+        composeRule.mainClock.advanceTimeBy(250)
+        val second = composeRule.onNodeWithTag("toolbar-sync").captureToImage().toPixelMap()
+        var changedPixels = 0
+        for (y in 0 until minOf(first.height, second.height)) {
+            for (x in 0 until minOf(first.width, second.width)) {
+                if (first[x, y] != second[x, y]) changedPixels++
+            }
+        }
+        assertTrue("sync icon should rotate while syncing", changedPixels > 0)
+        composeRule.runOnIdle { vm.syncing = false }
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithTag("toolbar-sync").assertIsEnabled()
+        composeRule.mainClock.autoAdvance = true
+        composeRule.waitForIdle()
+
+        // The orange "+" button creates a note and opens the editor.
+        composeRule.onNodeWithTag("new-note").performClick()
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            assertEquals("editor", vm.screen)
+            assertTrue(vm.notes.any { it.title == "Untitled" })
+        }
+        composeRule.runOnIdle { vmStore.clear() }
+        store.close()
+        ctx.deleteDatabase(dbName)
+    }
+
+    @Test
     fun standardDeletedNoteToggleHistoryAndResurrect() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val dbName = "agent-ui-del-std-${System.nanoTime()}.sqlite"
@@ -162,7 +212,9 @@ class AgentToolingUiTest {
         val store = seedStore(ctx, dbName, withDeleted = true)
         val (vm, vmStore) = buildVm(ctx, store)
         composeRule.setContent { MarkdownCityTheme(eink = false) { AppRoot(vm) } }
-        composeRule.onNodeWithTag("history-deleted-toggle").performClick()
+        composeRule.onNodeWithTag("menu-button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("menu-deleted").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("deleted-note-$deletedId").assertExists().performClick()
         composeRule.waitForIdle()

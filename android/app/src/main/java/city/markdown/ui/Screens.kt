@@ -6,6 +6,11 @@ import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,16 +31,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -60,6 +69,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -376,6 +386,16 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                         modifier = Modifier.testTag("menu-sync").alpha(if (vm.syncing) 0.5f else 1f),
                     )
                     NavigationDrawerItem(
+                        label = { Text(if (vm.showDeletedNotes) "Notes" else "Deleted notes") },
+                        selected = vm.showDeletedNotes,
+                        onClick = {
+                            vm.showDeletedNotes = !vm.showDeletedNotes
+                            vm.refresh()
+                            scope.launch { drawerState.close() }
+                        },
+                        modifier = Modifier.testTag("menu-deleted"),
+                    )
+                    NavigationDrawerItem(
                         label = { Text("Settings") },
                         selected = false,
                         onClick = {
@@ -388,13 +408,17 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
             }
         },
     ) {
-        Scaffold(
-            floatingActionButton = {
-                Button(onClick = { vm.newNote() }, modifier = Modifier.testTag("new-note")) {
-                    Text("+ New note")
-                }
-            }
-        ) { padding ->
+        val syncRotation = if (vm.syncing) {
+            val transition = rememberInfiniteTransition(label = "sync-spin")
+            val angle by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(tween(durationMillis = 900, easing = LinearEasing)),
+                label = "sync-rotation",
+            )
+            angle
+        } else 0f
+        Scaffold { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
                 Surface(color = MaterialTheme.colorScheme.surface) {
                     Row(
@@ -415,26 +439,27 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                             placeholder = { Text("Search notes") },
                             singleLine = true,
                         )
-                    }
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (vm.showDeletedNotes) "Deleted notes" else "Notes",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = {
-                            vm.showDeletedNotes = !vm.showDeletedNotes
-                            vm.refresh()
-                        },
-                        modifier = Modifier.testTag("history-deleted-toggle"),
-                    ) {
-                        Text(if (vm.showDeletedNotes) "Show notes" else "Deleted notes")
+                        IconButton(
+                            onClick = { vm.syncNow(scope) },
+                            enabled = !vm.syncing,
+                            modifier = Modifier.testTag("toolbar-sync").alpha(if (vm.syncing) 0.5f else 1f),
+                        ) {
+                            Icon(
+                                Icons.Filled.Refresh,
+                                contentDescription = if (vm.syncing) "Syncing" else "Sync",
+                                modifier = Modifier.graphicsLayer { rotationZ = syncRotation },
+                            )
+                        }
+                        FilledIconButton(
+                            onClick = { vm.newNote() },
+                            modifier = Modifier.testTag("new-note"),
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = "New note")
+                        }
                     }
                 }
                 if (vm.showDeletedNotes) {
@@ -451,7 +476,7 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                     }
                 } else if (vm.notes.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(if (vm.searchText.isBlank()) "No notes yet. Tap + New note to create one." else "No notes match your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(if (vm.searchText.isBlank()) "No notes yet. Tap + to create one." else "No notes match your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else {
                     LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
