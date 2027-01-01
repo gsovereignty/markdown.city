@@ -11,12 +11,12 @@ Build **Markdown City Web** as a static, installable **Progressive Web App (PWA)
 - **Delivery:** a folder of static HTML, CSS, JS, icons, and a service worker on any HTTPS static host or CDN. No SSR, API, serverless function, database server, auth service, relay, or proxy.
 - **Stack:** TypeScript + React + Vite, built as a client-side single-page app. Routing is hash-based so hosting needs no rewrite rules and works from a subpath.
 - **Browser storage:** IndexedDB, owned by a dedicated Web Worker, with object stores that mirror the existing local schema in [SYNC_SPEC.md](SYNC_SPEC.md) §8.
-- **Crypto and wire format:** `nostr-tools` (pinned to the reference version, currently 2.27.0) or its underlying `@noble/*` primitives. The web client implements the existing `mc1` note protocol and `mc2` sidecar dispatch unchanged. [shared/vectors/vectors.json](../shared/vectors/vectors.json) is the conformance gate.
+- **Crypto and wire format:** `nostr-tools` (pinned to the reference version, currently 2.27.0) or its underlying `@noble/*` primitives. The web client implements the existing Note Operation protocol and Note Summary Sidecar dispatch unchanged (wire ids `mc1` / `mc2`). [shared/vectors/vectors.json](../shared/vectors/vectors.json) is the conformance gate.
 - **Sync:** explicit, user-triggered, browser WebSocket (`wss://`) connections directly from the Worker to the user's configured public relays — the same relays and protocol the Android, macOS, and iOS apps already use. There is no automatic or background sync.
 - **Key handling:** the identity key lives in IndexedDB (owned by the Worker), never in `localStorage`, cookies, URLs, or logs. Only the Worker performs signing and encryption. Strict CSP, no third-party runtime scripts, and raw HTML disabled in markdown are the primary defenses.
 - **UI:** responsive, reader-first notes app mirroring the native clients: notes list + search, Markdown editor / Reading mode, note history with restore, identity and relay settings, QR pairing, sync details, and metadata sidecar display.
 
-The first usable release (local notes + relay sync) is **M2**; full parity (NIP-66 discovery, QR scanning, mc2 sidecars, backups) is **M3**. Section 12 gives milestones and estimates, Section 11 the acceptance gate.
+The first usable release (local notes + relay sync) is **M2**; full parity (NIP-66 discovery, QR scanning, Note Summary Sidecars, backups) is **M3**. Section 12 gives milestones and estimates, Section 11 the acceptance gate.
 
 ### 1.1 What "no backend" means in this proposal
 
@@ -48,13 +48,13 @@ Reference behavior comes from [README.md](../README.md), [SYNC_SPEC.md](SYNC_SPE
 | NIP-65 shared relay-list metadata (kind 10002) merge, dirty flag, pending republish | M2 | Same settings keys and merge rules as SYNC_SPEC §6.2 |
 | QR pairing: show QR, scan via camera or paste payload | M3 | `markdowncity://pair/v1` encode/parse identical; warnings about the secret key |
 | NIP-66 relay discovery and health hysteresis | M3 | Same eligibility, candidate checks, replacement safeguards, and cooldown |
-| mc2 sidecars: dispatch by v-tag, validate, store, display current revision's summary/keywords, Settings toggle | M1 store / M3 display | Sidecars are labelled machine-generated; nothing is silently generated or published |
+| Note Summary Sidecars: dispatch by v-tag, validate, store, display current revision's summary/keywords, Settings toggle | M1 store / M3 display | Sidecars are labelled machine-generated; nothing is silently generated or published |
 | Encrypted local backup export/import, storage-persistence UX | M3 | Protects unpublished notes and identity against browser storage eviction |
 | Installable PWA, offline shell, update prompt | M1 / polish M3 | Service worker handles static assets only |
 | E-ink reading palette, optional passphrase vault lock | M3 / optional | Nice-to-have after core parity |
 | Server-side anything, accounts, background sync, push notifications, note sharing between users, collaborative editing | Never | Product is one person, multiple devices, explicit sync |
 
-**Out of scope for v1:** generating mc2 summaries inside the browser (there is no server or model endpoint; display and sync only), changes to `mc1`/`mc2` wire formats, and importing SQLite database files from native apps (identity import + relay sync is the supported path; backup is web-format only).
+**Out of scope for v1:** generating Note Summary Sidecar summaries inside the browser (there is no server or model endpoint; display and sync only), changes to the Note Operation / Note Summary Sidecar wire formats, and importing SQLite database files from native apps (identity import + relay sync is the supported path; backup is web-format only).
 
 **Browser baseline (verified in M0):** current and previous stable Chrome/Edge/Firefox on desktop, Safari on macOS, and Safari on iOS/iPadOS 17+. All production features require a secure context (HTTPS or `localhost`). Features that vary by engine — persistent storage grants, `BarcodeDetector`, install prompts — are feature-detected with the fallbacks described below.
 
@@ -69,7 +69,7 @@ Reference behavior comes from [README.md](../README.md), [SYNC_SPEC.md](SYNC_SPE
 │  Dedicated Web Worker — "core worker"                                              │
 │    AppService (commands, validation)                                               │
 │    SyncEngine · RelayClient (WebSocket) · NIP-65 · NIP-66 · Health hysteresis      │
-│    Codecs: mc1 ops, mc2 sidecars, gift wrap, NIP-44 v2, NIP-01 events              │
+│    Codecs: Note Operations, Note Summary Sidecars, gift wrap, NIP-44 v2, NIP-01 events              │
 │    Identity: secp256k1 keys, bech32, pairing-payload parser                        │
 │    IndexedDB (notes, ops, outbox, processed_events, note_meta, settings, secrets)  │
 │        │                                                                           │
@@ -113,15 +113,15 @@ The Worker is stateless across reloads except for IndexedDB. RPC protocol is ver
 
 ## 4. Storage model (IndexedDB)
 
-Database `markdown-city`, versioned with explicit upgrade migrations. Object stores mirror the SQLite tables of SYNC_SPEC §8 and the mc2 schema in MC2_SIDECAR_SPEC §6.1 so wire and merge behavior can be shared line-for-line with the native cores.
+Database `markdown-city`, versioned with explicit upgrade migrations. Object stores mirror the SQLite tables of SYNC_SPEC §8 and the Note Summary Sidecar schema in MC2_SIDECAR_SPEC §6.1 so wire and merge behavior can be shared line-for-line with the native cores.
 
 | Store | Key | Indexes | Content |
 |---|---|---|---|
 | `notes` | `id` | `[deleted, updated_at]` | Projection columns: `title, body, tags, created_at, updated_at, deleted, win_ts, win_rank, win_device, win_op_id` |
 | `ops` | `[note_id, op_id]` | unique `rumor_id` | `op_json, ts, rank, device`, plus parsed operation payload for history |
 | `outbox` | auto-increment `seq` | unique `wrap_event_id`, `published` | `note_id, op_id, wrap_event_id, wrap_json, published, created_at, kind` (note wrap or sidecar wrap) |
-| `processed_events` | `event_id` | — | `received_at` (outer wrap dedupe; shared by mc1 and mc2 wraps) |
-| `note_meta` | `[note_id, op_id]` | unique `rumor_id`, `[note_id, content_hash]` | mc2 sidecar fields: `content_hash, sidecar_json, generated_at, device` |
+| `processed_events` | `event_id` | — | `received_at` (outer wrap dedupe; shared by Note Operation and Note Summary Sidecar wraps) |
+| `note_meta` | `[note_id, op_id]` | unique `rumor_id`, `[note_id, content_hash]` | Note Summary Sidecar fields: `content_hash, sidecar_json, generated_at, device` |
 | `settings` | `key` | — | Same string keys as SYNC_SPEC §8: `relays`, `relay_entries`, `relay_list_dirty`, `relay_list_updated_at`, `relay_list_pending_event`, `relay_list_last_published_at`, `relay_list_last_seen_at`, `relay_list_last_seen_id`, `relay_health`, `relay_discovery_last_at`, `last_sync`, `meta_sharing_enabled`, `device_id`, web-only keys such as `schema_version` / UI preferences |
 | `secrets` | `key` | — | Identity record only (`identity_nsec`, optionally passphrase-wrapped). Never synced, never in `settings`, never exported unless the user explicitly chooses a backup option that includes the key |
 
@@ -131,7 +131,7 @@ Database `markdown-city`, versioned with explicit upgrade migrations. Object sto
 - **Transactions:** crypto and wrap construction happen before opening the readwrite transaction, because IndexedDB transactions auto-commit across non-IDB awaits. A save transaction touches `ops`, `notes`, `outbox`, and `processed_events` atomically; a sync ingest transaction stores the op, updates the projection, and records `processed_events`.
 - **Search:** list non-deleted notes via the `[deleted, updated_at]` index; filter in memory using Unicode case-insensitive substring matching over title, body, and tags, with leading-`#` tag matching and bare-`#` literal behavior per SYNC_SPEC §8. IndexedDB has no SQL `LIKE`, so this is intentionally the in-memory branch the spec already defines for non-ASCII queries. Test parity cases for ASCII and non-ASCII. A normalized search field can be added later if note counts justify it.
 - **Title:** the stored `title` is derived from the markdown at save time (first heading, else first non-empty line, else keep the existing title / "Untitled"); list display prefers a heading derived from the body, then the stored title, then "(Untitled)", matching `MarkdownNoteTitle`. The user does not edit title separately.
-- **mc2 dispatch:** a rumor's `v` tag selects the schema. mc1 validates as before; mc2 validates per its spec and lands in `note_meta` (never in `ops` or `notes`). Unknown/mismatched v-tags or d-tag namespaces reject only that event. The winning sidecar for the current note content hash is shown as plain text labelled machine-generated.
+- **Note Summary Sidecar dispatch:** a rumor's `v` tag selects the schema. Note Operations validate as before; Note Summary Sidecars validate per their spec and land in `note_meta` (never in `ops` or `notes`). Unknown/mismatched v-tags or d-tag namespaces reject only that event. The winning sidecar for the current note content hash is shown as plain text labelled machine-generated.
 - **Why IndexedDB:** built into every target browser, transactional, available in Workers, durable enough with persistent-storage grants, and small in code (wrapped with `idb`). SQLite-WASM/OPFS adds a WASM runtime and engine-specific worker quirks without buying SQL compatibility we do not need. `localStorage` is rejected: synchronous, string-only, small quota, and wrong for note content or keys.
 - **Durability and eviction:** call `navigator.storage.persist()` during onboarding/Settings and show `navigator.storage.estimate()`; treat granted persistence as best-effort. The onboarding and Settings UI must state clearly that clearing site data erases local notes, that only published encrypted wraps can be recovered from relays with the same nsec, and that unpublished pending notes need an export backup. Importing identity pulls shared notes on the next sync.
 
@@ -173,7 +173,7 @@ Mirrors [SYNC_SPEC.md](SYNC_SPEC.md) §6 and §6.2:
 2. **Publish pending wraps** (notes and sidecars) to write relays, collecting per-relay publish outcomes and marking published wraps.
 3. **NIP-65 relay-list metadata:** publish a pending signed kind-10002 event unchanged to write relays until at least one ack; fetch kind 10002 from all entries, verify kind/author/signature, parse entries (non-empty, at least one write relay), and adopt the newest valid event by `created_at` with ties broken by lexicographically smaller event id. A dirty local list with `updated_at/1000 >= remote.created_at` wins and is (re)signed with `created_at > max(now, last_seen_at, last_published_at)`, stored pending, and republished until acked. Adopting a remote list clears dirty state and prunes health for removed relays. Local edits, QR hints, resets, and discovery replacements mark the list dirty.
 4. **Fetch wraps** from every configured entry (read and write), dedupe by outer event id against the batch and `processed_events`, and ingest each independently.
-5. **Ingest validation order:** event id and Schnorr signature against wrap pubkey → wrap tags exactly `[["p", identity_pub]]` → decrypt with conversation key (identity_priv, wrap_pubkey) → parse seal → verify seal id/signature, kind 13, empty tags, `seal.pubkey == identity_pub` → decrypt seal with (identity_priv, identity_pub) → parse rumor → `rumor.pubkey == identity_pub` → dispatch on v-tag and validate mc1/mc2 rules → compute rumor id → insert if new → recompute LWW projection or sidecar winner → record wrap event processed. Any failure rejects only that event with a diagnostic count (no content or keys in logs); other events proceed.
+5. **Ingest validation order:** event id and Schnorr signature against wrap pubkey → wrap tags exactly `[["p", identity_pub]]` → decrypt with conversation key (identity_priv, wrap_pubkey) → parse seal → verify seal id/signature, kind 13, empty tags, `seal.pubkey == identity_pub` → decrypt seal with (identity_priv, identity_pub) → parse rumor → `rumor.pubkey == identity_pub` → dispatch on v-tag and validate Note Operation / Note Summary Sidecar rules → compute rumor id → insert if new → recompute LWW projection or sidecar winner → record wrap event processed. Any failure rejects only that event with a diagnostic count (no content or keys in logs); other events proceed.
 6. **NIP-66 discovery and relay health (M3):** reuse the exact hysteresis and candidate rules from SYNC_SPEC §6.2: health updates only when a healthy quorum exists; eligibility after at least 3 counted consecutive failures spanning at least 1 hour; query kind 30166 with `#N=["59"]` and limit 500 on healthy peers; candidate must be fresh (`<= 7` days old, not > 5 minutes in the future), verified, public clearnet `wss://`, `N` tags include 59 and 1, no positive `R` restriction, agreed by at least 2 distinct monitors, not already configured; rank by fresh monitor count, min `rtt-open`, latest monitor `created_at`, URL; live-probe by wrap fetch; replace at most one relay per sync preserving roles; re-probe the old relay first; 1-hour cooldown.
 7. Persist `last_sync` summary (counts, per-relay statuses, pending remaining, resurrected note titles, replaced relays) and return it to the UI.
 
@@ -211,7 +211,7 @@ Ingest code should be a pure, synchronous core function (given parsed event, ide
 - **Settings:**
   - Identity: npub copy; masked nsec with Reveal/Copy (explicit action, auto-hide); Import nsec/hex/pairing payload with the spec warning when local notes or pending outbox exist; Show pairing QR (secret warning); Scan pairing QR (camera or paste).
   - Relays: editor textarea with one entry per line, role hints, validation errors, Save, Reset to defaults.
-  - Metadata sharing toggle (mc2) only if display support is enabled; default off.
+  - Note Summary Sidecar metadata sharing toggle (`mc2`) only if display support is enabled; default off.
   - Storage & backup: persistence state, usage estimate, export encrypted backup, import backup, clear local data (typed confirmation; explains what is permanently lost).
   - Passphrase lock toggle (M3).
 - **Errors and edge cases:** empty/loading store, quota or storage errors with actionable text, relay offline, no relays accepted, identity imported over pending outbox rows, unsupported event v-tags (silently skipped per-event, summarized as rejected count), camera permission denied (paste fallback). Status regions use `aria-live="polite"`; secrets and note bodies never appear in toasts or logs.
@@ -270,7 +270,7 @@ web/
     worker/          worker entry, typed RPC, snapshot/events, app service
     core/            pure TypeScript, no DOM/React imports
       identity/      secp256k1 wrapper, bech32, identity parsing, pairing payloads
-      wire/          nip01 event, nip44 adapter, gift wrap, mc1 op, mc2 sidecar, nip65, nip66
+      wire/          nip01 event, nip44 adapter, gift wrap, Note Operation, Note Summary Sidecar, nip65, nip66
       sync/          relay client transport, sync engine, health, discovery
       model/         lww ordering, title derivation, markdown blocks, search, relay spec validation
       store/         IndexedDB repositories and transactions (injectable for fake-indexeddb tests)
@@ -301,8 +301,8 @@ State management is React context + `useSyncExternalStore` over a typed Worker c
 
 ### 11.1 Conformance and unit tests (Vitest, Node + fake-indexeddb)
 
-- **Shared vectors:** import [shared/vectors/vectors.json](../shared/vectors/vectors.json) and test every section the core uses: keys, NIP-44 conversation/message keys, padding table, encryption, event ids, Schnorr, op ordering, complete `wrap_reference` reproduction (via the test-only deterministic RNG/signer hook), and the mc2 sidecar vectors. Any drift blocks the build.
-- **Core model:** LWW total-order cases (ts, rank, device, op_id ties), out-of-order application convergence, permanent tombstones and resurrection reporting, history restore semantics, title derivation, snippet generation, Unicode search and `#tag` rules, relay-spec validation/dedupe/roles, NIP-65 merge/dirty/tie rules, health hysteresis thresholds and quorum math, discovery candidate eligibility/ranking, pairing payload parse/encode, mc2 validation/winner selection, backup encrypt/decrypt round-trips.
+- **Shared vectors:** import [shared/vectors/vectors.json](../shared/vectors/vectors.json) and test every section the core uses: keys, NIP-44 conversation/message keys, padding table, encryption, event ids, Schnorr, op ordering, complete `wrap_reference` reproduction (via the test-only deterministic RNG/signer hook), and the Note Summary Sidecar vectors. Any drift blocks the build.
+- **Core model:** LWW total-order cases (ts, rank, device, op_id ties), out-of-order application convergence, permanent tombstones and resurrection reporting, history restore semantics, title derivation, snippet generation, Unicode search and `#tag` rules, relay-spec validation/dedupe/roles, NIP-65 merge/dirty/tie rules, health hysteresis thresholds and quorum math, discovery candidate eligibility/ranking, pairing payload parse/encode, Note Summary Sidecar validation/winner selection, backup encrypt/decrypt round-trips.
 - **Store semantics:** transactions for save/delete/ingest, outbox pending vs published transitions, duplicate ack handling, processed-event dedupe, rollback on failure injection, schema upgrade from each prior IndexedDB version.
 
 ### 11.2 Cross-client and wire-level E2E (test-only local relay)
@@ -311,7 +311,7 @@ State management is React context + `useSyncExternalStore` over a typed Worker c
   - create/edit/delete in either direction converges to identical note state; history and tombstones behave correctly; resurrection is reported;
   - relay capture contains no plaintext title/body/tag/note-id canaries and decrypts to the same operations using the existing capture analysis scripts;
   - pending outbox wraps are byte-identical across retries and published after an initially unreachable relay recovers;
-  - NIP-65 edits propagate between web and native, and mc2 sidecars generated/published by native are decrypted, stored, and displayed by web (and vice versa where web publishes a provided sidecar);
+  - NIP-65 edits propagate between web and native, and Note Summary Sidecars generated/published by native are decrypted, stored, and displayed by web (and vice versa where web publishes a provided sidecar);
   - identity import warning/lockout behavior and QR payload cross-compatibility (native QR payload imported into web; web-generated payload imported by native).
 - **Real relay smoke:** M0 runs explicit sync against the 10 default relays from Chromium, Firefox, and WebKit, recording reachability and Origin-policy failures. Optionally repeat as a non-blocking nightly/manual check; never hard-depend on public relays in CI.
 
@@ -340,7 +340,7 @@ Estimates are elapsed developer-days for one engineer familiar with TypeScript a
 | **M0 — Feasibility spike** | Probe the 10 default relays from Chromium/Firefox/WebKit and inspect Origin/policy behavior; verify `nostr-tools` NIP-44/event flow in browsers and bundle cost; IndexedDB + persistent storage + camera on iOS Safari/PWA; local-relay Playwright harness; choose QR fallback | 1–2 days | Documented relay/browser matrix, dependency and size decision, go/no-go on relay coverage; if browser-origin rejection makes relay sync unusable, report back before building UI (no proxy workaround) |
 | **M1 — Local-first PWA** | Scaffold `web/`; pure core with vectors; IndexedDB worker and RPC; notes CRUD, search, Reader/Editor, history; identity generate/import/export/paste; relay editor validation; onboarding; PWA shell/offline; unit tests | 5–8 days | Fully usable offline; vector and model tests pass; Lighthouse-style installability/offline smoke; nsec storage hygiene tests pass |
 | **M2 — Relay sync + NIP-65** | WebSocket relay client, gift-wrap publish/fetch/ingest, outbox, per-relay status, Sync details, NIP-65 merge/dirty handling, cross-client E2E with local relay + macOS CLI, leak canary, network-egress audit | 5–8 days | Acceptance gate in §11.4 passes; M2 is the first release candidate |
-| **M3 — Parity and safety** | NIP-66 discovery + health hysteresis; QR show/scan; mc2 display/settings; encrypted backup export/import; storage persistence/install UX; optional passphrase lock; accessibility and responsive polish; page CSS polish; optional e-ink palette | 4–7 days | Parity table through M3 verified; real-device iOS check; a11y/keyboard audit; backup round-trip |
+| **M3 — Parity and safety** | NIP-66 discovery + health hysteresis; QR show/scan; Note Summary Sidecar display/settings; encrypted backup export/import; storage persistence/install UX; optional passphrase lock; accessibility and responsive polish; page CSS polish; optional e-ink palette | 4–7 days | Parity table through M3 verified; real-device iOS check; a11y/keyboard audit; backup round-trip |
 | **M4 — Hardening and release** | Header/CSP deployment profiles, full browser matrix run, public relay soak, documentation (user backup/install guide, maintainer README), deployment to chosen static host, final security/dependency audit | 2–4 days | Production URL served from static hosting only; release checklist signed off |
 
 **First usable release (M0–M2): ~11–18 developer-days. Full proposal through M4: ~17–29 developer-days.** M0 is deliberately small and can invalidate relay assumptions cheaply before any UI investment.

@@ -278,7 +278,7 @@ struct SettingsView: View {
                 set: { model.setMetaSharing($0) }
             ))
             .accessibilityIdentifier("meta-sharing-toggle")
-            Text("Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. It requires a fresh successful sync and every known device ready for mc2 and caught up to the account frontier; blocked devices are listed below.")
+            Text("Off by default. Enabling publishes encrypted AI summaries and keywords (Note Summary Sidecars) for notes you generate them for. It requires a fresh successful sync and every known device ready for Note Summary Sidecars and caught up to the account frontier; blocked devices are listed below.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -292,10 +292,10 @@ struct SettingsView: View {
         let gate = model.clientGate
         let status: String = {
             if gate.allowed {
-                return "mc2 gate: open — all known devices are ready and caught up"
+                return "Note summary sharing: open — all known devices are ready and caught up"
             }
             let detail = ClientStateRules.blockerSummary(gate)
-            return detail.isEmpty ? "mc2 gate: blocked" : "mc2 gate: blocked — \(detail)"
+            return detail.isEmpty ? "Note summary sharing: blocked" : "Note summary sharing: blocked — \(detail)"
         }()
         return VStack(alignment: .leading, spacing: 8) {
             Text("Devices")
@@ -306,7 +306,7 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("mc2-gate-status")
             if gate.devices.isEmpty {
-                Text("No devices recorded yet. Sync to publish this device's client-state record.")
+                Text("No devices recorded yet. Sync to publish this device's Device Roster Record.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             } else {
@@ -345,7 +345,7 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) { pendingForgetDeviceId = nil }
         } message: {
-            Text("Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from the mc2 gate on this device.")
+            Text("Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from note summary sharing on this device.")
         }
     }
 

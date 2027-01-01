@@ -94,7 +94,7 @@ export function SettingsView({
         <RelaySettings client={client} snapshot={snapshot} onStatus={onStatus} />
 
         <section className="settings-section" aria-label="Metadata sharing">
-          <h2>AI metadata sharing (mc2)</h2>
+          <h2>AI metadata sharing (Note Summary Sidecars)</h2>
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -102,7 +102,7 @@ export function SettingsView({
               disabled={metaBusy}
               onChange={(ev) => void toggleMeta(ev.target.checked)}
             />
-            <span>Allow publishing AI metadata sidecars (mc2) during Sync</span>
+            <span>Allow publishing AI metadata sidecars (Note Summary Sidecars) during Sync</span>
           </label>
           <p className="hint">
             Off by default. Markdown City Web only displays and syncs sidecars; it never generates AI summaries or

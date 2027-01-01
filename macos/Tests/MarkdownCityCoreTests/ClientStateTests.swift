@@ -434,7 +434,7 @@ final class ClientStateTests: XCTestCase {
 
         // Before any sync enabling mc2 is blocked with explicit gate details.
         XCTAssertThrowsError(try a.setMetaSharing(true)) { error in
-            XCTAssertTrue(error.localizedDescription.contains("Cannot enable mc2 sharing"))
+            XCTAssertTrue(error.localizedDescription.contains("Cannot enable Note Summary Sidecar sharing"))
             XCTAssertTrue(error.localizedDescription.contains("successful sync"))
         }
         XCTAssertFalse(a.metaSharingEnabled)

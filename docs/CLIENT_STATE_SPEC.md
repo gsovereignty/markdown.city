@@ -1,10 +1,11 @@
-# Markdown City Client-State Specification (wire id "mc3")
+# Markdown City Device Roster Record Specification (wire id "mc3")
 
 Status: normative for the Android (Kotlin) and macOS/iOS (Swift) implementations.
 
-This document defines the encrypted per-device client-state record carried inside the existing
+This document defines the encrypted per-device **Device Roster Record** carried inside the existing
 NIP-59 gift-wrap sync path, the local roster/merge rules, build/capability metadata, the
-readiness/caught-up/gate calculation, and the mc2 sidecar publication gate that consumes it.
+readiness/caught-up/gate calculation, and the Note Summary Sidecar publication gate that consumes it.
+(Terminology and legacy wire-id mapping: `docs/AGENT_TOOLING_SPEC.md` §2.1.)
 
 ## 1. Carrier and inner rumor
 
@@ -16,7 +17,7 @@ readiness/caught-up/gate calculation, and the mc2 sidecar publication gate that 
   `[["d","client:<device-id>"],["v","mc3"]]` (no extra tags), `created_at` =
   `floor(updated_at / 1000)`, `content` = canonical compact UTF-8 JSON (§2), and `id` =
   SHA-256 of the NIP-01 rumor serialization. The rumor is unsigned like all rumors.
-- The rumor is wrapped through the same seal/wrap construction as mc1/mc2; wrap/open/ingest
+- The rumor is wrapped through the same seal/wrap construction as Note Operations and Note Summary Sidecars (wire ids `mc1`/`mc2`); wrap/open/ingest
   behavior is otherwise identical. One wrap is published per published record.
 
 ## 2. Canonical JSON payload
@@ -47,7 +48,7 @@ all other Unicode as UTF-8. Frontend maps `frontier.ops` are emitted with author
 UTF-8 bytes.
 
 Invalid records are rejected individually without affecting notes or other sync state. A record
-with the known `mc3` v-tag but invalid payload/tags is `.invalid` and its wrap is marked
+with the known Device Roster Record v-tag (`mc3`) but invalid payload/tags is `.invalid` and its wrap is marked
 processed (like other known-schema invalid wraps). A decrypted, authenticated rumor with a
 missing/unknown v-tag is `.unsupported`: it is not marked processed, reports no error, leaves
 notes/roster untouched, and is retried on the next sync.
@@ -82,14 +83,14 @@ notes/roster untouched, and is retried on the next sync.
 - `git_commit` and version fields are informational only; readiness never compares semver or git
   hashes.
 - Baseline capabilities: every client supporting this record advertises `client-state-1` and
-  `mc1`. A client supporting mc2 also advertises `mc2`. This implementation advertises
-  `["client-state-1","mc1","mc2"]`.
-- Feature requirements registry: `mc2` requires capability `mc2`. Unknown feature ids fail
-  closed.
+  `mc1` (Note Operation support). A client supporting Note Summary Sidecars also advertises
+  `mc2`. This implementation advertises `["client-state-1","mc1","mc2"]`.
+- Feature requirements registry: feature `mc2` (Note Summary Sidecar) requires capability `mc2`.
+  Unknown feature ids fail closed.
 
 ## 5. Publishing rule
 
-- Publish the device's own mc3 record only after a successful sync, defined as at least one relay
+- Publish the device's own Device Roster Record (wire v-tag `mc3`) only after a successful sync, defined as at least one relay
   completing the fetch phase (`fetchOk`). Never publish after a failed sync (no relay fetch
   success).
 - Publish when any of:
@@ -98,7 +99,7 @@ notes/roster untouched, and is retried on the next sync.
   3. capabilities changed;
   4. own frontier advanced: a new author entry appears or an author's count or latest_key exceeds
      the previous own record's frontier (frontier includes all applied operations at that moment,
-     including self-authored ops; mc2 sidecars are excluded because they are not in `ops`);
+     including self-authored ops; Note Summary Sidecars are excluded because they are not in `ops`);
   5. more than 24 hours (`86_400_000` ms) since the last published record's `updated_at`
      (heartbeat).
 - Every publish increments `seq` (at least stored seq+1 and last record seq+1) and persists it
@@ -117,12 +118,13 @@ notes/roster untouched, and is retried on the next sync.
   one-time idempotent repair migration on first launch of this build: setting
   `client_state_rescan_v1` unset -> clear `processed_events` once and set the flag (alongside
   the existing `mc2_rescan_v1` flag). The next sync re-fetches and ingests previously skipped
-  mc3 wraps. Note/sidecar ingestion remains idempotent (no duplicates, no resurrected notes).
+  Device Roster Record wraps. Note Operation / Note Summary Sidecar ingestion remains idempotent
+  (no duplicates, no resurrected notes).
 - The manual "Rescan relay history" action clears `processed_events` and sets both flags.
 
 ## 7. Roster, readiness, caught-up and gate
 
-- Known devices = devices with a valid latest mc3 record, plus every device id seen as an author
+- Known devices = devices with a valid latest Device Roster Record, plus every device id seen as an author
   in applied operations (recordless known device), plus the current device itself.
 - Missing or legacy records are not ready (fail closed). A stale device has
   `now - last_synced_at > 30 days` (`2_592_000_000` ms): it still blocks and is flagged stale.
@@ -147,22 +149,22 @@ notes/roster untouched, and is retried on the next sync.
   capabilities, and one or more exact reason strings: `"missing record"`, `"old capability"`,
   `"not caught up"`, `"stale"`. Forgotten devices are excluded from blockers and account
   frontier calculation; roster still lists them as forgotten.
-- mc2 first consumer (`share_meta`): default off and persisted. Settings shows the gate state
-  and device roster. Enabling is blocked with blocker details until the gate passes.
+- Note Summary Sidecar first consumer (`share_meta`): default off and persisted. Settings shows the
+  gate state and device roster. Enabling is blocked with blocker details until the gate passes.
   `publishSidecar` re-checks the gate immediately before generating a sidecar and refuses with a
   clear error if blocked (for example a stale/old device record appeared). The sync phase-1
-  publish path re-checks the gate and skips pending mc2 sidecar wraps whenever sharing is off or
-  the gate is blocked; never publish mc2 sidecars while blocked.
+  publish path re-checks the gate and skips pending Note Summary Sidecar wraps whenever sharing is
+  off or the gate is blocked; never publish Note Summary Sidecars while blocked.
 
 ## 8. Shared core API and UI
 
 - Core API on both platforms: ingest/merge client state, build own record, compute local
   frontier, compute roster/readiness/caught-up, evaluate gate for a feature id, forget/unforget
   device, list forgotten devices, query feature requirements. Feature requirements registry
-  defines `mc2 -> ["mc2"]`.
+  defines the Note Summary Sidecar feature (`mc2 -> ["mc2"]`).
 - "Devices" roster UI on Android standard and e-ink and on macOS/iOS (Settings; macOS/iOS and
   Android standard/e-ink UIs) shows each device's short id/label, platform, app version + short
-  git hash, capabilities, last synced time, stale/caught-up/blocked indicators, mc2 gate status,
+  git hash, capabilities, last synced time, stale/caught-up/blocked indicators, Note Summary Sidecar gate status,
   blockers, and a confirmed Forget action. Existing navigation, unsaved-changes guard, e-ink
   static dialog patterns, and update prompt behavior are preserved.
 - Test tags / accessibility ids used by UI tests:
@@ -182,7 +184,7 @@ notes/roster untouched, and is retried on the next sync.
     bad seq/timestamps, bad frontier/count/latest_key, malformed JSON).
   - `merge_order`: pairs of `{state, rumor_id}` with expected winner A/B covering seq,
     updated_at, device-byte, and rumor-id tie-breaks.
-- Deterministic mc3 wrap creation uses the same seal/wrap construction as mc1; test suites also
+- Deterministic Device Roster Record wrap creation uses the same seal/wrap construction as Note Operations (wire id `mc1`); test suites also
   cover build metadata, publication cadence (success/failure/frontier/build change/heartbeat),
   readiness/stale/forgotten/missing-record/frontier edge cases, gate blocking/revalidation,
   forget behavior, unknown-version deferral, and repair migration.

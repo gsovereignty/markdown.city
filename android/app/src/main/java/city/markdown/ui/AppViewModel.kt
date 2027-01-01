@@ -517,7 +517,7 @@ class AppViewModel(
         }
     }
 
-    /** Toggles the mc2 sidecar publication gate (default off; enabling requires the computed mc3 gate). */
+    /** Toggles the Note Summary Sidecar publication gate (default off; enabling requires the computed Device Roster Record gate). */
     fun setMetaSharing(enabled: Boolean) {
         try {
             engine.setMetaSharing(enabled)
@@ -532,11 +532,11 @@ class AppViewModel(
         refreshClientRoster()
     }
 
-    /** Locally forgets/excludes a stale or legacy device from the mc2 gate (does not delete its record). */
+    /** Locally forgets/excludes a stale or legacy device from the Note Summary Sidecar gate (does not delete its record). */
     fun forgetDevice(deviceId: String) {
         try {
             engine.forgetDevice(deviceId)
-            statusMessage = "Forgot device ${ClientStateRules.devicesLabel(deviceId)}. It is excluded locally from the mc2 gate."
+            statusMessage = "Forgot device ${ClientStateRules.devicesLabel(deviceId)}. It is excluded locally from note summary sharing."
         } catch (e: Exception) {
             statusMessage = "Forget failed: ${e.message}"
         }

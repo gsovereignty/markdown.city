@@ -86,18 +86,18 @@ fun formatDate(ms: Long): String {
     return f.format(Date(ms))
 }
 
-/** Build label (app version + short git hash) for a device roster row (mc3 informational metadata). */
+/** Build label (app version + short git hash) for a device roster row (Device Roster Record informational metadata). */
 fun clientBuildLabel(build: ClientBuildInfo?): String {
     if (build == null) return "no build metadata"
     return "${build.versionName} (${build.versionCode}) +${ClientStateRules.shortCommit(build.gitCommit)}"
 }
 
-/** mc2 gate status line derived from the computed mc3 roster/gate result. */
+/** Note Summary Sidecar gate status line derived from the computed Device Roster Record roster/gate result. */
 fun clientGateStatusText(gate: ClientGateResult?): String {
-    if (gate == null) return "mc2 gate: checking…"
-    if (gate.allowed) return "mc2 gate: open — all known devices are ready and caught up"
+    if (gate == null) return "Note summary sharing: checking…"
+    if (gate.allowed) return "Note summary sharing: open — all known devices are ready and caught up"
     val detail = ClientStateRules.blockerSummary(gate)
-    return if (detail.isEmpty()) "mc2 gate: blocked" else "mc2 gate: blocked — $detail"
+    return if (detail.isEmpty()) "Note summary sharing: blocked" else "Note summary sharing: blocked — $detail"
 }
 
 /** Per-device readiness/caught-up/stale/blocked indicator summary. */
@@ -998,7 +998,7 @@ fun SettingsScreen(vm: AppViewModel) {
                     Column(Modifier.weight(1f)) {
                         Text("Share AI summaries across devices", fontSize = 14.sp)
                         Text(
-                            "Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. It requires a fresh successful sync and every known device ready for mc2 and caught up to the account frontier; blocked devices are listed below.",
+                            "Off by default. Enabling publishes encrypted AI summaries and keywords (Note Summary Sidecars) for notes you generate them for. It requires a fresh successful sync and every known device ready for Note Summary Sidecars and caught up to the account frontier; blocked devices are listed below.",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1100,7 +1100,7 @@ fun SettingsScreen(vm: AppViewModel) {
         AlertDialog(
             onDismissRequest = { pendingForget = null },
             title = { Text("Forget device?") },
-            text = { Text("Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from the mc2 gate on this device.") },
+            text = { Text("Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from note summary sharing on this device.") },
             confirmButton = {
                 TextButton(
                     onClick = {

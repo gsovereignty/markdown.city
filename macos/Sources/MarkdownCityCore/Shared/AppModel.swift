@@ -399,7 +399,7 @@ public final class AppModel: ObservableObject {
         showSettings = true
     }
 
-    /// Toggles the mc2 sidecar publication gate (default off; enabling requires the computed mc3 gate).
+    /// Toggles the Note Summary Sidecar publication gate (default off; enabling requires the computed Device Roster Record gate).
     public func setMetaSharing(_ enabled: Bool) {
         do {
             try engine.setMetaSharing(enabled)
@@ -417,11 +417,11 @@ public final class AppModel: ObservableObject {
         refreshClientRoster()
     }
 
-    /// Locally forgets/excludes a stale or legacy device from the mc2 gate (does not delete its record).
+    /// Locally forgets/excludes a stale or legacy device from the Note Summary Sidecar gate (does not delete its record).
     public func forgetDevice(_ deviceId: String) {
         do {
             try engine.forgetDevice(deviceId)
-            let msg = "Forgot device \(ClientStateRules.devicesLabel(deviceId)). It is excluded locally from the mc2 gate."
+            let msg = "Forgot device \(ClientStateRules.devicesLabel(deviceId)). It is excluded locally from note summary sharing."
             settingsMessage = msg
             statusMessage = msg
         } catch {

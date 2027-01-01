@@ -6,7 +6,7 @@ Reference implementations: `macos/` (Swift/SwiftUI app + `MarkdownCityCore`), `a
 
 ## Objective
 
-Ship an iOS 17+ SwiftUI app in `ios/` that is feature-parity with the current macOS app and interoperates with macOS and Android over the existing `mc1` sync format:
+Ship an iOS 17+ SwiftUI app in `ios/` that is feature-parity with the current macOS app and interoperates with macOS and Android over the existing Note Operation sync format (wire id `mc1`):
 
 - Local-first notes in SQLite: create, read, edit, delete, list, search (title/body/tags), tags, derived titles from markdown heading.
 - Reading mode with markdown blocks and GFM pipe tables; editing mode for body/tags; Save/Discard/Cancel unsaved-changes guard; draft-safe reconciliation of open notes after sync/selection.
@@ -79,7 +79,7 @@ Acceptance: drive all flows on simulator with screenshots: create/edit/save/read
 
 ## Guardrails
 
-- Do not change `docs/SYNC_SPEC.md`, `shared/vectors/vectors.json`, the `mc1` wire format, NIP-44/NIP-59 layering, or conflict rule.
+- Do not change `docs/SYNC_SPEC.md`, `shared/vectors/vectors.json`, the Note Operation wire format (`mc1`), NIP-44/NIP-59 layering, or conflict rule.
 - Keep all published events ciphertext-only NIP-44 v2 / NIP-59 gift wraps; no plaintext leaks in logs/captures.
 - Keep local-first behavior and the 10 default relays.
 - Do not regress existing macOS behavior/tests or the Android app; do not modify other worktrees.

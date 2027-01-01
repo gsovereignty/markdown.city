@@ -334,7 +334,7 @@ final class AppModelTests: XCTestCase {
         // Before a fresh successful sync the computed mc3 gate blocks enabling sharing with blockers.
         model.setMetaSharing(true)
         XCTAssertFalse(model.metaSharingEnabled)
-        XCTAssertTrue(model.settingsMessage.contains("Cannot enable mc2 sharing"))
+        XCTAssertTrue(model.settingsMessage.contains("Cannot enable Note Summary Sidecar sharing"))
         XCTAssertTrue(model.settingsMessage.contains("successful sync"))
         XCTAssertEqual(model.clientGate.blockers.map { $0.deviceId }, [model.engine.deviceId])
 

@@ -365,7 +365,7 @@ class SyncEngine(
         if (enabled) {
             val gate = evaluateGate("mc2")
             if (!gate.allowed) {
-                throw IllegalArgumentException("Cannot enable mc2 sharing: " + ClientStateRules.blockerSummary(gate))
+                throw IllegalArgumentException("Cannot enable Note Summary Sidecar sharing: " + ClientStateRules.blockerSummary(gate))
             }
         }
         store.setSetting(metaSharingSettingKey, if (enabled) "1" else "0")
@@ -377,7 +377,7 @@ class SyncEngine(
      */
     fun publishSidecar(noteId: String, summary: String, keywords: List<String>, model: String, generatedAt: Long? = null): Sidecar {
         if (!metaSharingEnabled) {
-            throw IllegalArgumentException("Sharing AI summaries is off. Enable it in Settings once the mc2 device gate passes.")
+            throw IllegalArgumentException("Sharing AI summaries is off. Enable it in Settings once the Note Summary Sidecar device gate passes.")
         }
         val gate = evaluateGate("mc2")
         if (!gate.allowed) {

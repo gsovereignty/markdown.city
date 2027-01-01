@@ -449,7 +449,7 @@ class ClientStateTest {
             a.setMetaSharing(true)
             fail("enabling must be blocked before a fresh sync")
         } catch (e: IllegalArgumentException) {
-            assertTrue(e.message!!.contains("Cannot enable mc2 sharing"))
+            assertTrue(e.message!!.contains("Cannot enable Note Summary Sidecar sharing"))
             assertTrue(e.message!!.contains("successful sync"))
         }
         assertFalse(a.metaSharingEnabled)

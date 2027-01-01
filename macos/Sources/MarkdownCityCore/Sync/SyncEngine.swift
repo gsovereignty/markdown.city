@@ -620,7 +620,7 @@ public final class SyncEngine {
         if enabled {
             let gate = evaluateGate("mc2")
             if !gate.allowed {
-                throw StoreError.invalid("Cannot enable mc2 sharing: " + ClientStateRules.blockerSummary(gate))
+                throw StoreError.invalid("Cannot enable Note Summary Sidecar sharing: " + ClientStateRules.blockerSummary(gate))
             }
         }
         try store.setSetting(SyncEngine.metaSharingSettingKey, enabled ? "1" : "0")
@@ -631,7 +631,7 @@ public final class SyncEngine {
     @discardableResult
     public func publishSidecar(noteId: String, summary: String, keywords: [String], model: String, generatedAt: Int64? = nil) throws -> Sidecar {
         guard metaSharingEnabled else {
-            throw StoreError.invalid("Sharing AI summaries is off. Enable it in Settings once the mc2 device gate passes.")
+            throw StoreError.invalid("Sharing AI summaries is off. Enable it in Settings once the Note Summary Sidecar device gate passes.")
         }
         let gate = evaluateGate("mc2")
         guard gate.allowed else {

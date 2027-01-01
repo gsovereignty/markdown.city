@@ -1,9 +1,10 @@
-# Markdown City Sync Specification (v1, wire id "mc1"; companion wire ids "mc2" and "mc3")
+# Markdown City Sync Specification (Note Operations, wire id "mc1"; companions: Note Summary Sidecars wire id "mc2" and Device Roster Records wire id "mc3")
 
 Status: normative for both the Android (Kotlin) and macOS (Swift) implementations.
 The same NIP-59 carrier and inner rumor (kind 30078, v-tag schema dispatch) also carry companion
-schemas: `mc2` AI sidecars (`docs/MC2_SIDECAR_SPEC.md`) and `mc3` per-device client-state records
-(`docs/CLIENT_STATE_SPEC.md`).
+records: **Note Summary Sidecars** (wire id `mc2`, `docs/MC2_SIDECAR_SPEC.md`) and **Device Roster
+Records** (wire id `mc3`, `docs/CLIENT_STATE_SPEC.md`). Human-facing terminology and the legacy
+wire-id mapping are defined in `docs/AGENT_TOOLING_SPEC.md` §2.1.
 Reference implementation used to generate vectors: nostr-tools 2.27.0 (@noble/curves, @noble/hashes, @noble/ciphers, @scure/base).
 
 ## 1. Goals
@@ -39,7 +40,7 @@ Only the outer event is ever sent to a relay. Three nested events:
 - kind: 30078 (NIP-78 app-specific data; we keep the NIP-78 shape for per-note d-tags even though the rumor is carried inside a gift wrap).
 - pubkey: identity pubkey (hex).
 - created_at: floor(op_ts / 1000) where op_ts is the winning timestamp (updated_at for put, deleted_at for delete).
-- tags: [["d", "note:<note-id>"], ["v", "mc1"]]  (d-tag is per note; v tag carries the schema/wire version).
+- tags: [["d", "note:<note-id>"], ["v", "mc1"]]  (Note Operation wire id `mc1`; d-tag is per note; v tag carries the schema/wire version).
 - content: compact UTF-8 JSON string of the operation object (section 4).
 - id: SHA-256 of the canonical NIP-01 serialization of the rumor (including pubkey). Not signed; NIP-59 rumors are unsigned and integrity comes from the seal/wrap encryption and MACs.
 
@@ -63,17 +64,17 @@ Only the outer event is ever sent to a relay. Three nested events:
 
 The wrap is signed and encrypted to the user's own identity key, so both devices sharing the same nsec can read it. All random values come from a CSPRNG. The only other event clients publish is the public NIP-65 relay-list metadata described in §6.2 (kind 10002, signed by the identity key, empty content, `r` tags only); it never carries note content.
 
-### 3.4 Inner version dispatch and mc3 client-state records
+### 3.4 Inner version dispatch: Note Operations, Note Summary Sidecars, Device Roster Records
 
 The rumor `v` tag selects the inner schema; all schemas share the same kind-30078 rumor, seal and gift wrap layers and strict payload validation (`d` tag = scope + id matching the payload):
 
-- `mc1`: note operation (§4), tags `[["d","note:<note-id>"],["v","mc1"]]`.
-- `mc2`: AI sidecar (`docs/MC2_SIDECAR_SPEC.md`), tags `[["d","meta:<note-id>"],["v","mc2"]]`, stored in `note_meta`.
-- `mc3`: per-device client-state record (`docs/CLIENT_STATE_SPEC.md`), tags exactly `[["d","client:<device-id>"],["v","mc3"]]`, stored in `client_states` (never in notes/ops/note_meta).
+- **Note Operation** (wire v-tag `mc1`): note operation (§4), tags `[["d","note:<note-id>"],["v","mc1"]]`.
+- **Note Summary Sidecar** (wire v-tag `mc2`, `docs/MC2_SIDECAR_SPEC.md`): tags `[["d","meta:<note-id>"],["v","mc2"]]`, stored in `note_meta`.
+- **Device Roster Record** (wire v-tag `mc3`, `docs/CLIENT_STATE_SPEC.md`): tags exactly `[["d","client:<device-id>"],["v","mc3"]]`, stored in `client_states` (never in notes/ops/note_meta).
 
-Ingest split after full wrap/seal decryption and authentication: a known schema that is invalid (bad payload, wrong d-tag for its version) is rejected and its wrap is marked processed; a decrypted, authenticated rumor with an unknown/missing `v` tag returns `.unsupported`, is not inserted into `processed_events`, reports no error, leaves notes/roster/sync status untouched, and is retried on the next sync. Because older shipped builds marked unknown wraps processed, first launch of this build runs a one-time idempotent repair migration (`client_state_rescan_v1` flag) that clears `processed_events` once (alongside `mc2_rescan_v1`), so previously skipped mc3/mc2 wraps can be ingested; note/sidecar/client-state application remains idempotent.
+Ingest split after full wrap/seal decryption and authentication: a known schema that is invalid (bad payload, wrong d-tag for its version) is rejected and its wrap is marked processed; a decrypted, authenticated rumor with an unknown/missing `v` tag returns `.unsupported`, is not inserted into `processed_events`, reports no error, leaves notes/roster/sync status untouched, and is retried on the next sync. Because older shipped builds marked unknown wraps processed, first launch of this build runs a one-time idempotent repair migration (`client_state_rescan_v1` flag) that clears `processed_events` once (alongside `mc2_rescan_v1`), so previously skipped Device Roster Record and Note Summary Sidecar wraps can be ingested; Note Operation / Note Summary Sidecar / Device Roster Record application remains idempotent.
 
-The device's own mc3 record is published only after a successful sync and per the cadence rules (first publish, build/capability change, own frontier advanced, or >24h heartbeat) defined in `docs/CLIENT_STATE_SPEC.md` §5. It is one more ordinary kind-1059 wrap in the outbox/publish path; its frontier counts applied operations only (mc2 sidecars are excluded). MC2 sidecar publication is gated by the computed mc3 readiness/caught-up gate, and the publish path re-checks and skips pending sidecar wraps while blocked.
+The device's own Device Roster Record (wire v-tag `mc3`) is published only after a successful sync and per the cadence rules (first publish, build/capability change, own frontier advanced, or >24h heartbeat) defined in `docs/CLIENT_STATE_SPEC.md` §5. It is one more ordinary kind-1059 wrap in the outbox/publish path; its frontier counts applied operations only (Note Summary Sidecars are excluded). Note Summary Sidecar publication is gated by the computed Device Roster Record readiness/caught-up gate, and the publish path re-checks and skips pending Note Summary Sidecar wraps while blocked.
 
 ## 4. Operation object (inner schema v1)
 
@@ -128,8 +129,8 @@ Transport is NIP-01 over WebSocket (JSON arrays).
 - Publish: ["EVENT", <wrap event>] to every configured write/outbox relay. Accept when a relay replies ["OK", <event id>, true, ""]. Treat ["OK", id, false, "duplicate: ..."] as success. Each pending wrap is attempted once per configured relay per sync; the same signed wrap (same wrap event id) is retried on the next sync for every relay that has not acknowledged it. A wrap is marked published once at least one relay acknowledged it; otherwise it stays pending in the outbox and is republished unchanged on the next sync. Clients report failed relays per relay in the sync status. This outbox-republish-on-next-sync behavior is the intended retry model: no timed in-sync retries are required (amended 2026-12-26 from the earlier 2-retry/1 s-backoff requirement).
 - Fetch: subscribe with ["REQ", <sub id>, {"kinds":[1059],"#p":[identity_pub],"limit":5000}] on every configured relay (read/inbox entries plus the device's own write entries, §6.2). Collect events until ["EOSE", <sub id>] or a per-relay timeout, then send ["CLOSE", <sub id>]. No since filter is used because outer created_at is randomized; dedupe is done locally by outer event id. A relay may return a bounded number of events (relay policy); the fetch limit is configurable client-side only if needed and defaults to no limit.
 - Local outbox events are recorded as already processed so echoed copies are ignored.
-- For each received wrap: verify event id and Schnorr signature against its pubkey (reject bad); skip if event id already in processed_events; check wrap tags == [["p", identity_pub]]; decrypt content with conversation key (identity_priv, wrap_pubkey); parse seal JSON; verify seal id, signature, kind == 13, tags == [], and seal.pubkey == identity_pub (NIP-59 authentication); decrypt seal content with conversation key (identity_priv, identity_pub); parse rumor and require rumor.pubkey == identity_pub; dispatch on the rumor `v` tag (§3.4): validate and apply mc1 operations (§4-5), mc2 sidecars (`docs/MC2_SIDECAR_SPEC.md`), or mc3 client-state records (`docs/CLIENT_STATE_SPEC.md`), then mark the wrap processed; known-invalid events are rejected and marked processed, while unknown/missing v-tags remain `.unsupported` and unprocessed. Any failure rejects only that event without affecting notes or other events.
-- Relay failures are per-relay (connect timeout 10 s, publish ack timeout 10 s, overall fetch timeout 20 s). A sync succeeds for fetching when at least one relay completed the fetch phase (`fetchOk`); this fresh-successful-sync condition is required for mc3 record publication and for the readiness gate. Status reports per-relay errors. Local reads/edits never depend on the network.
+- For each received wrap: verify event id and Schnorr signature against its pubkey (reject bad); skip if event id already in processed_events; check wrap tags == [["p", identity_pub]]; decrypt content with conversation key (identity_priv, wrap_pubkey); parse seal JSON; verify seal id, signature, kind == 13, tags == [], and seal.pubkey == identity_pub (NIP-59 authentication); decrypt seal content with conversation key (identity_priv, identity_pub); parse rumor and require rumor.pubkey == identity_pub; dispatch on the rumor `v` tag (§3.4): validate and apply Note Operations (wire id `mc1`, §4-5), Note Summary Sidecars (wire id `mc2`, `docs/MC2_SIDECAR_SPEC.md`), or Device Roster Records (wire id `mc3`, `docs/CLIENT_STATE_SPEC.md`), then mark the wrap processed; known-invalid events are rejected and marked processed, while unknown/missing v-tags remain `.unsupported` and unprocessed. Any failure rejects only that event without affecting notes or other events.
+- Relay failures are per-relay (connect timeout 10 s, publish ack timeout 10 s, overall fetch timeout 20 s). A sync succeeds for fetching when at least one relay completed the fetch phase (`fetchOk`); this fresh-successful-sync condition is required for Device Roster Record publication and for the readiness gate. Status reports per-relay errors. Local reads/edits never depend on the network.
 
 ### 6.1 Visible metadata
 
@@ -199,7 +200,7 @@ Deletion publishes a "delete" operation (a tombstone) through the same gift-wrap
 
 ## 10. Test vectors
 
-`shared/vectors/client_state_vectors.json` contains the mc3 client-state canonical JSON, invalid
+`shared/vectors/client_state_vectors.json` contains the Device Roster Record canonical JSON, invalid
 case list and merge-order vectors consumed by both Kotlin and Swift tests (see
 `docs/CLIENT_STATE_SPEC.md` §9).
 

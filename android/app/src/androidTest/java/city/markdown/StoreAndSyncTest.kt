@@ -3,6 +3,9 @@ package city.markdown
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import city.markdown.core.AndroidSQLiteStore
+import city.markdown.core.ClientBuildInfo
+import city.markdown.core.ClientFrontier
+import city.markdown.core.ClientState
 import city.markdown.core.GiftWrap
 import city.markdown.core.IngestOutcome
 import city.markdown.core.NostrEvent
@@ -182,7 +185,7 @@ class StoreAndSyncTest {
     }
 
     @Test
-    fun syncAgainstLocalRelayFromEmulator() = runBlocking {
+    fun syncAgainstLocalRelayFromEmulator(): Unit = runBlocking {
         // 10.0.2.2 is the host loopback from the Android emulator
         val url = "ws://10.0.2.2:7777"
         val client = RelayClient()
@@ -224,7 +227,7 @@ class StoreAndSyncTest {
 
 
     @Test
-    fun sqliteNoteMetaMigrationAndSidecarRoundtrip() = runBlocking {
+    fun sqliteNoteMetaMigrationAndSidecarRoundtrip(): Unit = runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val name = "mc2-migration-test.db"
         context.deleteDatabase(name)
@@ -269,4 +272,96 @@ class StoreAndSyncTest {
         store.close()
         context.deleteDatabase(name)
     }
+
+    @Test
+    fun mc3ReadinessGateRosterForgetAndPublishRevalidation(): Unit = runBlocking {
+        val identity = SyncEngine.newIdentity()
+        val now = 1_766_700_000_000L
+        val sA = store(); val sB = store()
+        val a = SyncEngine(sA, identity) { now }
+        val b = SyncEngine(sB, identity) { now }
+        val url = "wss://relay.example"
+        a.setRelays(listOf(url)); b.setRelays(listOf(url))
+        val events = ArrayList<String>()
+        val transport = object : city.markdown.core.RelayTransport {
+            override fun publish(eventJson: String, relayUrl: String, timeoutMs: Long): String {
+                val id = NostrEvent.parse(eventJson)?.id ?: "ok"
+                if (events.none { NostrEvent.parse(it)?.id == id }) events.add(eventJson)
+                return id
+            }
+            override fun fetch(filterJson: String, relayUrl: String, timeoutMs: Long): List<String> = events.toList()
+        }
+        // Fail closed before any fresh successful sync.
+        val initial = a.evaluateGate("mc2")
+        assertFalse(initial.allowed)
+        assertFalse(initial.freshSync)
+        var threw = false
+        try { a.setMetaSharing(true) } catch (e: IllegalArgumentException) { threw = true }
+        assertTrue("enabling mc2 must be blocked before a fresh sync", threw)
+
+        val note = a.createNote("Gate note", "body", listOf("gate"))
+        val sumA = a.sync(transport)
+        assertTrue(sumA.relays.any { it.fetchOk })
+        assertEquals(2, sumA.published) // note wrap + own mc3 client-state record
+        val gateA0 = a.evaluateGate("mc2")
+        assertTrue(gateA0.allowed)
+        assertTrue(gateA0.devices.any { it.isSelf && it.ready && it.caughtUp })
+        a.setMetaSharing(true)
+        assertEquals("first", a.publishSidecar(note.id, "first", listOf("one"), "model").summary)
+
+        // Device B learns A's note + mc3 record and publishes its own record.
+        val sumB = b.sync(transport)
+        assertTrue(sumB.appliedOps >= 1)
+        assertTrue(sumB.appliedClientStates >= 1)
+        assertEquals(1, sumB.published)
+        val gateB = b.evaluateGate("mc2")
+        assertTrue(gateB.allowed)
+        assertEquals(2, gateB.devices.size)
+        assertTrue(gateB.devices.all { it.ready && it.caughtUp })
+        // A learns B's record; both known devices are ready and caught up.
+        a.sync(transport)
+        val gateBoth = a.evaluateGate("mc2")
+        assertTrue(gateBoth.allowed)
+        assertEquals(setOf(a.deviceId, b.deviceId), gateBoth.devices.map { it.deviceId }.toSet())
+
+        // A known older device without the mc2 capability blocks the gate and publishing.
+        val oldId = "legacy-mac-device-1"
+        val oldRecord = ClientState(
+            device = oldId,
+            platform = ClientState.PLATFORM_MACOS,
+            build = ClientBuildInfo("0.9.0", 900, "0123456789abcdef0123456789abcdef01234567", "release"),
+            capabilities = listOf("client-state-1", "mc1"),
+            seq = 1,
+            updatedAt = now,
+            lastSyncedAt = now,
+            frontier = ClientFrontier.EMPTY,
+        )
+        assertTrue(a.mergeClientState(oldRecord, "legacy-rumor-1"))
+        val blocked = a.evaluateGate("mc2")
+        assertFalse(blocked.allowed)
+        assertEquals(1, blocked.blockers.size)
+        assertEquals(oldId, blocked.blockers[0].deviceId)
+        assertTrue(blocked.blockers[0].reasons.contains("old capability"))
+        assertFalse(blocked.devices.first { it.deviceId == oldId }.ready)
+        threw = false
+        try { a.publishSidecar(note.id, "second", listOf("two"), "model") } catch (e: IllegalArgumentException) { threw = true }
+        assertTrue("publishSidecar must re-check the gate and refuse while blocked", threw)
+        threw = false
+        try { a.setMetaSharing(true) } catch (e: IllegalArgumentException) { threw = true }
+        assertTrue("enabling mc2 must be refused while blocked", threw)
+
+        // Forget is local: record remains, gate opens and publishing works again.
+        a.forgetDevice(oldId)
+        assertNotNull(sA.clientStateFor(oldId))
+        val afterForget = a.evaluateGate("mc2")
+        assertTrue(afterForget.allowed)
+        assertTrue(afterForget.devices.first { it.deviceId == oldId }.forgotten)
+        a.setMetaSharing(true)
+        assertEquals("third", a.publishSidecar(note.id, "third", listOf("three"), "model").summary)
+        threw = false
+        try { a.forgetDevice(a.deviceId) } catch (e: IllegalArgumentException) { threw = true }
+        assertTrue("own device cannot be forgotten", threw)
+        sA.close(); sB.close()
+    }
 }
+

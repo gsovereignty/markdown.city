@@ -380,7 +380,7 @@ export class SyncEngine {
 
   async publishSidecar(noteId: string, summary: string, keywords: string[], model: string, generatedAt?: number): Promise<Sidecar> {
     if (!(await this.metaSharingEnabled())) {
-      throw new Error("Sharing AI summaries is off. Enable it in Settings only after all syncing devices are updated to a build that supports mc2.");
+      throw new Error("Sharing AI summaries is off. Enable it in Settings only after all syncing devices are updated to a build that supports Note Summary Sidecars.");
     }
     const note = await this.store.getNote(noteId);
     if (!note || note.deleted) throw new Error("note not found: " + noteId);

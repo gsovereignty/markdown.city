@@ -35,7 +35,7 @@ Implement the following remaining UX proposals from `evidence/ux-audit/ux-improv
 
 ## Guardrails
 - Do not regress B1–B18: keep the Save/Discard/Cancel guard, baseline dirty tracking, ViewModel retention, and open-note reconciliation (clean reload, dirty preserved, remote tombstone messaging) intact, including under any new periodic sync.
-- Do not change the mc1 wire format or encryption (`docs/SYNC_SPEC.md`); all published events remain NIP-44 v2 / NIP-59 gift wraps with zero plaintext leaks; outbox republish-on-next-sync model unchanged.
+- Do not change the Note Operation wire format (`mc1`) or encryption (`docs/SYNC_SPEC.md`); all published events remain NIP-44 v2 / NIP-59 gift wraps with zero plaintext leaks; outbox republish-on-next-sync model unchanged.
 - Keep the 10 default relays as-is; validation rules from decision 19 remain authoritative.
 - Keep local-first behavior: edits write SQLite immediately; sync stays off the UI thread and never blocks local edits.
 - Keep both platforms behaviorally consistent and update shared logic in core rather than UI-only where possible.

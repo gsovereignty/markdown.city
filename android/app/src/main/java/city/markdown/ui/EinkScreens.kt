@@ -860,7 +860,7 @@ fun EinkSettingsScreen(vm: AppViewModel) {
         val cancelForget = { pendingForget = null }
         EinkDialogScreen(
             title = "Forget device?",
-            message = "Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from the mc2 gate on this device.",
+            message = "Forget this device locally? Its record stays on relays and notes are not deleted; it is excluded from note summary sharing on this device.",
             onBack = cancelForget,
             actions = listOf(
                 EinkDialogAction(label = "Cancel", onClick = cancelForget, testTag = "eink-device-forget-cancel"),
@@ -1047,7 +1047,7 @@ fun EinkSettingsScreen(vm: AppViewModel) {
             Text("AI summaries & metadata", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Off by default. Enabling publishes encrypted AI summaries and keywords (mc2) for notes you generate them for. It requires a fresh successful sync and every known device ready for mc2 and caught up to the account frontier; blocked devices are listed below.",
+                "Off by default. Enabling publishes encrypted AI summaries and keywords (Note Summary Sidecars) for notes you generate them for. It requires a fresh successful sync and every known device ready for Note Summary Sidecars and caught up to the account frontier; blocked devices are listed below.",
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 fontWeight = FontWeight.Medium,
