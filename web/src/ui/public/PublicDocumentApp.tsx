@@ -6,7 +6,7 @@ import { fetchPublicDocument, type PublicDocumentTarget } from "../../core/publi
 import { fetchAuthorProfile, type AuthorProfile } from "../../core/public/authorProfile";
 import { fetchNip89Handlers, type Nip89Handler } from "../../core/public/nip89";
 import { APP_NAME } from "../../core/public/config";
-import { applyResolvedTheme, loadThemePref, resolveTheme } from "../theme";
+import { applyResolvedTheme, loadThemePref, resolveTheme, saveThemePref, type ThemePref } from "../theme";
 import { PublicDocumentView, type PublicViewState } from "./PublicDocumentView";
 
 type TargetResolution =
@@ -15,18 +15,16 @@ type TargetResolution =
 
 function resolveTarget(route: PublicRoute): TargetResolution {
   const pointer = decodeNip19Pointer(route.code);
-  if (!pointer) return { ok: false, message: "That document link isn't a valid NIP-19 address." };
+  const badLink = "Check that you copied the whole link, then try opening it again.";
+  const wrongKind = "This link points to a different kind of content, not a Markdown document.";
+  if (!pointer) return { ok: false, message: badLink };
   if (route.kind === "public-naddr") {
-    if (pointer.type !== "naddr") return { ok: false, message: "That link isn't a document address (naddr)." };
-    if (pointer.kind !== NIP23_KIND) {
-      return { ok: false, message: "That address is not a Markdown document (kind " + pointer.kind + ")." };
-    }
+    if (pointer.type !== "naddr") return { ok: false, message: badLink };
+    if (pointer.kind !== NIP23_KIND) return { ok: false, message: wrongKind };
     return { ok: true, target: { kind: "naddr", pointer } };
   }
-  if (pointer.type !== "nevent") return { ok: false, message: "That link isn't an event snapshot (nevent)." };
-  if (pointer.kind !== undefined && pointer.kind !== NIP23_KIND) {
-    return { ok: false, message: "That address is not a Markdown document (kind " + pointer.kind + ")." };
-  }
+  if (pointer.type !== "nevent") return { ok: false, message: badLink };
+  if (pointer.kind !== undefined && pointer.kind !== NIP23_KIND) return { ok: false, message: wrongKind };
   return { ok: true, target: { kind: "nevent", pointer } };
 }
 
@@ -47,11 +45,18 @@ export function PublicDocumentApp({ route }: { route: PublicRoute }) {
       return false;
     }
   });
-  const themePref = useMemo(() => loadThemePref(), []);
+  const [themePref, setThemePref] = useState<ThemePref>(() => loadThemePref());
+  const resolvedTheme = resolveTheme(themePref, systemDark);
 
   useEffect(() => {
-    applyResolvedTheme(resolveTheme(themePref, systemDark));
-  }, [themePref, systemDark]);
+    applyResolvedTheme(resolvedTheme);
+  }, [resolvedTheme]);
+
+  const onToggleTheme = useCallback(() => {
+    const next: ThemePref = resolvedTheme === "dark" ? "light" : "dark";
+    setThemePref(next);
+    saveThemePref(next);
+  }, [resolvedTheme]);
 
   useEffect(() => {
     let mq: MediaQueryList | null = null;
@@ -109,7 +114,7 @@ export function PublicDocumentApp({ route }: { route: PublicRoute }) {
         if (cancelled) return;
         setState({
           phase: "failure",
-          failure: { ok: false, code: "all-relays-failed", message: "Couldn't reach any relay." },
+          failure: { ok: false, code: "all-relays-failed", message: "We couldn't load this document. Check your connection and try again." },
         });
       });
     return () => {
@@ -170,6 +175,8 @@ export function PublicDocumentApp({ route }: { route: PublicRoute }) {
       handlers={handlers}
       handlersLoading={handlersLoading}
       profile={profile}
+      theme={resolvedTheme}
+      onToggleTheme={onToggleTheme}
     />
   );
 }

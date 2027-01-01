@@ -278,11 +278,11 @@ test("editor upload, metadata, Blossom mirroring, verified reader media and auth
     await expect(readerPage.locator(".public-document")).toBeVisible({ timeout: 25000 });
     await expect(readerPage.locator(".public-title")).toHaveText("Photo Note");
     await expect(readerPage.locator(".public-summary")).toHaveText("A photo story");
-    await expect(readerPage.locator(".public-language")).toContainText("en");
     await expect(readerPage.locator(".public-tags")).toContainText("#markdown");
     await expect(readerPage.locator(".public-display-name")).toHaveText("Photo Author");
-    await expect(readerPage.locator(".public-name-badge")).toHaveText("unverified profile");
-    await expect(readerPage.locator(".public-npub")).toHaveText(nip19.npubEncode(authorPubkey));
+    await expect(readerPage.locator(".public-byline")).not.toContainText("npub1");
+    await expect(readerPage.locator(".public-name-badge")).toHaveCount(0);
+    await expect(readerPage.locator(".public-verified-mark")).toHaveCount(0);
 
     const cover = readerPage.locator(".public-cover[data-blossom-state=\"loaded\"]");
     await expect(cover).toBeVisible({ timeout: 20000 });
@@ -294,7 +294,12 @@ test("editor upload, metadata, Blossom mirroring, verified reader media and auth
     await expect(readerPage.locator(".md-image-inert")).toContainText("tracker");
     expect(requestedUrls.some((url) => url.startsWith("https://evil.example"))).toBe(false);
 
-    // Interop tools: raw event JSON can be revealed with the same event id.
+    // About this document: profile state, language, public key, and interop tools.
+    await readerPage.locator(".public-colophon-summary").click();
+    await expect(readerPage.locator(".public-profile-status")).toContainText("self-declared");
+    await expect(readerPage.locator(".public-profile-status")).toContainText("not verified");
+    await expect(readerPage.locator(".public-language")).toContainText("en");
+    await expect(readerPage.locator(".public-npub")).toHaveText(nip19.npubEncode(authorPubkey));
     await readerPage.getByRole("button", { name: "Show raw event JSON" }).click();
     const raw = readerPage.locator(".public-raw-event[data-raw-event=\"true\"]");
     await expect(raw).toBeVisible();
@@ -613,7 +618,8 @@ test("unknown document offers NIP-89 handler links from relays and filters insec
   await expect(link).toHaveAttribute("target", "_blank");
   await expect(link).toHaveAttribute("rel", "noopener noreferrer");
   await expect(handlers.locator(".public-nip89-recommended")).toHaveText("recommended");
-  await expect(handlers).toContainText("These apps are external services suggested by Nostr users. Markdown City does not run them.");
+  await expect(handlers.getByRole("heading", { name: "Open in a Nostr app" })).toBeVisible();
+  await expect(handlers).toContainText("These apps are suggested by Nostr users. Markdown City doesn't run them.");
   await expect(handlers.getByRole("link", { name: "Open in Bad App" })).toHaveCount(0);
   await expect(handlers.getByRole("link")).toHaveCount(1);
 });

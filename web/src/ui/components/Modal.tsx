@@ -6,11 +6,12 @@ interface ModalProps {
   children: ReactNode;
   wide?: boolean;
   labelledBy?: string;
+  dialogClassName?: string;
 }
 
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export function Modal({ title, onClose, children, wide, labelledBy }: ModalProps) {
+export function Modal({ title, onClose, children, wide, labelledBy, dialogClassName }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
 
@@ -65,7 +66,7 @@ export function Modal({ title, onClose, children, wide, labelledBy }: ModalProps
       }}
     >
       <div
-        className={"modal" + (wide ? " modal-wide" : "")}
+        className={"modal" + (wide ? " modal-wide" : "") + (dialogClassName ? " " + dialogClassName : "")}
         role="dialog"
         aria-modal="true"
         aria-label={labelledBy ? undefined : title}

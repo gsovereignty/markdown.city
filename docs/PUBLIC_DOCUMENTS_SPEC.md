@@ -393,9 +393,11 @@ saves). Unsaved drafts remain blocked from publishing.
   are fetched, SHA-256/MIME/size verified, and displayed only through `blob:` object URLs;
   non-Blossom external images stay inert. NIP-89 handler templates must be HTTPS with a
   `<bech32>` placeholder and are only rendered as `target="_blank" rel="noopener noreferrer"`
-  links — never executed or framed. Author kind-0 names/NIP-05 are labeled unverified (only an
-  actual HTTPS `/.well-known/nostr.json` match is marked verified) and the npub always stays
-  visible.
+  links — never executed or framed. Author kind-0 display names are only marked verified when an
+  actual HTTPS `/.well-known/nostr.json` NIP-05 match succeeds; unverified names are labeled
+  self-declared (not verified) in the colophon and never show a check mark. The full npub, NIP-05
+  claim, event id, naddr, relays, and raw event JSON remain available in the collapsed
+  "About this document" colophon.
 - Publishing also reveals the public `kind 10063` media-server list, Blossom upload auth events
   (`kind 24242`, separate from the identity event signing key boundary), and any uploaded images
   to those servers.
@@ -422,23 +424,50 @@ route:
   `connect-src` and display via `blob:` object URLs; the E2E/dev build additionally allows
   loopback `ws://`/`http://` origins for the local relay and Blossom mock, and production never
   allows plaintext HTTP. Script/style/object/base/form directives remain strict;
-- the theme preference from `ui/theme.ts` (light/dark/system/e-ink) is applied read-only;
+- the theme preference from `ui/theme.ts` (light/dark/system/e-ink) is applied on load and the
+  masthead theme toggle writes an explicit light/dark choice back with `saveThemePref`; the
+  existing `markdown-city-theme` key remains the only `localStorage` entry used by the public
+  reader (no document or metadata caching);
 - `document.title` is `<title> · Markdown City` and the meta description is the summary (or
   title) on success; both are restored when the public root unmounts;
-- the footer states that loading the page connects to public relays and, when the article includes
-  Blossom images, to the image servers that hold them — those servers can see the reader's IP
-  address — that no identity is created, and nothing is signed, plus an `Open Markdown City` link
-  to `#/` that boots the normal private app.
+- the footer states only that loading the page connects to public relays and, when the article
+  includes Blossom images, to the image servers that hold them — those servers can see the
+  reader's IP address — that no identity is created, and nothing is signed;
+- routes back to the private app are the end-card `Start writing` link and the failure-panel
+  `Go to Markdown City` link (both `href="#/"`), which boot the normal private app exactly as
+  before; the masthead brand imprint (`Markdown City` with seal) is a non-link `<span>`;
+- the first screen is an editorial title plate (eyebrow `Published openly on Markdown City`, title,
+  optional summary, byline with a generated author initial or imprint mark, `by <display name>`
+  or `by an independent writer`, verified mark only for domain-verified profiles,
+  published/updated dates, reading time, tags, and `Share`); raw `npub`, `NIP-05`, language,
+  `naddr`, relays, event JSON, and `Refresh document` appear only inside the collapsed
+  "About this document" colophon, failure "Technical details", or the privacy footer;
+- a restrained closing card (`Published with Markdown City`, `Start writing`, and
+  `What is Markdown City?`) precedes the colophon; `What is this?` in the masthead and
+  `What is Markdown City?` on the end card open an in-page accessible dialog using the shared
+  modal focus trap/Escape/focus-restoration behavior (`Start writing` links to `#/`,
+  `Back to the document` closes it);
+- the `About this document` colophon is a native `<details>` element closed by default containing
+  every verification and export tool: author `npub` and verification status
+  (`Domain verified via <nip05> (NIP-05).` / `Display name is self-declared (not verified).` plus
+  an unverified NIP-05 claim / `No public profile was found for this author.`), language
+  (`Language: English (en)`), `naddr` and `nostr:` URI with Copy naddr/Copy nostr URI/Copy share
+  link, provenance ("Found on N of M relays", event id, relay list), Copy Markdown, Download .md,
+  Copy/Download/Show raw event JSON, and `Refresh document`.
 
 States (`web/src/ui/public/PublicDocumentApp.tsx`, `PublicDocumentView.tsx`):
 
 | State | Presentation |
 | --- | --- |
-| Loading | Spinner and "Looking for this document on relays…" |
-| Found | Title, summary, author display name when an unverified/verified kind-0 profile exists (badge `unverified profile` / `NIP-05 verified`; npub always visible), published/updated dates, language when present, tags, verified Blossom cover and body images (inert non-Blossom images), rendered body, interop tools (`naddr`, `nostr:naddr…` URI, share link, Copy Markdown, Download .md, Copy/Download/Show raw event JSON), provenance line ("Found on N of M relays · event `<id>`"), Refresh |
-| `not-found` | "Document not found", explanation, relays tried list, NIP-89 "Open in another app" HTTPS handler links when available, Retry, Open Markdown City |
-| `all-relays-failed` | "Couldn't reach any relay", explanation, relays tried list, Retry |
-| `invalid-target` | "That link isn't valid", explanation, Open Markdown City (no retry) |
+| Loading | Static article-shaped skeleton with `role="status"` label `Opening this document…` (no shimmer or animation) |
+| Found | Editorial title plate (eyebrow, title, optional summary, byline with display name or `an independent writer`, verified mark only for domain-verified profiles, published/updated dates, reading time, tags, Share), optional verified Blossom cover, rendered serif body, closing end card, collapsed `About this document` colophon with every verification/export tool and `Refresh document` (no raw npub/NIP-05/relay/naddr/Refresh in the first layer), and the privacy footer |
+| `not-found` | Heading `We couldn't find this document`, body `This link may be incomplete, or the writer may have removed the document.`, NIP-89 heading `Open in a Nostr app` with HTTPS handler links when available, `Try again`, `Go to Markdown City`, and collapsed `Technical details` (failure code + relays tried) |
+| `all-relays-failed` | Heading `We couldn't reach the servers`, body `The servers that hold this document didn't respond. Check your connection and try again.`, `Try again`, `Go to Markdown City`, collapsed `Technical details` |
+| `invalid-target` | Heading `This link doesn't open a document`, plain-language explanation (`Check that you copied the whole link, then try opening it again.` or the wrong-kind message), `Go to Markdown City` (no retry), collapsed `Technical details` |
+
+The reader implements public-scoped Paper (default light), Midnight Ink (dark), and e-ink token
+sets with editorial serif body typography; e-ink disables gradients, shadows, motion, and the
+reading-progress hairline while keeping visible text labels on controls.
 
 ## 8. Fetch pipeline
 
@@ -569,22 +598,33 @@ Test coverage:
   empty publish or stale re-import, remote adoption, thin remote union merge + republish, dirty
   local wins, invalid/caps) and NIP-65 thin-list protection (newer thinner remote list never drops
   local relays and is republished merged).
+- `web/tests/publicPresentation.test.ts`: reading-time calculation and boundaries, language
+  display labels with invalid/missing `Intl.DisplayNames` fallback, and author initials for
+  Unicode/punctuation/empty names.
 - `web/e2e/publicDoc.spec.ts` against the local relay and static server across Chromium, Firefox,
   and WebKit: clean-profile reader with zero workers, zero IndexedDB opens, no identity/lock
-  screen, safe links and inert non-Blossom images; Refresh/reload picks a newer event; not-found,
-  all-relays-failed, invalid-target, and wrong-kind failures; generic `naddr`/`nevent` views and
-  `#/` booting the private app; in-app publish (dirty guard, confirmation, identity-signed event
+  screen, safe links and inert non-Blossom images; collapsed/expanded colophon with `Refresh
+  document` picking a newer event on refresh/reload; plain-language not-found, all-relays-failed,
+  invalid-target, and wrong-kind failures with `Go to Markdown City` and technical details;
+  generic `naddr`/`nevent` views with independent-writer fallback and `#/` booting the private
+  app via `Start writing`; in-app publish (dirty guard, confirmation, identity-signed event
   verification, share link/naddr/event id, reader in a fresh context, republish bumping
   `created_at` while preserving `published_at` and the `naddr`); and relay lookup failure with
   Close/Try again.
 - `web/e2e/publicMedia.spec.ts` against the local relay, static server, and Blossom mocks: media
   settings validation and kind-10063 Sync lifecycle (including no empty publish/re-import);
-  editor upload → metadata → publish mirroring → fresh-reader verified image/cover/author profile
-  with non-Blossom inert and no tracker request; primary-server failure falling back to the
-  author's kind-10063 list; published-vs-local state, unchanged publish, invalid cover validation,
-  diff, and load-published-into-editor; relay gap retry resending the exact event and updating
-  relay hints; live progress and media gap retry with stable event id/naddr; NIP-89 handler
-  fallback filtering insecure templates.
+  editor upload → metadata → publish mirroring → fresh-reader verified image/cover and
+  colophon self-declared/unverified author profile with non-Blossom inert and no tracker request;
+  primary-server failure falling back to the author's kind-10063 list; published-vs-local state,
+  unchanged publish, invalid cover validation, diff, and load-published-into-editor; relay gap
+  retry resending the exact event and updating relay hints; live progress and media gap retry with
+  stable event id/naddr; NIP-89 handler fallback filtering insecure templates.
+- `web/e2e/publicReader.spec.ts`: first-screen contract and absent raw identifiers in the byline,
+  collapsed-by-default colophon disclosure and keyboard operation, info dialog open/Escape/focus
+  restoration and end-card CTA, theme toggle persistence through
+  `localStorage["markdown-city-theme"]`, Share/clipboard fallback and toast announcements, mobile
+  390px layout without horizontal overflow, stored e-ink rendering, and no external network
+  origins beyond local fixtures.
 - `macos/Tests/MarkdownCityCoreTests/PublicDocumentTests.swift`,
   `BlossomTests.swift`, and `PublicPublishParityTests.swift` (also run by the iOS
   `MarkdownCityTests` target): the shared deterministic vectors, sanitization, bounds,
@@ -597,8 +637,8 @@ Test coverage:
 - `android/app/src/test/java/city/markdown/core/` (`PublicDocumentTest.kt`, `BlossomTest.kt`,
   `PublicPublishExtrasTest.kt`, `PublicCompareTest.kt`, `MediaListSyncTest.kt`): the same core
   cases against a fake `RelayTransport` and mock Blossom HTTP (150 unit tests across 17 files).
-- `web/tests` currently has 13 files / 162 passing tests; Playwright has 7 spec files / 26 tests
-  per browser engine (78 total), all passing on Chromium, Firefox, and WebKit.
+- `web/tests` currently has 14 files / 171 passing tests; Playwright has 8 spec files / 29 tests
+  per browser engine (87 total), all passing on Chromium, Firefox, and WebKit.
 
 Acceptance gates: web `npm test`, `npm run typecheck`, `npm run build`, `npm run check:dist`,
 `npm run build:e2e`, and `npm run test:e2e` (all browsers); `cd macos && swift test` and

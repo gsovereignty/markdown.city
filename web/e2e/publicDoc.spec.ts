@@ -159,10 +159,16 @@ test("public page renders without identity, worker, or IndexedDB, with safe link
   await expect(page.locator(".public-title")).toHaveText("Public Welcome");
   await expect(page.locator(".public-summary")).toHaveText("A public test page.");
   const npub = nip19.npubEncode("466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27");
-  await expect(page.locator(".public-author")).toContainText("by");
-  await expect(page.locator(".public-npub")).toHaveText(npub);
+  await expect(page.locator(".public-author")).toContainText("by an independent writer");
+  await expect(page.locator(".public-byline")).not.toContainText("npub1");
   await expect(documentView.locator(".markdown-body h1")).toHaveText("Public Welcome");
   await expect(documentView.locator(".markdown-body")).toContainText("Hello from the relays.");
+  const colophon = page.locator(".public-colophon");
+  await expect(colophon).not.toHaveJSProperty("open", true);
+  await expect(colophon.locator(".public-colophon-body")).toBeHidden();
+  await colophon.locator(".public-colophon-summary").click();
+  await expect(colophon).toHaveJSProperty("open", true);
+  await expect(page.locator(".public-npub")).toHaveText(npub);
   await expect(page.locator(".public-provenance")).toContainText("Found on 1 of 1 relays");
   await expect(page).toHaveTitle("Public Welcome · Markdown City");
   const metaDescription = await page.locator('meta[name="description"]').getAttribute("content");
@@ -203,10 +209,13 @@ test("public page renders without identity, worker, or IndexedDB, with safe link
   expect(websockets.length).toBeGreaterThan(0);
   for (const url of websockets) expect(url.startsWith(relay.url)).toBe(true);
 
-  // The privacy note and open-app link are present in every public state.
+  // The privacy note stays visible below the article; the end card owns the route back to #/.
   await expect(page.locator(".public-footer")).toContainText("can see your IP address");
   await expect(page.locator(".public-footer")).toContainText("No identity is created and nothing is signed");
-  await expect(page.locator(".public-footer").getByRole("link", { name: "Open Markdown City" })).toBeVisible();
+  await expect(page.locator(".public-footer").getByRole("link")).toHaveCount(0);
+  const startWriting = page.locator(".public-endcard").getByRole("link", { name: "Start writing" });
+  await expect(startWriting).toBeVisible();
+  await expect(startWriting).toHaveAttribute("href", "#/");
 });
 
 test("a newer event replaces the page on Refresh and reload", async ({ page, staticServer, relay }) => {
@@ -223,6 +232,7 @@ test("a newer event replaces the page on Refresh and reload", async ({ page, sta
   await page.goto(publicUrl(staticServer.url, "#/a/" + naddr, relay));
   await expect(page.locator(".public-title")).toHaveText("Version One", { timeout: 20000 });
   await expect(page.locator(".public-document .markdown-body")).toContainText("First body.");
+  await page.locator(".public-colophon-summary").click();
   await expect(page.locator(".public-provenance")).toContainText("Found on 1 of 1 relays");
 
   const second = buildDocEvent({
@@ -235,7 +245,7 @@ test("a newer event replaces the page on Refresh and reload", async ({ page, sta
   await sendEventToRelay(relay.url, second);
   expect(storedDocuments(relay)).toHaveLength(2);
 
-  await page.getByRole("button", { name: "Refresh" }).click();
+  await page.getByRole("button", { name: "Refresh document" }).click();
   await expect(page.locator(".public-title")).toHaveText("Version Two");
   await expect(page.locator(".public-document .markdown-body")).toContainText("Second body.");
   await expect(page.locator(".public-document .markdown-body")).not.toContainText("First body.");
@@ -261,11 +271,19 @@ test("unknown document, unreachable relay, invalid targets, and wrong kinds show
   await page.goto(publicUrl(staticServer.url, "#/a/" + missingNaddr, relay));
   const missing = page.locator(".public-failure");
   await expect(missing).toHaveAttribute("data-failure-code", "not-found", { timeout: 20000 });
-  await expect(missing).toContainText("Document not found");
-  await expect(missing).toContainText("No public document with this address was found on the relays we tried.");
+  await expect(missing).toContainText("We couldn't find this document");
+  await expect(missing.locator(".public-failure-message")).toHaveText(
+    "This link may be incomplete, or the writer may have removed the document.",
+  );
+  await expect(missing.locator(".public-failure-details")).not.toHaveJSProperty("open", true);
+  await expect(missing.locator(".public-relay-list")).toBeHidden();
+  await missing.locator(".public-failure-details summary").click();
   await expect(missing.locator(".public-relay-list")).toContainText(relay.url);
-  await expect(missing.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(missing.getByRole("button", { name: "Try again" })).toBeVisible();
+  await expect(missing.getByRole("link", { name: "Go to Markdown City" })).toBeVisible();
+  await expect(missing).not.toContainText("NIP-19");
   await expect(page.locator(".sidebar")).toHaveCount(0);
+  await expect(page.locator(".public-footer")).toContainText("No identity is created and nothing is signed");
 
   // Relay override with an unreachable loopback port.
   const closedPort = await getFreePort();
@@ -279,23 +297,33 @@ test("unknown document, unreachable relay, invalid targets, and wrong kinds show
   await page.goto(downUrl);
   const down = page.locator(".public-failure");
   await expect(down).toHaveAttribute("data-failure-code", "all-relays-failed", { timeout: 25000 });
-  await expect(down).toContainText("Couldn't reach any relay");
-  await expect(down.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(down).toContainText("We couldn't reach the servers");
+  await expect(down.locator(".public-failure-message")).toHaveText(
+    "The servers that hold this document didn't respond. Check your connection and try again.",
+  );
+  await expect(down.getByRole("button", { name: "Try again" })).toBeVisible();
+  await expect(down.getByRole("link", { name: "Go to Markdown City" })).toBeVisible();
 
   // Malformed NIP-19 address.
   await page.goto(publicUrl(staticServer.url, "#/a/not-a-document-address", relay));
   const invalid = page.locator(".public-failure");
   await expect(invalid).toHaveAttribute("data-failure-code", "invalid-target", { timeout: 15000 });
-  await expect(invalid).toContainText("That link isn't valid");
-  await expect(invalid.getByRole("button", { name: "Retry" })).toHaveCount(0);
-  await expect(invalid.getByRole("link", { name: "Open Markdown City" })).toBeVisible();
+  await expect(invalid).toContainText("This link doesn't open a document");
+  await expect(invalid.locator(".public-failure-message")).toHaveText(
+    "Check that you copied the whole link, then try opening it again.",
+  );
+  await expect(invalid.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await expect(invalid.getByRole("link", { name: "Go to Markdown City" })).toBeVisible();
 
   // A valid naddr for another kind is refused as not a Markdown document.
   const wrongKind = nip19.naddrEncode({ identifier: "note", pubkey: "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27", kind: 1, relays: [relay.url] });
   await page.goto(publicUrl(staticServer.url, "#/a/" + wrongKind, relay));
   const wrong = page.locator(".public-failure");
   await expect(wrong).toHaveAttribute("data-failure-code", "invalid-target", { timeout: 15000 });
-  await expect(wrong).toContainText("not a Markdown document");
+  await expect(wrong).toContainText("This link doesn't open a document");
+  await expect(wrong.locator(".public-failure-message")).toHaveText(
+    "This link points to a different kind of content, not a Markdown document.",
+  );
 });
 
 test("generic naddr and nevent views render any author, and #/ boots the private app", async ({
@@ -319,16 +347,20 @@ test("generic naddr and nevent views render any author, and #/ boots the private
   await expect(page.locator(".public-document")).toBeVisible({ timeout: 20000 });
   await expect(page.locator(".public-title")).toHaveText("About the Author");
   await expect(page.locator(".public-document .markdown-body")).toContainText("Written by a different key.");
+  await expect(page.locator(".public-author")).toContainText("an independent writer");
+  await page.locator(".public-colophon-summary").click();
   await expect(page.locator(".public-npub")).toHaveText(authorNpub);
 
   const nevent = nip19.neventEncode({ id: event.id!, author: authorPubkey, kind: 30023, relays: [relay.url] });
   await page.goto(publicUrl(staticServer.url, "#/e/" + nevent, relay));
   await expect(page.locator(".public-title")).toHaveText("About the Author", { timeout: 20000 });
   await expect(page.locator(".public-document .markdown-body")).toContainText("Written by a different key.");
+  await expect(page.locator(".public-author")).toContainText("an independent writer");
+  await page.locator(".public-colophon-summary").click();
   await expect(page.locator(".public-npub")).toHaveText(authorNpub);
 
   // Opening #/ afterwards boots the normal private app and creates an identity.
-  await page.locator(".public-footer").getByRole("link", { name: "Open Markdown City" }).click();
+  await page.locator(".public-endcard").getByRole("link", { name: "Start writing" }).click();
   await expect(page.locator(".public-screen")).toHaveCount(0);
   await page.locator(".sidebar .brand").waitFor({ timeout: 20000 });
   await expect(page.locator(".sidebar .note-item", { hasText: "Welcome to Markdown City" })).toBeVisible({
@@ -416,6 +448,7 @@ test("in-app publish signs with the app identity, is readable, and republishing 
   await expect(readerPage.locator(".public-document")).toBeVisible({ timeout: 20000 });
   await expect(readerPage.locator(".public-title")).toHaveText("Launch Notes");
   await expect(readerPage.locator(".public-document .markdown-body")).toContainText("Hello");
+  await readerPage.locator(".public-colophon-summary").click();
   await expect(readerPage.locator(".public-npub")).toHaveText(npub);
   await expect(readerPage.locator(".public-provenance")).toContainText("Found on 1 of 1 relays");
   await expect(readerPage.locator(".sidebar")).toHaveCount(0);

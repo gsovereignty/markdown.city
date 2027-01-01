@@ -195,13 +195,13 @@ export async function fetchPublicDocument(
   const overrideRaw = (options.relayOverride ?? []).map((value) => value.trim()).filter((value) => value.length > 0);
   if (overrideRaw.length > 0) {
     if (overrideRaw.length > MAX_OVERRIDE_RELAYS) {
-      return failure("invalid-target", "At most 2 relay overrides are allowed.");
+      return failure("invalid-target", "Check that you copied the whole link, then try opening it again.");
     }
     const normalized: string[] = [];
     for (const raw of overrideRaw) {
       const url = normalizePublicRelayURL(raw);
       if (!url) {
-        return failure("invalid-target", "A relay override must be a secure public relay address or a loopback address for local testing.");
+        return failure("invalid-target", "Check that you copied the whole link, then try opening it again.");
       }
       if (!normalized.includes(url)) normalized.push(url);
     }
@@ -209,7 +209,7 @@ export async function fetchPublicDocument(
   } else {
     baseRelays = dedupe((options.baseRelays ?? DEFAULT_RELAYS).map((value) => value.trim()).filter((value) => value.length > 0));
   }
-  if (baseRelays.length === 0) return failure("invalid-target", "No relays are configured for public documents.");
+  if (baseRelays.length === 0) return failure("invalid-target", "This document can't be opened right now. Try again later.");
 
   let docFilter: Record<string, unknown>;
   let hintInput: readonly string[] = [];
@@ -219,20 +219,20 @@ export async function fetchPublicDocument(
   if (target.kind === "naddr") {
     const pointer = target.pointer;
     if (pointer.kind !== NIP23_KIND) {
-      return failure("invalid-target", "That address is not a Markdown document (kind " + pointer.kind + ").");
+      return failure("invalid-target", "This link points to a different kind of content, not a Markdown document.");
     }
-    if (!HEX64.test(pointer.pubkey)) return failure("invalid-target", "That document address isn't valid.");
+    if (!HEX64.test(pointer.pubkey)) return failure("invalid-target", "Check that you copied the whole link, then try opening it again.");
     if (utf8Encode(pointer.identifier).length > MAX_D_BYTES) {
-      return failure("invalid-target", "That document address isn't valid.");
+      return failure("invalid-target", "Check that you copied the whole link, then try opening it again.");
     }
     docFilter = { kinds: [NIP23_KIND], authors: [pointer.pubkey], "#d": [pointer.identifier] };
     hintInput = pointer.relays;
     expectedD = pointer.identifier;
   } else {
     const pointer = target.pointer;
-    if (!HEX64.test(pointer.id)) return failure("invalid-target", "That document address isn't valid.");
+    if (!HEX64.test(pointer.id)) return failure("invalid-target", "Check that you copied the whole link, then try opening it again.");
     if (pointer.kind !== undefined && pointer.kind !== NIP23_KIND) {
-      return failure("invalid-target", "That address is not a Markdown document (kind " + pointer.kind + ").");
+      return failure("invalid-target", "This link points to a different kind of content, not a Markdown document.");
     }
     docFilter = { ids: [pointer.id] };
     hintInput = pointer.relays;
@@ -278,7 +278,7 @@ export async function fetchPublicDocument(
   const relaysTried = dedupe(attempted);
   const anyRelayOk = outcomes.some((outcome) => outcome.ok);
   if (!anyRelayOk) {
-    return failure("all-relays-failed", "Couldn't reach any relay.", { relaysTried });
+    return failure("all-relays-failed", "The servers that hold this document didn't respond. Check your connection and try again.", { relaysTried });
   }
 
   const docs: PublicDocument[] = [];
@@ -288,7 +288,7 @@ export async function fetchPublicDocument(
   const winner = selectNewest(docs);
   if (winner) {
     const expectedMatch = expectedD === null || winner.d === expectedD;
-    if (!expectedMatch) return failure("not-found", "No public document with this address was found on the relays we tried.", { relaysTried });
+    if (!expectedMatch) return failure("not-found", "This link may be incomplete, or the writer may have removed the document.", { relaysTried });
     const relaysWithDoc = dedupe(
       outcomes.filter((outcome) => outcome.events.some((doc) => doc.eventId === winner.eventId)).map((outcome) => outcome.url),
     );
@@ -308,5 +308,5 @@ export async function fetchPublicDocument(
     };
   }
 
-  return failure("not-found", "No public document with this address was found on the relays we tried.", { relaysTried });
+  return failure("not-found", "This link may be incomplete, or the writer may have removed the document.", { relaysTried });
 }
