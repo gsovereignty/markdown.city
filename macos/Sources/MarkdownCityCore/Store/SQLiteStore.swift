@@ -24,6 +24,9 @@ public struct OutboxEntry: Equatable {
 public final class SQLiteStore {
     private var db: OpaquePointer?
     public let path: String
+    /// Guards the single sqlite3 connection. Recursive so nested public calls and transactions
+    /// (e.g. applyOperation -> recomputeNote -> getNote) work while SyncEngine runs off the main actor.
+    private let lock = NSRecursiveLock()
 
     public init(path: String) throws {
         self.path = path
@@ -126,6 +129,8 @@ public final class SQLiteStore {
 
     /// Runs `body` inside one BEGIN IMMEDIATE transaction, rolling back on any thrown error.
     public func withImmediateTransaction<T>(_ body: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
         try exec("BEGIN IMMEDIATE;")
         do {
             let result = try body()
@@ -138,6 +143,8 @@ public final class SQLiteStore {
     }
 
     public func exec(_ sql: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
             throw StoreError.sqlite(errMsg())
         }
@@ -170,6 +177,8 @@ public final class SQLiteStore {
     // MARK: settings
 
     public func getSetting(_ key: String) throws -> String? {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT value FROM settings WHERE key=?", [key])
         defer { finalize(s) }
         if sqlite3_step(s) == SQLITE_ROW { return columnText(s, 0) }
@@ -177,6 +186,8 @@ public final class SQLiteStore {
     }
 
     public func setSetting(_ key: String, _ value: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key, value])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
@@ -203,6 +214,8 @@ public final class SQLiteStore {
     }
 
     public func listNotes() throws -> [Note] {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT id,title,body,tags,created_at,updated_at,deleted,win_ts,win_rank,win_device,win_op_id FROM notes WHERE deleted=0 ORDER BY updated_at DESC, id ASC", [])
         defer { finalize(s) }
         var out: [Note] = []
@@ -211,6 +224,8 @@ public final class SQLiteStore {
     }
 
     public func listDeletedNotes() throws -> [Note] {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT id,title,body,tags,created_at,updated_at,deleted,win_ts,win_rank,win_device,win_op_id FROM notes WHERE deleted=1 ORDER BY updated_at DESC, id ASC", [])
         defer { finalize(s) }
         var out: [Note] = []
@@ -219,6 +234,8 @@ public final class SQLiteStore {
     }
 
     public func searchNotes(_ query: String) throws -> [Note] {
+        lock.lock()
+        defer { lock.unlock() }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return try listNotes() }
         let needle = q.lowercased()
@@ -252,6 +269,8 @@ public final class SQLiteStore {
     }
 
     public func getNote(_ id: String) throws -> Note? {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT id,title,body,tags,created_at,updated_at,deleted,win_ts,win_rank,win_device,win_op_id FROM notes WHERE id=?", [id])
         defer { finalize(s) }
         if sqlite3_step(s) == SQLITE_ROW { return rowToNote(s) }
@@ -259,6 +278,8 @@ public final class SQLiteStore {
     }
 
     public func opCount() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT COUNT(*) FROM ops", [])
         defer { finalize(s) }
         if sqlite3_step(s) == SQLITE_ROW { return Int(sqlite3_column_int64(s, 0)) }
@@ -266,10 +287,21 @@ public final class SQLiteStore {
     }
 
     public func outboxPendingCount() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT COUNT(*) FROM outbox WHERE published=0", [])
         defer { finalize(s) }
         if sqlite3_step(s) == SQLITE_ROW { return Int(sqlite3_column_int64(s, 0)) }
         return 0
+    }
+
+    /// True when a note has an unpublished (queued) local operation in the outbox.
+    public func hasPendingOutbox(noteId: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let s = try prepare("SELECT 1 FROM outbox WHERE note_id=? AND published=0 LIMIT 1", [noteId])
+        defer { finalize(s) }
+        return sqlite3_step(s) == SQLITE_ROW
     }
 
     // MARK: operations / conflict resolution
@@ -277,6 +309,8 @@ public final class SQLiteStore {
     /// Appends an operation (idempotent) and recomputes the note projection from the total order. Returns true if newly inserted.
     @discardableResult
     public func applyOperation(_ op: Operation, rumorId: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         try exec("BEGIN IMMEDIATE;")
         do {
             let inserted = try applyOperationLocked(op, rumorId: rumorId)
@@ -320,6 +354,8 @@ public final class SQLiteStore {
     }
 
     public func allOps(noteId: String) throws -> [Operation] {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT op_json FROM ops WHERE note_id=? ORDER BY ts ASC, rank ASC, device ASC, op_id ASC", [noteId])
         defer { finalize(s) }
         var out: [Operation] = []
@@ -328,6 +364,8 @@ public final class SQLiteStore {
     }
 
     public func maxOpTs(noteId: String) throws -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT COALESCE(MAX(ts), 0) FROM ops WHERE note_id=?", [noteId])
         defer { finalize(s) }
         if sqlite3_step(s) == SQLITE_ROW { return sqlite3_column_int64(s, 0) }
@@ -335,6 +373,8 @@ public final class SQLiteStore {
     }
 
     public func op(noteId: String, opId: String) throws -> Operation? {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT op_json FROM ops WHERE note_id=? AND op_id=?", [noteId, opId])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_ROW else { return nil }
@@ -344,12 +384,16 @@ public final class SQLiteStore {
     // MARK: outbox and processed events
 
     public func addOutbox(noteId: String, opId: String, wrapEventId: String, wrapJson: String, createdAt: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("INSERT OR IGNORE INTO outbox(note_id,op_id,wrap_event_id,wrap_json,published,created_at) VALUES(?,?,?,?,0,?)", [noteId, opId, wrapEventId, wrapJson, createdAt])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
     }
 
     public func pendingOutbox() throws -> [OutboxEntry] {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT seq,note_id,op_id,wrap_event_id,wrap_json,published,created_at FROM outbox WHERE published=0 ORDER BY seq ASC", [])
         defer { finalize(s) }
         var out: [OutboxEntry] = []
@@ -360,18 +404,24 @@ public final class SQLiteStore {
     }
 
     public func markPublished(wrapEventId: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("UPDATE outbox SET published=1 WHERE wrap_event_id=?", [wrapEventId])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
     }
 
     public func isProcessed(_ eventId: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT 1 FROM processed_events WHERE event_id=?", [eventId])
         defer { finalize(s) }
         return sqlite3_step(s) == SQLITE_ROW
     }
 
     public func markProcessed(_ eventId: String, at: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("INSERT OR IGNORE INTO processed_events(event_id,received_at) VALUES(?,?)", [eventId, at])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
@@ -379,6 +429,8 @@ public final class SQLiteStore {
 
     /// Atomically stores a locally created operation, its wrap outbox row, and marks the wrap event processed.
     public func storeLocalOperation(op: Operation, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard let wrapId = wrap.id else { throw StoreError.invalid("wrap without id") }
         try exec("BEGIN IMMEDIATE;")
         do {
@@ -397,6 +449,8 @@ public final class SQLiteStore {
     /// Appends a validated sidecar (idempotent). Returns true if newly inserted. Never touches notes/ops.
     @discardableResult
     public func applySidecar(_ sidecar: Sidecar, rumorId: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         let ins = try prepare("INSERT OR IGNORE INTO note_meta(note_id,op_id,rumor_id,content_hash,sidecar_json,generated_at,device) VALUES(?,?,?,?,?,?,?)", [sidecar.id, sidecar.opId, rumorId, sidecar.contentHash, sidecar.toJSONString(), sidecar.generatedAt, sidecar.device])
         defer { finalize(ins) }
         guard sqlite3_step(ins) == SQLITE_DONE else { throw StoreError.sqlite(errMsg()) }
@@ -405,6 +459,8 @@ public final class SQLiteStore {
 
     /// Deterministic LWW winner among stored sidecars matching a note's exact content revision.
     public func sidecar(for noteId: String, contentHash: String) throws -> Sidecar? {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT sidecar_json FROM note_meta WHERE note_id=? AND content_hash=? ORDER BY generated_at DESC, device DESC, op_id DESC LIMIT 1", [noteId, contentHash])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_ROW else { return nil }
@@ -413,11 +469,15 @@ public final class SQLiteStore {
 
     /// Sidecar displayed for the current stored note revision (§4.2): none when absent/tombstoned.
     public func displaySidecar(noteId: String) throws -> Sidecar? {
+        lock.lock()
+        defer { lock.unlock() }
         guard let note = try getNote(noteId), !note.deleted else { return nil }
         return try sidecar(for: noteId, contentHash: Sidecar.contentHash(for: note))
     }
 
     public func allSidecars(noteId: String) throws -> [Sidecar] {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT sidecar_json FROM note_meta WHERE note_id=? ORDER BY generated_at ASC, device ASC, op_id ASC", [noteId])
         defer { finalize(s) }
         var out: [Sidecar] = []
@@ -426,6 +486,8 @@ public final class SQLiteStore {
     }
 
     public func sidecarCount() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT COUNT(*) FROM note_meta", [])
         defer { finalize(s) }
         if sqlite3_step(s) == SQLITE_ROW { return Int(sqlite3_column_int64(s, 0)) }
@@ -433,6 +495,8 @@ public final class SQLiteStore {
     }
 
     public func latestSidecarGeneratedAt(noteId: String, contentHash: String) throws -> Int64? {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT MAX(generated_at) FROM note_meta WHERE note_id=? AND content_hash=?", [noteId, contentHash])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_ROW, sqlite3_column_type(s, 0) != SQLITE_NULL else { return nil }
@@ -441,6 +505,8 @@ public final class SQLiteStore {
 
     /// Clears the processed-wrap ledger (mc2 rescan / forward-compat repair). Safe: apply is idempotent.
     public func clearProcessedEvents() throws {
+        lock.lock()
+        defer { lock.unlock() }
         try exec("DELETE FROM processed_events;")
     }
 
@@ -448,6 +514,8 @@ public final class SQLiteStore {
 
     @discardableResult
     public func applyClientState(_ state: ClientState, rumorId: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         try exec("BEGIN IMMEDIATE;")
         do {
             let changed = try applyClientStateLocked(state, rumorId: rumorId, receivedAt: Int64(Date().timeIntervalSince1970 * 1000))
@@ -486,6 +554,8 @@ public final class SQLiteStore {
     }
 
     public func clientState(forDevice deviceId: String) throws -> ClientState? {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT state_json FROM client_states WHERE device_id=?", [deviceId])
         defer { finalize(s) }
         guard sqlite3_step(s) == SQLITE_ROW else { return nil }
@@ -493,6 +563,8 @@ public final class SQLiteStore {
     }
 
     public func listClientStates() throws -> [ClientState] {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT state_json FROM client_states ORDER BY device_id ASC", [])
         defer { finalize(s) }
         var out: [ClientState] = []
@@ -503,6 +575,8 @@ public final class SQLiteStore {
     }
 
     public func frontierOps() throws -> [String: FrontierEntry] {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT device, COUNT(*) FROM ops GROUP BY device", [])
         var devices: [(String, Int64)] = []
         while sqlite3_step(s) == SQLITE_ROW {
@@ -521,6 +595,8 @@ public final class SQLiteStore {
     }
 
     public func sidecarOpExists(noteId: String, opId: String) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         let s = try prepare("SELECT 1 FROM note_meta WHERE note_id=? AND op_id=?", [noteId, opId])
         defer { finalize(s) }
         return sqlite3_step(s) == SQLITE_ROW
@@ -528,6 +604,8 @@ public final class SQLiteStore {
 
     /// Atomically stores own client-state record, its wrap outbox row, and marks the wrap processed.
     public func storeLocalClientState(_ state: ClientState, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard let wrapId = wrap.id else { throw StoreError.invalid("wrap without id") }
         try exec("BEGIN IMMEDIATE;")
         do {
@@ -543,6 +621,8 @@ public final class SQLiteStore {
 
     /// Atomically stores a locally generated sidecar, its wrap outbox row, and marks the wrap processed.
     public func storeLocalSidecar(sidecar: Sidecar, rumorId: String, wrap: NostrEvent, wrapJson: String, now: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard let wrapId = wrap.id else { throw StoreError.invalid("wrap without id") }
         try exec("BEGIN IMMEDIATE;")
         do {

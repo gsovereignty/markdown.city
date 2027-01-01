@@ -87,6 +87,7 @@ struct SettingsView: View {
                     relaysCard
                     mediaCard
                     metaCard
+                    editorCard
                     devicesCard
                     if !model.settingsMessage.isEmpty {
                         Text(model.settingsMessage)
@@ -369,6 +370,31 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
+        .background(Color(uiColor: .secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var editorCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Editing & sync")
+                .font(.headline)
+            Toggle("Open notes in Edit mode", isOn: Binding(
+                get: { model.openNotesInEditMode },
+                set: { model.setOpenNotesInEditMode($0) }
+            ))
+            .accessibilityIdentifier("open-in-edit-toggle")
+            Toggle("Sync when closing edited note", isOn: Binding(
+                get: { model.autoSyncOnClose },
+                set: { model.setAutoSyncOnClose($0) }
+            ))
+            .accessibilityIdentifier("auto-sync-close-toggle")
+            Text("Off: existing notes open in Reading mode; new notes always open in Edit. Sync runs in the foreground only — when you close an edited note or press Sync; there is no background timer.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }

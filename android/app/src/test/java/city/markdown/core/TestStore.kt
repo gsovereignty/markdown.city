@@ -37,6 +37,7 @@ class TestStore : NoteStore {
     override fun getNote(id: String): Note? = notes[id]
     override fun opCount(): Int = ops.size
     override fun outboxPendingCount(): Int = outbox.count { !it.published }
+    override fun hasPendingOutbox(noteId: String): Boolean = outbox.any { it.noteId == noteId && !it.published }
 
     override fun applyOperation(op: Operation, rumorId: String): Boolean {
         val key = op.id + "|" + op.opId

@@ -86,6 +86,10 @@ import kotlinx.coroutines.CoroutineScope
 fun EinkListScreen(vm: AppViewModel, scope: CoroutineScope) {
     var menuOpen by remember { mutableStateOf(false) }
     var showSyncDetails by remember { mutableStateOf(false) }
+    if (vm.showQuickTodo) {
+        EinkQuickTodoDialog(vm)
+        return
+    }
     if (showSyncDetails) {
         EinkSyncDetailsScreen(vm, scope, onBack = { showSyncDetails = false })
         return
@@ -99,12 +103,54 @@ fun EinkListScreen(vm: AppViewModel, scope: CoroutineScope) {
         )
         return
     }
-    EinkListMain(vm, onMenu = { menuOpen = true })
+    EinkListMain(vm, scope, onMenu = { menuOpen = true })
+}
+
+/** Static high-contrast quick-append todo dialog (MC-7); no animation. */
+@Composable
+private fun EinkQuickTodoDialog(vm: AppViewModel) {
+    EinkDialogScreen(
+        title = "Add todo",
+        message = "Appends \"- [ ] text\" to your newest todo note, or creates one if none exists.",
+        onBack = { vm.cancelQuickTodo() },
+        actions = listOf(
+            EinkDialogAction(label = "Cancel", onClick = { vm.cancelQuickTodo() }, testTag = "todo-quick-add-cancel"),
+            EinkDialogAction(
+                label = "Add",
+                onClick = { vm.submitQuickTodo() },
+                primary = true,
+                enabled = vm.quickTodoText.isNotBlank(),
+                testTag = "todo-quick-add-confirm",
+            ),
+        ),
+        extraContent = {
+            EinkTextField(
+                value = vm.quickTodoText,
+                onValueChange = { vm.quickTodoText = it },
+                label = "Todo",
+                placeholder = "What to do?",
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                modifierForField = Modifier.testTag("todo-quick-add-field"),
+            )
+            if (vm.quickTodoError.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    vm.quickTodoError,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black,
+                    modifier = Modifier.testTag("todo-quick-add-error"),
+                )
+            }
+        },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
+private fun EinkListMain(vm: AppViewModel, scope: CoroutineScope, onMenu: () -> Unit) {
     var searchFocused by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     val keyHandle = remember { EinkPageKeyHandle() }
@@ -150,6 +196,15 @@ private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
                 placeholder = "Search notes",
                 singleLine = true,
             )
+            if (vm.searchText.isNotEmpty()) {
+                EinkButton(
+                    text = "Clear",
+                    onClick = { vm.clearSearch() },
+                    modifier = Modifier
+                        .testTag("search-clear")
+                        .semantics { contentDescription = "Clear search" },
+                )
+            }
         }
         HorizontalDivider(color = Color.Black, thickness = 2.dp)
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -208,6 +263,13 @@ private fun EinkListMain(vm: AppViewModel, onMenu: () -> Unit) {
                         horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        EinkButton(
+                            text = if (vm.syncing) "Syncing…" else "Sync",
+                            onClick = { vm.syncNow(scope) },
+                            enabled = !vm.syncing,
+                            modifier = Modifier.testTag("list-sync"),
+                        )
+                        Spacer(Modifier.width(8.dp))
                         EinkButton(
                             text = if (vm.showDeletedNotes) "Notes" else "Deleted",
                             onClick = {
@@ -464,6 +526,15 @@ private fun EinkMenuScreen(
             )
             Spacer(Modifier.height(8.dp))
             EinkButton(
+                text = "Add todo",
+                onClick = {
+                    onClose()
+                    vm.presentQuickTodo()
+                },
+                modifier = Modifier.fillMaxWidth().testTag("menu-add-todo"),
+            )
+            Spacer(Modifier.height(8.dp))
+            EinkButton(
                 text = "Settings",
                 onClick = {
                     onClose()
@@ -622,6 +693,14 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
     var confirmDelete by remember { mutableStateOf(false) }
     var showDisplayPanel by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    // E-ink stays pure black/white: no code background fill, markers/checkboxes in black.
+    val bodyTransformation = remember {
+        MarkdownSourceVisualTransformation(
+            markerColor = Color.Black,
+            checkboxColor = Color.Black,
+            codeBackground = null,
+        )
+    }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             val picked = readPickedImageBytes(context, uri) { message -> vm.statusMessage = message }
@@ -749,10 +828,11 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
                 },
                 actions = {
                     EinkButton(
-                        text = "Save",
-                        onClick = { vm.saveDraft() },
-                        primary = true,
-                        modifier = Modifier.testTag("editor-save"),
+                        text = vm.saveButtonTitle,
+                        onClick = { if (vm.isDirty) vm.saveDraft() },
+                        enabled = vm.isDirty && vm.selectedId != null,
+                        primary = vm.isDirty,
+                        modifier = Modifier.testTag("save-button"),
                     )
                     EinkButton(
                         text = "Reading",
@@ -820,12 +900,28 @@ fun EinkEditorScreen(vm: AppViewModel, scope: CoroutineScope) {
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium,
                         ),
+                        visualTransformation = bodyTransformation,
                         cursorBrush = SolidColor(Color.Black),
                     )
                 }
             }
             HorizontalDivider(color = Color.Black, thickness = 1.dp)
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                val saveLabel = vm.saveStateLabel
+                if (vm.selectedId != null && saveLabel.isNotEmpty()) {
+                    Text(
+                        saveLabel,
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.Black,
+                        modifier = Modifier
+                            .border(1.dp, Color.Black, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .testTag("save-state-label"),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
                 Text(
                     vm.statusMessage,
                     fontSize = 14.sp,
@@ -1190,6 +1286,10 @@ fun EinkSettingsScreen(vm: AppViewModel) {
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = Color.Black, thickness = 1.dp)
             Spacer(Modifier.height(16.dp))
+            EinkEditingSyncSection(vm)
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = Color.Black, thickness = 1.dp)
+            Spacer(Modifier.height(16.dp))
             Text("Sync Identity (shared between devices)", fontWeight = FontWeight.Bold, fontSize = 18.sp, lineHeight = 24.sp, color = Color.Black)
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1451,6 +1551,52 @@ private fun EinkDeviceRow(entry: DeviceRosterEntry, onForget: (String) -> Unit) 
             lineHeight = 20.sp,
             fontWeight = if (entry.blocked) FontWeight.Bold else FontWeight.Medium,
             color = Color.Black,
+        )
+    }
+}
+
+/** Static high-contrast editing/sync preferences (MC-2/MC-6): default Edit mode and close-triggered foreground sync. */
+@Composable
+private fun EinkEditingSyncSection(vm: AppViewModel) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .border(2.dp, Color.Black, RoundedCornerShape(6.dp))
+            .padding(12.dp)
+            .testTag("editing-sync-settings")
+    ) {
+        Text("Editing & sync", fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+        Spacer(Modifier.height(6.dp))
+        Text("Open notes in Edit mode", fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+        Text(
+            "New and existing notes open in Edit mode by default. Reading-first users can turn this off to open notes in Reading mode first; the Edit/Reading picker still works either way.",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+        )
+        Spacer(Modifier.height(6.dp))
+        EinkButton(
+            text = if (vm.openNotesInEditMode) "Open notes in Edit mode: On" else "Open notes in Edit mode: Off",
+            onClick = { vm.setOpenNotesInEditMode(!vm.openNotesInEditMode) },
+            primary = vm.openNotesInEditMode,
+            modifier = Modifier.fillMaxWidth().testTag("open-notes-in-edit-toggle"),
+        )
+        Spacer(Modifier.height(12.dp))
+        Text("Sync when closing edited note", fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+        Text(
+            "Runs a foreground sync when you leave a note you changed in this session (save or new note). There is no background timer; unedited notes and discarded edits do not trigger sync. Turn off for manual-only sync.",
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.Black,
+        )
+        Spacer(Modifier.height(6.dp))
+        EinkButton(
+            text = if (vm.autoSyncOnClose) "Sync on close: On" else "Sync on close: Off",
+            onClick = { vm.setAutoSyncOnClose(!vm.autoSyncOnClose) },
+            primary = vm.autoSyncOnClose,
+            modifier = Modifier.fillMaxWidth().testTag("auto-sync-on-close-toggle"),
         )
     }
 }

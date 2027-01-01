@@ -8,8 +8,11 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -19,6 +22,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,11 +38,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -49,6 +58,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -70,12 +80,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
@@ -834,10 +847,38 @@ fun UpdateDialog(vm: AppViewModel) {
     )
 }
 
+/** Rotating refresh glyph for sync progress on standard surfaces (MC-4). E-ink screens never
+ *  use this composable; they show a static "Syncing…" disabled state instead (e-ink rule R16). */
+@Composable
+fun RotatingSyncIcon(
+    syncing: Boolean,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    val rotation = if (syncing) {
+        val transition = rememberInfiniteTransition(label = "sync-spin")
+        val angle by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(durationMillis = 900, easing = LinearEasing)),
+            label = "sync-rotation",
+        )
+        angle
+    } else 0f
+    Icon(
+        Icons.Filled.Refresh,
+        contentDescription = contentDescription,
+        tint = tint,
+        modifier = modifier.graphicsLayer { rotationZ = rotation },
+    )
+}
+
 @Composable
 fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
     var showSyncDetails by remember { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val listState = rememberLazyListState()
     BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -879,6 +920,12 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                     NavigationDrawerItem(
                         label = { Text(if (vm.syncing) "Syncing…" else "Sync") },
                         selected = false,
+                        icon = {
+                            RotatingSyncIcon(
+                                syncing = vm.syncing,
+                                contentDescription = null,
+                            )
+                        },
                         onClick = {
                             if (!vm.syncing) {
                                 scope.launch { drawerState.close() }
@@ -886,6 +933,16 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                             }
                         },
                         modifier = Modifier.testTag("menu-sync").alpha(if (vm.syncing) 0.5f else 1f),
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Add todo") },
+                        selected = false,
+                        icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            vm.presentQuickTodo()
+                        },
+                        modifier = Modifier.testTag("menu-add-todo"),
                     )
                     NavigationDrawerItem(
                         label = { Text(if (vm.showDeletedNotes) "Notes" else "Deleted notes") },
@@ -910,18 +967,19 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
             }
         },
     ) {
-        val syncRotation = if (vm.syncing) {
-            val transition = rememberInfiniteTransition(label = "sync-spin")
-            val angle by transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 360f,
-                animationSpec = infiniteRepeatable(tween(durationMillis = 900, easing = LinearEasing)),
-                label = "sync-rotation",
-            )
-            angle
-        } else 0f
+        LaunchedEffect(vm.searchResetTick, vm.notes) {
+            if (vm.notes.isNotEmpty()) {
+                listState.scrollToItem(0)
+            }
+        }
         Scaffold { padding ->
-            Column(Modifier.fillMaxSize().padding(padding)) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .consumeWindowInsets(padding)
+                    .imePadding()
+            ) {
                 Surface(color = MaterialTheme.colorScheme.surface) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -940,16 +998,27 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                             modifier = Modifier.weight(1f).testTag("search-field"),
                             placeholder = { Text("Search notes") },
                             singleLine = true,
+                            trailingIcon = if (vm.searchText.isNotEmpty()) {
+                                {
+                                    IconButton(
+                                        onClick = { vm.clearSearch() },
+                                        modifier = Modifier.testTag("search-clear"),
+                                    ) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                                    }
+                                }
+                            } else {
+                                null
+                            },
                         )
                         IconButton(
                             onClick = { vm.syncNow(scope) },
                             enabled = !vm.syncing,
                             modifier = Modifier.testTag("toolbar-sync").alpha(if (vm.syncing) 0.5f else 1f),
                         ) {
-                            Icon(
-                                Icons.Filled.Refresh,
+                            RotatingSyncIcon(
+                                syncing = vm.syncing,
                                 contentDescription = if (vm.syncing) "Syncing" else "Sync",
-                                modifier = Modifier.graphicsLayer { rotationZ = syncRotation },
                             )
                         }
                         FilledIconButton(
@@ -981,7 +1050,11 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                         Text(if (vm.searchText.isBlank()) "No notes yet. Tap + to create one." else "No notes match your search.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else {
-                    LazyColumn(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize().padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         items(vm.notes, key = { it.id }) { note -> NoteCard(note, onClick = { vm.requestOpenNote(note.id) }) }
                     }
                 }
@@ -991,6 +1064,59 @@ fun ListScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
     if (showSyncDetails) {
         SyncDetailsDialog(vm, scope) { showSyncDetails = false }
     }
+    if (vm.showQuickTodo) {
+        QuickTodoDialog(vm)
+    }
+}
+
+/** Quick-append todo dialog reachable from the list without opening the todo note (MC-7). */
+@Composable
+private fun QuickTodoDialog(vm: AppViewModel) {
+    AlertDialog(
+        onDismissRequest = { vm.cancelQuickTodo() },
+        modifier = Modifier.testTag("todo-quick-add-dialog"),
+        title = { Text("Add todo") },
+        text = {
+            Column {
+                Text(
+                    "Appends \"- [ ] text\" to your newest todo note, or creates one if none exists.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = vm.quickTodoText,
+                    onValueChange = { vm.quickTodoText = it },
+                    label = { Text("Todo") },
+                    placeholder = { Text("What to do?") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("todo-quick-add-field"),
+                )
+                if (vm.quickTodoError.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        vm.quickTodoError,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("todo-quick-add-error"),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { vm.submitQuickTodo() },
+                enabled = vm.quickTodoText.isNotBlank(),
+                modifier = Modifier.testTag("todo-quick-add-confirm"),
+            ) { Text("Add") }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = { vm.cancelQuickTodo() },
+                modifier = Modifier.testTag("todo-quick-add-cancel"),
+            ) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable
@@ -1123,13 +1249,36 @@ fun NoteCard(note: Note, onClick: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
     var confirmDelete by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var bodyField by remember { mutableStateOf(TextFieldValue(vm.draftBody, TextRange(vm.draftBody.length))) }
     var pickCursor by remember { mutableStateOf<Int?>(null) }
+    val density = LocalDensity.current
+    val tagsRequester = remember { BringIntoViewRequester() }
+    val bodyRequester = remember { BringIntoViewRequester() }
+    var focusedField by remember { mutableStateOf<String?>(null) }
+    // Read the IME inset so the focused field is brought into view again after the keyboard opens.
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    LaunchedEffect(focusedField, imeBottom) {
+        val field = focusedField ?: return@LaunchedEffect
+        withFrameNanos { }
+        val requester = if (field == "tags") tagsRequester else bodyRequester
+        runCatching { requester.bringIntoView() }
+    }
+    val einkMode = LocalEinkMode.current
+    val markerColor = if (einkMode) Color.Black else MaterialTheme.colorScheme.onSurfaceVariant
+    val checkboxColor = if (einkMode) Color.Black else MaterialTheme.colorScheme.primary
+    val codeBackground: Color? = if (einkMode) null else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    val bodyTransformation = remember(einkMode, markerColor, checkboxColor, codeBackground) {
+        MarkdownSourceVisualTransformation(
+            markerColor = markerColor,
+            checkboxColor = checkboxColor,
+            codeBackground = codeBackground,
+        )
+    }
     LaunchedEffect(vm.selectedId) {
         bodyField = TextFieldValue(vm.draftBody, TextRange(vm.draftBody.length))
     }
@@ -1160,15 +1309,34 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                     TextButton(onClick = { vm.readingMode = !vm.readingMode }) {
                         Text(if (vm.readingMode) "Edit" else "Reading", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
-                    TextButton(onClick = { vm.saveDraft() }) {
-                        Text("Save", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                    TextButton(
+                        onClick = { if (vm.isDirty) vm.saveDraft() },
+                        enabled = vm.isDirty && vm.selectedId != null,
+                        modifier = Modifier.testTag("save-button"),
+                    ) {
+                        Text(
+                            vm.saveButtonTitle,
+                            color = if (vm.isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
                     }
                     TextButton(
                         onClick = { vm.syncNow(scope) },
                         enabled = !vm.syncing,
                         modifier = Modifier.testTag("editor-sync"),
                     ) {
-                        Text(if (vm.syncing) "Syncing…" else "Sync", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                        if (vm.syncing) {
+                            RotatingSyncIcon(
+                                syncing = true,
+                                contentDescription = null,
+                                modifier = Modifier.width(16.dp).height(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Syncing…", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                        } else {
+                            Text("Sync", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                        }
                     }
                     TextButton(onClick = { confirmDelete = true }) {
                         Text("Delete", color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
@@ -1177,7 +1345,14 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
             )
         }
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).padding(12.dp)) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
+                .padding(12.dp)
+        ) {
             if (vm.readingMode) {
                 Surface(
                     modifier = Modifier.fillMaxWidth().weight(1f).testTag("markdown-reading"),
@@ -1228,7 +1403,14 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                     onValueChange = { vm.draftTags = it },
                     label = { Text("Tags (comma separated)") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("tags-field"),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bringIntoViewRequester(tagsRequester)
+                        .onFocusChanged {
+                            if (it.isFocused) focusedField = "tags"
+                            else if (focusedField == "tags") focusedField = null
+                        }
+                        .testTag("tags-field"),
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -1238,8 +1420,17 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                         vm.draftBody = it.text
                     },
                     label = { Text("Markdown body") },
-                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("body-field"),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .bringIntoViewRequester(bodyRequester)
+                        .onFocusChanged {
+                            if (it.isFocused) focusedField = "body"
+                            else if (focusedField == "body") focusedField = null
+                        }
+                        .testTag("body-field"),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, fontSize = 14.sp),
+                    visualTransformation = bodyTransformation,
                 )
                 if (vm.effectiveMediaServers.isEmpty()) {
                     Spacer(Modifier.height(4.dp))
@@ -1252,6 +1443,23 @@ fun EditorScreen(vm: AppViewModel, scope: kotlinx.coroutines.CoroutineScope) {
                 }
             }
             Spacer(Modifier.height(6.dp))
+            val saveLabel = vm.saveStateLabel
+            if (vm.selectedId != null && saveLabel.isNotEmpty()) {
+                val dirty = vm.isDirty
+                Surface(
+                    color = if (dirty) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(4.dp),
+                ) {
+                    Text(
+                        saveLabel,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (dirty) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp).testTag("save-state-label"),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+            }
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1755,6 +1963,49 @@ fun MediaServersSection(vm: AppViewModel) {
     }
 }
 
+/** Local editing/sync preferences (MC-2/MC-6): default Edit mode and close-triggered foreground sync. */
+@Composable
+private fun EditingSyncSectionStandard(vm: AppViewModel) {
+    Column(Modifier.fillMaxWidth().testTag("editing-sync-settings")) {
+        Text("Editing & sync", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Open notes in Edit mode", fontSize = 14.sp)
+                Text(
+                    "New and existing notes open in Edit mode by default. Reading-first users can turn this off to open notes in Reading mode first; the Edit/Reading picker still works either way.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = vm.openNotesInEditMode,
+                onCheckedChange = { vm.setOpenNotesInEditMode(it) },
+                modifier = Modifier.testTag("open-notes-in-edit-toggle"),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Sync when closing edited note", fontSize = 14.sp)
+                Text(
+                    "Runs a foreground sync when you leave a note you changed in this session (save or new note). There is no background timer; unedited notes and discarded edits do not trigger sync. Turn off for manual-only sync.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = vm.autoSyncOnClose,
+                onCheckedChange = { vm.setAutoSyncOnClose(it) },
+                modifier = Modifier.testTag("auto-sync-on-close-toggle"),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
@@ -1803,7 +2054,13 @@ fun SettingsScreen(vm: AppViewModel) {
             )
         }
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
+        ) {
             // Action feedback stays pinned above the scrollable settings so it is always visible.
             Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
                 Text(
@@ -1815,6 +2072,10 @@ fun SettingsScreen(vm: AppViewModel) {
             }
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
                 DisplayModeSectionStandard(vm)
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
+                EditingSyncSectionStandard(vm)
                 HorizontalDivider()
                 Spacer(Modifier.height(12.dp))
                 Text("Sync Identity (shared between devices)", fontWeight = FontWeight.Bold, fontSize = 16.sp)

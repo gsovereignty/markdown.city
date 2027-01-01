@@ -14,9 +14,11 @@ class MarkdownCityUITestCase: XCTestCase {
     }
 
     @discardableResult
-    func launchApp(reset: Bool, file: StaticString = #filePath, line: UInt = #line) -> XCUIApplication {
+    func launchApp(reset: Bool, autoSyncOnClose: Bool = false, file: StaticString = #filePath, line: UInt = #line) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = reset ? ["--ui-testing-reset"] : []
+        var args = reset ? ["--ui-testing-reset"] : []
+        if !autoSyncOnClose { args.append("--ui-testing-disable-auto-sync") }
+        app.launchArguments = args
         app.launch()
         XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 30), "App did not reach the note list", file: file, line: line)
         return app
@@ -266,9 +268,9 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         XCTAssertTrue(persistedRow.waitForExistence(timeout: 15))
         attach(app, "06-relaunch-persisted")
 
-        // Existing notes open in Reading mode.
+        // Existing notes open in Edit mode by default (MC-2).
         persistedRow.tap()
-        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["note-body"].waitForExistence(timeout: 10), "existing note should open in Edit mode")
 
         // Dirty guard: Cancel keeps the editor, Save saves then leaves.
         tapSegment(app, "Edit")
@@ -290,6 +292,8 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
 
         // Saved tags are visible in Reading mode.
         app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Weekly Plan")).firstMatch.tap()
+        XCTAssertTrue(app.textViews["note-body"].waitForExistence(timeout: 10))
+        tapSegment(app, "Reading")
         XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["#work #urgent #extra"].waitForExistence(timeout: 5))
         attach(app, "08-reading-tags")
@@ -483,13 +487,80 @@ final class MarkdownCityUITests: MarkdownCityUITestCase {
         attach(relaunched, "20b-offline-relaunch-pending")
     }
 
+    func testIssuePlanDefaultEditSaveStateQuickTodoAndSettingsToggles() throws {
+        let app = launchApp(reset: true)
+
+        // New notes open in Edit mode with a persistent save-state chip (MC-2/MC-3).
+        app.buttons["new-note-button"].tap()
+        let body = app.textViews["note-body"]
+        XCTAssertTrue(body.waitForExistence(timeout: 10), "editor should open in Edit mode")
+        let saveState = anyElement(app, "save-state-label")
+        XCTAssertTrue(saveState.waitForExistence(timeout: 5))
+        XCTAssertTrue(saveState.label.contains("Saved ✓"), "initial save state: " + saveState.label)
+        let saveButton = app.buttons["save-button"]
+        XCTAssertFalse(saveButton.isEnabled, "clean editor should disable Save")
+        pasteText("# Issue Plan Note\n\n**bold** and *italic*", into: body, app: app)
+        dismissKeyboard(app)
+        XCTAssertTrue(saveState.label.contains("Unsaved changes"), "dirty save state: " + saveState.label)
+        XCTAssertTrue(saveButton.isEnabled)
+        attach(app, "issue-01-editor-unsaved")
+        saveButton.tap()
+        waitForLabel(saveState, toContain: "Saved ✓")
+        XCTAssertTrue(saveState.label.contains("queued for sync"), "saved save state: " + saveState.label)
+        XCTAssertFalse(saveButton.isEnabled)
+        attach(app, "issue-02-editor-saved-queued")
+        app.buttons["back-button"].tap()
+        XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
+
+        // Quick-append todo from the list without opening the target note (MC-7).
+        let quickAdd = app.buttons["todo-quick-add-button"]
+        XCTAssertTrue(quickAdd.waitForExistence(timeout: 5))
+        quickAdd.tap()
+        let todoField = app.textFields["todo-quick-add-field"]
+        XCTAssertTrue(todoField.waitForExistence(timeout: 5))
+        todoField.tap()
+        todoField.typeText("buy milk")
+        app.buttons["todo-quick-add-confirm"].tap()
+        XCTAssertTrue(anyElement(app, "notes-list").waitForExistence(timeout: 5))
+        let todoRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "buy milk")).firstMatch
+        XCTAssertTrue(todoRow.waitForExistence(timeout: 10), "quick todo should create/update the todo note row")
+        todoRow.tap()
+        let todoBody = app.textViews["note-body"]
+        XCTAssertTrue(todoBody.waitForExistence(timeout: 10))
+        XCTAssertTrue(((todoBody.value as? String) ?? "").contains("- [ ] buy milk"))
+        attach(app, "issue-03-todo-note-edit")
+        tapSegment(app, "Reading")
+        XCTAssertTrue(app.staticTexts["☐"].waitForExistence(timeout: 5))
+        attach(app, "issue-04-todo-checkbox-reading")
+        app.buttons["back-button"].tap()
+        XCTAssertTrue(app.buttons["new-note-button"].waitForExistence(timeout: 10))
+
+        // Settings toggle: opening existing notes in Reading mode when Edit-default is off.
+        openSettings(app)
+        let editToggle = app.switches["open-in-edit-toggle"]
+        if !editToggle.waitForExistence(timeout: 3) { app.swipeUp() }
+        XCTAssertTrue(editToggle.waitForExistence(timeout: 5))
+        editToggle.tap()
+        XCTAssertEqual(editToggle.value as? String, "0")
+        let autoSyncToggle = app.switches["auto-sync-close-toggle"]
+        XCTAssertTrue(autoSyncToggle.waitForExistence(timeout: 5))
+        XCTAssertEqual(autoSyncToggle.value as? String, "0")
+        attach(app, "issue-05-settings-toggles")
+        closeSettings(app)
+        let noteRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Issue Plan Note")).firstMatch
+        XCTAssertTrue(noteRow.waitForExistence(timeout: 10))
+        noteRow.tap()
+        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10), "setting off should open Reading mode")
+        attach(app, "issue-06-reading-mode-setting-off")
+    }
+
     func testNoteHistoryPreviewAndRestore() throws {
         let app = launchApp(reset: true)
         createNote(app, body: "# History One\n\nfirst body", tags: "hist")
         let oneRow = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "History One")).firstMatch
         XCTAssertTrue(oneRow.waitForExistence(timeout: 10))
         oneRow.tap()
-        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["note-body"].waitForExistence(timeout: 10))
 
         // Second saved version.
         tapSegment(app, "Edit")
@@ -687,8 +758,7 @@ final class LocalRelayE2ETests: MarkdownCityUITestCase {
 
         // 3) Edit the host note on iOS and publish it.
         hostRow.tap()
-        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
-        tapSegment(app, "Edit")
+        XCTAssertTrue(app.textViews["note-body"].waitForExistence(timeout: 10))
         let body = app.textViews["note-body"]
         XCTAssertTrue(body.waitForExistence(timeout: 5))
         replaceText(body, with: "# Host Note\n\nupdated from iOS", app: app)
@@ -853,7 +923,7 @@ final class AgentToolingUITests: MarkdownCityUITestCase {
 
         // Agent history rows: actor, action, time, current/superseded, and unified diff.
         relayNoteRow.tap()
-        XCTAssertTrue(anyElement(app, "markdown-reading").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["note-body"].waitForExistence(timeout: 10))
         let historyButton = app.buttons["history-button"]
         XCTAssertTrue(historyButton.waitForExistence(timeout: 5))
         historyButton.tap()

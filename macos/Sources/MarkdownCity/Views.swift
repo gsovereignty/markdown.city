@@ -78,6 +78,16 @@ struct EditorView: View {
                         } else {
                             Spacer()
                         }
+                        if !model.saveStateLabel.isEmpty {
+                            Text(model.saveStateLabel)
+                                .font(.caption2)
+                                .foregroundColor(model.isDirty ? .orange : .secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.12))
+                                .cornerRadius(4)
+                                .accessibilityIdentifier("save-state-label")
+                        }
                         Picker("Mode", selection: $model.readingMode) {
                             Text("Edit").tag(false)
                             Text("Reading").tag(true)
@@ -87,8 +97,8 @@ struct EditorView: View {
                         .accessibilityIdentifier("editor-mode")
                     }
                     if !model.readingMode {
-                        TextEditor(text: $model.draftBody)
-                            .font(.system(.body, design: .monospaced))
+                        MarkdownSourceTextView(text: $model.draftBody)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .accessibilityIdentifier("note-body")
                             .overlay(
                                 RoundedRectangle(cornerRadius: 4)
@@ -188,9 +198,13 @@ struct EditorView: View {
                         .cornerRadius(6)
                     }
                     HStack {
-                        Button(action: { model.saveDraft() }) {
-                            Label("Save", systemImage: "square.and.arrow.down")
+                        Button(action: {
+                            if model.isDirty { model.saveDraft() }
+                        }) {
+                            Label(model.saveButtonTitle, systemImage: model.isDirty ? "square.and.arrow.down" : "checkmark")
                         }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.selectedId == nil || !model.isDirty)
                         .keyboardShortcut("s", modifiers: .command)
                         .accessibilityIdentifier("save-button")
                         Button(action: { model.requestPublishPublic() }) {
@@ -724,9 +738,10 @@ struct MarkdownPreviewView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .bullet(let text):
+            let item = Self.bulletParts(text)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("•").bold().frame(width: 14, alignment: .leading)
-                Text(MarkdownBlock.inline(text))
+                Text(item.marker).bold().frame(width: 14, alignment: .leading)
+                Text(MarkdownBlock.inline(item.body))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .numbered(let num, let text):
@@ -742,6 +757,13 @@ struct MarkdownPreviewView: View {
         case .spacer:
             Spacer().frame(height: 6)
         }
+    }
+
+    /// Renders GFM task-list items as ☐/☑ and strips the marker from the inline body; other bullets keep •.
+    private static func bulletParts(_ text: String) -> (marker: String, body: String) {
+        if text.hasPrefix("[ ] ") { return ("☐", String(text.dropFirst(4))) }
+        if text.hasPrefix("[x] ") || text.hasPrefix("[X] ") { return ("☑", String(text.dropFirst(4))) }
+        return ("•", text)
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
@@ -1163,6 +1185,25 @@ struct SettingsView: View {
                     ))
                     .accessibilityIdentifier("meta-sharing-toggle")
                     Text("Off by default. Enabling publishes encrypted AI summaries and keywords (Note Summary Sidecars) for notes you generate them for. It requires a fresh successful sync and every known device ready for Note Summary Sidecars and caught up to the account frontier; blocked devices are listed below.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(6)
+            }
+            GroupBox(label: Text("Editing & sync")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Open notes in Edit mode", isOn: Binding(
+                        get: { model.openNotesInEditMode },
+                        set: { model.setOpenNotesInEditMode($0) }
+                    ))
+                    .accessibilityIdentifier("open-in-edit-toggle")
+                    Toggle("Sync when closing edited note", isOn: Binding(
+                        get: { model.autoSyncOnClose },
+                        set: { model.setAutoSyncOnClose($0) }
+                    ))
+                    .accessibilityIdentifier("auto-sync-close-toggle")
+                    Text("Off: existing notes open in Reading mode; new notes always open in Edit. Sync runs in the foreground only — when you close an edited note or press Sync; there is no background timer.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1707,6 +1748,49 @@ struct DeletedNoteRowView: View {
     }
 }
 
+struct QuickTodoSheet: View {
+    @EnvironmentObject var model: AppModel
+
+    private var trimmed: String {
+        model.quickTodoText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add todo")
+                .font(.title3).fontWeight(.semibold)
+            Text("Appends a checklist item to your todo note without opening it.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            TextField("Todo item", text: $model.quickTodoText)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("todo-quick-add-field")
+                .onSubmit {
+                    if !trimmed.isEmpty { model.submitQuickTodo() }
+                }
+            if !model.quickTodoError.isEmpty {
+                Text(model.quickTodoError)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("todo-quick-add-error")
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { model.cancelQuickTodo() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("todo-quick-add-cancel")
+                Button("Add") { model.submitQuickTodo() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmed.isEmpty)
+                    .accessibilityIdentifier("todo-quick-add-confirm")
+            }
+        }
+        .padding(18)
+        .frame(width: 380)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
 
@@ -1797,7 +1881,12 @@ struct ContentView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        if model.syncing { ProgressView().scaleEffect(0.5).frame(width: 14, height: 14) }
+                        if model.syncing {
+                            ProgressView()
+                                .scaleEffect(0.5)
+                                .frame(width: 14, height: 14)
+                                .accessibilityLabel("Syncing…")
+                        }
                         Text(model.statusMessage)
                             .font(.caption2)
                             .foregroundColor(.secondary)
@@ -1836,10 +1925,23 @@ struct ContentView: View {
                     Button(action: { model.requestNewNote() }) { Label("New Note", systemImage: "plus") }
                         .help("New note")
                         .accessibilityIdentifier("new-note-button")
-                    Button(action: { model.syncNow() }) { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
-                        .disabled(model.syncing)
-                        .help("Publish pending notes and fetch changes")
-                        .accessibilityIdentifier("sync-button")
+                    Button(action: { model.presentQuickTodo() }) { Label("Add todo", systemImage: "checklist") }
+                        .help("Add todo")
+                        .accessibilityIdentifier("todo-quick-add-button")
+                    Button(action: { model.syncNow() }) {
+                        if model.syncing {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.small)
+                                Text("Syncing…")
+                            }
+                        } else {
+                            Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .disabled(model.syncing)
+                    .help(model.syncing ? "Syncing…" : "Publish pending notes and fetch changes")
+                    .accessibilityLabel(model.syncing ? "Syncing…" : "Sync")
+                    .accessibilityIdentifier("sync-button")
                     Button(action: { model.openSettings() }) { Label("Settings", systemImage: "gearshape") }
                         .help("Relays and identity")
                         .accessibilityIdentifier("settings-button")
@@ -1853,6 +1955,7 @@ struct ContentView: View {
         .sheet(isPresented: $model.showSettings) { SettingsView().environmentObject(model) }
         .sheet(isPresented: $model.showSyncDetails) { SyncDetailsView().environmentObject(model) }
         .sheet(isPresented: $model.showHistory) { HistoryView().environmentObject(model) }
+        .sheet(isPresented: $model.showQuickTodo) { QuickTodoSheet().environmentObject(model) }
         .sheet(
             isPresented: Binding(
                 get: { model.publishingPublicNote || model.showPublishResult },

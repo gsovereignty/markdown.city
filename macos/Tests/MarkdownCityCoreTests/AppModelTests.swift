@@ -9,7 +9,13 @@ final class AppModelTests: XCTestCase {
 
     @MainActor
     private func makeModel(_ name: String, clipboard: @escaping (String) -> Void = { _ in }) throws -> AppModel {
-        try AppModel(dbPath: tempDB(name), clipboard: clipboard)
+        let model = try AppModel(dbPath: tempDB(name), clipboard: clipboard)
+        // Existing tests exercise explicit save/close flows; disable close-triggered auto-sync
+        // (which is covered by dedicated tests with an injected transport).
+        model.setAutoSyncOnClose(false)
+        model.statusMessage = "Ready"
+        model.settingsMessage = ""
+        return model
     }
 
     @MainActor
@@ -84,14 +90,14 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.draftBody, "second draft body")
         XCTAssertTrue(model.isDirty)
 
-        // Save and switch saves the draft first, then switches and opens reading mode.
+        // Save and switch saves the draft first, then switches and opens in default Edit mode.
         model.requestSelection(firstId)
         XCTAssertTrue(model.showUnsavedDialog)
         model.saveAndPerformPending()
         XCTAssertFalse(model.showUnsavedDialog)
         XCTAssertEqual(model.selectedId, firstId)
         XCTAssertEqual(model.draftBody, "first note body")
-        XCTAssertTrue(model.readingMode)
+        XCTAssertFalse(model.readingMode)
         XCTAssertFalse(model.isDirty)
         let saved = try model.store.getNote(secondId)!
         XCTAssertEqual(saved.body, "second draft body")

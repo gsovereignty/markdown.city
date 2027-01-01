@@ -20,6 +20,12 @@ struct MarkdownCityIOSApp: App {
             let m = try AppModel(dbPath: dbPath, clipboard: { text in
                 UIPasteboard.general.string = text
             })
+            #if DEBUG
+            // UI-test hook: legacy flows assert explicit-sync behavior; opt out of close-triggered auto-sync.
+            if ProcessInfo.processInfo.arguments.contains("--ui-testing-disable-auto-sync") {
+                m.setAutoSyncOnClose(false)
+            }
+            #endif
             _model = StateObject(wrappedValue: m)
         } catch {
             fatalError("Failed to open store at \(dbPath): \(error)")

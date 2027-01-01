@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -35,10 +36,10 @@ fun MarkdownCityTheme(eink: Boolean, content: @Composable () -> Unit) {
     }
 }
 
-/** Keeps status/navigation bar colors aligned with the active palette. In e-ink mode the bars
- *  stay white with dark icons even when the system is in dark mode (black-on-white is the
- *  readable default for reflective displays). */
-@Suppress("DEPRECATION")
+/** Keeps system bar icon contrast and the window background aligned with the active palette
+ *  under edge-to-edge drawing. System bars are transparent over app content; in e-ink mode the
+ *  window stays white with dark icons even when the system is in dark mode (black-on-white is
+ *  the readable default for reflective displays). */
 private fun applySystemBars(window: Window, eink: Boolean, dark: Boolean) {
     val bg = if (eink) {
         AndroidColor.WHITE
@@ -47,8 +48,7 @@ private fun applySystemBars(window: Window, eink: Boolean, dark: Boolean) {
     } else {
         AndroidColor.WHITE
     }
-    window.statusBarColor = bg
-    window.navigationBarColor = bg
+    window.setBackgroundDrawable(ColorDrawable(bg))
     val controller = WindowCompat.getInsetsController(window, window.decorView)
     val lightIcons = !dark || eink
     controller.isAppearanceLightStatusBars = lightIcons
@@ -73,6 +73,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Draw edge-to-edge; Scaffold/EinkScreen and IME padding handle system bar insets.
+        enableEdgeToEdge()
         if (vm.einkActive) {
             // Avoid a dark window flash in e-ink mode when the system is in night mode.
             window.setBackgroundDrawable(ColorDrawable(AndroidColor.WHITE))

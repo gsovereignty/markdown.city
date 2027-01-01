@@ -28,6 +28,7 @@ import city.markdown.core.Sidecar
 import city.markdown.core.SyncEngine
 import city.markdown.core.SyncSettings
 import city.markdown.core.SyncSummary
+import city.markdown.core.TodoAppend
 import city.markdown.core.UpdateRelease
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +63,7 @@ class AppViewModel(
     private val updater: AppUpdater,
     private val einkDetected: Boolean = EinkDetector.autoDetect(),
     private val publicTransport: RelayTransport? = null,
+    private val syncTransport: RelayTransport? = null,
 ) : ViewModel() {
     val engine: SyncEngine
     var notes by mutableStateOf<List<Note>>(emptyList())
@@ -91,6 +93,24 @@ class AppViewModel(
      *  reader's place when text size, spacing, margins, or window size change. */
     var readerAnchorBlock by mutableStateOf(0)
     var readerAnchorOffset by mutableStateOf(0)
+    /** Per-device local setting: open existing notes in Edit mode (default true). */
+    private var openNotesInEditModeState by mutableStateOf(true)
+    val openNotesInEditMode: Boolean get() = openNotesInEditModeState
+    /** Per-device local setting: foreground sync after closing a note edited in this session (default true). */
+    private var autoSyncOnCloseState by mutableStateOf(true)
+    val autoSyncOnClose: Boolean get() = autoSyncOnCloseState
+    /** True when the selected note has an unpublished outbox row ("queued for sync"). */
+    var selectedHasPendingOutbox by mutableStateOf(false)
+        private set
+    /** Incremented on every search query change/clear so the list can reset scroll to top. */
+    var searchResetTick by mutableStateOf(0)
+        private set
+    /** Quick-append todo dialog state (MC-7). */
+    var showQuickTodo by mutableStateOf(false)
+        private set
+    var quickTodoText by mutableStateOf("")
+    var quickTodoError by mutableStateOf("")
+        private set
     var selectedId by mutableStateOf<String?>(null)
     var draftTitle by mutableStateOf("")
     var draftBody by mutableStateOf("")
@@ -195,6 +215,12 @@ class AppViewModel(
     private var loadedTitle = ""
     private var loadedBody = ""
     private var loadedTags = ""
+    /** Note id whose open session created a local Note Operation (for close-triggered auto-sync). */
+    private var sessionLocalChangeNoteId: String? = null
+    /** Deferred auto-sync request when a close happened while another sync was running. */
+    private var autoSyncDeferred = false
+    /** Number of draft saves that happened while a sync was in flight (queued for next sync). */
+    private var savedDuringSyncCount = 0
 
     init {
         val priv = SyncEngine.loadOrCreateIdentity(store)
@@ -202,6 +228,8 @@ class AppViewModel(
         relaysText = engine.relayText
         identityNsec = engine.nsec
         metaSharingEnabled = engine.metaSharingEnabled
+        openNotesInEditModeState = (store.getSetting(OPEN_NOTES_IN_EDIT_KEY) ?: "1") != "0"
+        autoSyncOnCloseState = (store.getSetting(AUTO_SYNC_ON_CLOSE_KEY) ?: "1") != "0"
         refreshMediaState()
         lastSummary = engine.loadLastSync()
         lastSummary?.let { statusMessage = summaryMessage(it) }
@@ -221,6 +249,56 @@ class AppViewModel(
             return draftTitle != loadedTitle || draftBody != loadedBody || draftTags != loadedTags
         }
 
+    enum class EditorSaveState { NONE, UNSAVED, SAVED_QUEUED, SAVED_SYNCED }
+
+    val saveState: EditorSaveState
+        get() = when {
+            selectedId == null -> EditorSaveState.NONE
+            isDirty -> EditorSaveState.UNSAVED
+            selectedHasPendingOutbox -> EditorSaveState.SAVED_QUEUED
+            else -> EditorSaveState.SAVED_SYNCED
+        }
+
+    val saveStateLabel: String
+        get() = when (saveState) {
+            EditorSaveState.NONE -> ""
+            EditorSaveState.UNSAVED -> "Unsaved changes"
+            EditorSaveState.SAVED_QUEUED -> "Saved ✓ · queued for sync"
+            EditorSaveState.SAVED_SYNCED -> "Saved ✓ · synced"
+        }
+
+    val saveButtonTitle: String
+        get() = when {
+            selectedId == null -> "Save"
+            isDirty -> "Save"
+            else -> "Saved ✓"
+        }
+
+    private fun refreshSaveState() {
+        val id = selectedId
+        selectedHasPendingOutbox = if (id == null) false else try { store.hasPendingOutbox(id) } catch (e: Exception) { false }
+    }
+
+    fun setOpenNotesInEditMode(enabled: Boolean) {
+        try {
+            store.setSetting(OPEN_NOTES_IN_EDIT_KEY, if (enabled) "1" else "0")
+            openNotesInEditModeState = enabled
+            statusMessage = if (enabled) "Notes open in Edit mode by default." else "Notes open in Reading mode by default."
+        } catch (e: Exception) {
+            statusMessage = "Settings failed: ${e.message}"
+        }
+    }
+
+    fun setAutoSyncOnClose(enabled: Boolean) {
+        try {
+            store.setSetting(AUTO_SYNC_ON_CLOSE_KEY, if (enabled) "1" else "0")
+            autoSyncOnCloseState = enabled
+            statusMessage = if (enabled) "Sync automatically when closing an edited note." else "Sync is manual only."
+        } catch (e: Exception) {
+            statusMessage = "Settings failed: ${e.message}"
+        }
+    }
+
     fun refresh() {
         notes = try {
             engine.searchNotes(searchText)
@@ -237,6 +315,7 @@ class AppViewModel(
         reconcileSelection()
         refreshSelectedMeta()
         refreshClientRoster()
+        refreshSaveState()
     }
 
     /** Recomputes the mc3 roster/readiness/caught-up view and persisted sharing flag. */
@@ -261,6 +340,7 @@ class AppViewModel(
         val n = store.getNote(id)
         if (n == null || n.deleted) {
             selectedId = null
+            sessionLocalChangeNoteId = null
             loadDraft(null)
             readingMode = false
             showUnsavedDialog = false
@@ -307,6 +387,15 @@ class AppViewModel(
     fun searchChanged(q: String) {
         searchText = q
         listPage = 0
+        searchResetTick++
+        refresh()
+    }
+
+    /** Clears the search query and resets list paging/scroll to the top in default order. */
+    fun clearSearch() {
+        searchText = ""
+        listPage = 0
+        searchResetTick++
         refresh()
     }
 
@@ -320,11 +409,18 @@ class AppViewModel(
             loadedTitle = draftTitle; loadedBody = draftBody; loadedTags = draftTags
         }
         refreshSelectedMeta()
+        refreshSaveState()
     }
 
     fun parsedTags(): List<String> = draftTags.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
     fun newNote() {
+        createNewNote(suppressAutoSync = false)
+    }
+
+    private fun createNewNote(suppressAutoSync: Boolean) {
+        val hadPreviousSessionChange = sessionLocalChangeNoteId != null
+        sessionLocalChangeNoteId = null
         try {
             val n = engine.createNote("Untitled", "", emptyList())
             searchText = ""
@@ -335,18 +431,27 @@ class AppViewModel(
             readingMode = false
             setReaderAnchor(0, 0)
             screen = "editor"
+            sessionLocalChangeNoteId = n.id
             statusMessage = "Created note (queued for sync)"
+            if (hadPreviousSessionChange && !suppressAutoSync && autoSyncOnClose) requestAutoSync()
         } catch (e: Exception) {
             statusMessage = "Create failed: ${e.message}"
         }
     }
 
     fun openNote(id: String) {
+        openNoteInternal(id, suppressAutoSync = false)
+    }
+
+    private fun openNoteInternal(id: String, suppressAutoSync: Boolean) {
+        val hadPreviousSessionChange = sessionLocalChangeNoteId != null
+        sessionLocalChangeNoteId = null
         selectedId = id
         loadDraft(id)
-        readingMode = true
+        readingMode = !openNotesInEditMode
         setReaderAnchor(0, 0)
         screen = "editor"
+        if (hadPreviousSessionChange && !suppressAutoSync && autoSyncOnClose) requestAutoSync()
     }
 
     /** Opens a note from the list; asks before discarding unsaved edits of the open note. */
@@ -356,7 +461,7 @@ class AppViewModel(
             pending = PendingAction.Open(id)
             showUnsavedDialog = true
         } else {
-            openNote(id)
+            openNoteInternal(id, suppressAutoSync = false)
         }
     }
 
@@ -366,16 +471,23 @@ class AppViewModel(
             pending = PendingAction.Back
             showUnsavedDialog = true
         } else {
-            goToList()
+            goToListInternal(suppressAutoSync = false)
         }
     }
 
     private fun goToList() {
+        goToListInternal(suppressAutoSync = false)
+    }
+
+    private fun goToListInternal(suppressAutoSync: Boolean) {
+        val hadLocalChange = sessionLocalChangeNoteId != null
+        sessionLocalChangeNoteId = null
         screen = "list"
         selectedId = null
         readingMode = false
         historyPreviewOpId = null
         refresh()
+        if (hadLocalChange && !suppressAutoSync && autoSyncOnClose) requestAutoSync()
     }
 
     /** Switches the open note from reading to editing (or back) without losing the draft. */
@@ -494,7 +606,7 @@ class AppViewModel(
 
     fun discardAndPerformPending() {
         showUnsavedDialog = false
-        performPending()
+        performPending(suppressAutoSync = true)
     }
 
     fun cancelPending() {
@@ -502,14 +614,18 @@ class AppViewModel(
         pending = PendingAction.None
     }
 
-    private fun performPending() {
+    private fun performPending(suppressAutoSync: Boolean = false) {
         val action = pending
         pending = PendingAction.None
         when (action) {
-            is PendingAction.Open -> openNote(action.id)
-            PendingAction.Back -> goToList()
+            is PendingAction.Open -> openNoteInternal(action.id, suppressAutoSync)
+            PendingAction.Back -> goToListInternal(suppressAutoSync)
             PendingAction.None -> {}
         }
+    }
+
+    private fun requestAutoSync() {
+        if (syncing) autoSyncDeferred = true else syncNow(updateScope)
     }
 
     fun saveDraft(): Boolean {
@@ -528,14 +644,21 @@ class AppViewModel(
         draftTitle = title
         if (existing.title == title && existing.body == draftBody && existing.tags == tags) {
             loadedTitle = title; loadedBody = draftBody; loadedTags = draftTags
+            refreshSaveState()
             statusMessage = "No changes to save"
             return true
         }
         return try {
             engine.updateNote(id, title, draftBody, tags)
+            sessionLocalChangeNoteId = id
             loadDraft(id)
             refresh()
-            statusMessage = "Saved ✓ (queued for sync)"
+            if (syncing) {
+                savedDuringSyncCount++
+                statusMessage = "Saved ✓ · queued for sync (sync in progress — publishes on next sync)"
+            } else {
+                statusMessage = "Saved ✓ (queued for sync)"
+            }
             true
         } catch (e: Exception) {
             statusMessage = "Save failed: ${e.message}"
@@ -547,6 +670,7 @@ class AppViewModel(
         val id = selectedId ?: return
         try {
             engine.deleteNote(id)
+            sessionLocalChangeNoteId = id
             selectedId = null
             loadDraft(null)
             refresh()
@@ -554,9 +678,92 @@ class AppViewModel(
             setReaderAnchor(0, 0)
             screen = "list"
             statusMessage = "Deleted (tombstone queued for sync)"
+            closeSessionAndMaybeAutoSync(suppress = false)
         } catch (e: Exception) {
             statusMessage = "Delete failed: ${e.message}"
         }
+    }
+
+    private fun closeSessionAndMaybeAutoSync(suppress: Boolean) {
+        val hadLocalChange = sessionLocalChangeNoteId != null
+        sessionLocalChangeNoteId = null
+        if (hadLocalChange && !suppress && autoSyncOnClose) requestAutoSync()
+    }
+
+    fun presentQuickTodo() {
+        quickTodoText = ""
+        quickTodoError = ""
+        showQuickTodo = true
+    }
+
+    fun cancelQuickTodo() {
+        showQuickTodo = false
+        quickTodoError = ""
+    }
+
+    fun submitQuickTodo() {
+        if (quickAppendTodo(quickTodoText)) {
+            showQuickTodo = false
+            quickTodoText = ""
+            quickTodoError = ""
+        } else {
+            quickTodoError = statusMessage
+        }
+    }
+
+    /** Appends "- [ ] <text>" to the newest note titled todo, else tagged todo, else creates one. */
+    fun quickAppendTodo(text: String): Boolean {
+        val normalized = TodoAppend.normalize(text)
+        if (normalized == null) {
+            statusMessage = "Enter todo text first."
+            return false
+        }
+        return try {
+            val target = TodoAppend.resolveTodoTarget(store.listNotes()) { deriveMarkdownTitle(it.body) }
+            if (target != null) {
+                appendTodoToExisting(target, normalized)
+            } else {
+                val body = TodoAppend.appendTodo("# todo", normalized) ?: ("# todo\n" + TodoAppend.PREFIX + normalized)
+                val created = engine.createNote("todo", body, emptyList())
+                searchText = ""
+                listPage = 0
+                refresh()
+                val title = created.title.ifEmpty { "todo" }
+                statusMessage = "Added todo to $title (queued for sync)"
+                true
+            }
+        } catch (e: Exception) {
+            statusMessage = "Add todo failed: ${e.message}"
+            false
+        }
+    }
+
+    private fun appendTodoToExisting(target: Note, normalized: String): Boolean {
+        val isOpen = target.id == selectedId
+        if (isOpen && isDirty) {
+            val appended = TodoAppend.appendTodo(draftBody, normalized) ?: return false
+            draftBody = appended
+            saveDraft()
+            if (isDirty) return false
+            val title = draftTitle.ifEmpty { "todo" }
+            statusMessage = "Added todo to $title (queued for sync)"
+            return true
+        }
+        val fresh = store.getNote(target.id)
+        if (fresh == null || fresh.deleted) {
+            statusMessage = "Todo note no longer exists. Try again."
+            refresh()
+            return false
+        }
+        val newBody = TodoAppend.appendTodo(fresh.body, normalized) ?: return false
+        val derived = deriveMarkdownTitle(newBody)
+        val title = derived.ifEmpty { fresh.title.ifEmpty { "Untitled" } }
+        engine.updateNote(fresh.id, title, newBody, fresh.tags)
+        if (isOpen) sessionLocalChangeNoteId = fresh.id
+        if (isOpen) loadDraft(fresh.id)
+        refresh()
+        statusMessage = "Added todo to $title (queued for sync)"
+        return true
     }
 
     // MARK: public document publishing (NIP-23, signed with the app identity key)
@@ -1068,12 +1275,16 @@ class AppViewModel(
     fun syncNow(scope: CoroutineScope) {
         if (syncing) return
         syncing = true
+        savedDuringSyncCount = 0
         statusMessage = "Syncing with ${engine.relayURLs.size} relay(s)…"
         val openedId = if (screen == "editor") selectedId else null
         val relaysBeforeSync = engine.relayText
         scope.launch {
             try {
-                val summary = withContext(Dispatchers.IO) { engine.sync() }
+                val summary = withContext(Dispatchers.IO) { engine.sync(syncTransport ?: RelayClient()) }
+                syncing = false
+                val savedDuring = savedDuringSyncCount
+                savedDuringSyncCount = 0
                 lastSummary = summary
                 if (relaysText == relaysBeforeSync) relaysText = engine.relayText
                 refreshMediaState()
@@ -1087,12 +1298,21 @@ class AppViewModel(
                     val more = if (summary.resurrectedTitles.size > 3) " (+${summary.resurrectedTitles.size - 3} more)" else ""
                     msg += " · restored by newer edit: $shown$more"
                 }
+                if (savedDuring > 0) {
+                    val noun = if (savedDuring == 1) "edit" else "edits"
+                    msg += " · $savedDuring $noun saved during sync queued for next sync"
+                }
                 msg += relayReplacementSuffix(summary)
                 statusMessage = msg
             } catch (e: Exception) {
+                savedDuringSyncCount = 0
                 statusMessage = "Sync error: ${e.message}"
             } finally {
                 syncing = false
+            }
+            if (autoSyncDeferred) {
+                autoSyncDeferred = false
+                syncNow(scope)
             }
         }
     }
@@ -1301,5 +1521,10 @@ class AppViewModel(
             val fetch = if (r.fetchOk) "fetch ok (${r.fetchedEvents})" else "fetch fail: ${r.fetchError ?: "-"}"
             "${r.relay}  [$pub, $fetch]"
         }
+    }
+
+    private companion object {
+        const val OPEN_NOTES_IN_EDIT_KEY = "ui_open_notes_in_edit"
+        const val AUTO_SYNC_ON_CLOSE_KEY = "ui_auto_sync_on_close"
     }
 }

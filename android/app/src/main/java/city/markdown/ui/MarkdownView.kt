@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import city.markdown.core.TodoAppend
 
 /** Small deterministic markdown renderer for the preview pane (headings, lists, code, quotes, rules, tables, inline styles). */
 @Composable
@@ -89,9 +90,15 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
                     }
                 }
                 Regex("^\\s*[-*+]\\s+.*").matches(line) -> {
+                    val content = line.replaceFirst(Regex("^\\s*[-*+]\\s+"), "")
+                    val task = taskCheckbox(content)
                     Row(Modifier.padding(vertical = 2.dp, horizontal = 4.dp)) {
-                        Text("•", modifier = Modifier.width(18.dp), fontWeight = FontWeight.Bold)
-                        Text(themedInlineMarkdown(line.replaceFirst(Regex("^\\s*[-*+]\\s+"), "")))
+                        Text(
+                            if (task != null) task.first else "•",
+                            modifier = Modifier.width(18.dp),
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(themedInlineMarkdown(if (task != null) task.second else content))
                     }
                     i += 1
                 }
@@ -125,6 +132,13 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
             }
         }
     }
+}
+
+/** Returns (checkbox glyph, text without marker) when a bullet item is a task-list item. */
+private fun taskCheckbox(content: String): Pair<String, String>? {
+    val marker = Regex("^\\[( |x|X)\\](?:\\s+|$)").find(content) ?: return null
+    val glyph = if (marker.groupValues[1] == " ") TodoAppend.UNCHECKED else TodoAppend.CHECKED
+    return glyph to content.substring(marker.range.last + 1)
 }
 
 private fun isBlockStart(lines: List<String>, index: Int): Boolean {

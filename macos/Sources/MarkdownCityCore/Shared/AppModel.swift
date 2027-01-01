@@ -11,6 +11,17 @@ public final class AppModel: ObservableObject {
     @Published public var selectedId: String?
     /// Existing notes open straight into Reading; new notes open in Edit so they can be typed into.
     @Published public var readingMode: Bool = true
+    /// Per-device local setting: open existing notes in Edit mode (default true).
+    @Published public private(set) var openNotesInEditMode: Bool = true
+    /// Per-device local setting: foreground sync after closing a note edited in this session (default true).
+    @Published public private(set) var autoSyncOnClose: Bool = true
+    /// True when the selected note has an unpublished outbox row ("queued for sync").
+    @Published public private(set) var selectedHasPendingOutbox: Bool = false
+    /// True while the quick-append todo sheet/dialog is presented.
+    @Published public var showQuickTodo: Bool = false
+    @Published public var quickTodoText: String = ""
+    @Published public var quickTodoError: String = ""
+
     @Published public var draftTitle: String = ""
     @Published public var draftBody: String = ""
     @Published public var draftTags: String = ""
@@ -89,6 +100,13 @@ public final class AppModel: ObservableObject {
     private var loadedTitle = ""
     private var loadedBody = ""
     private var loadedTags = ""
+    /// Note id whose open session created a local Note Operation (for close-triggered auto-sync).
+    private var sessionLocalChangeNoteId: String?
+    /// Deferred auto-sync request when a close happened while another sync was running.
+    private var autoSyncDeferred = false
+    /// Number of draft saves that happened while a sync was in flight (queued for next sync).
+    private var savedDuringSyncCount = 0
+    public var syncTransport: RelayTransport?
     public var publicPublishTransport: RelayTransport?
     public var blossomHTTP: Blossom.HTTPClient
     public var nowMs: () -> Int64
@@ -99,9 +117,11 @@ public final class AppModel: ObservableObject {
         publicPublishTransport: RelayTransport? = nil,
         blossomHTTP: Blossom.HTTPClient? = nil,
         nowMs: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
-        allowLoopbackBlossom: Bool = false
+        allowLoopbackBlossom: Bool = false,
+        syncTransport: RelayTransport? = nil
     ) throws {
         self.clipboard = clipboard
+        self.syncTransport = syncTransport
         self.publicPublishTransport = publicPublishTransport
         self.blossomHTTP = blossomHTTP ?? Blossom.URLSessionHTTPClient()
         self.nowMs = nowMs
@@ -111,19 +131,84 @@ public final class AppModel: ObservableObject {
         relaysText = engine.relayText
         identityNsec = engine.nsec
         metaSharingEnabled = engine.metaSharingEnabled
+        openNotesInEditMode = ((try? store.getSetting(Self.openNotesInEditKey)) ?? "1") != "0"
+        autoSyncOnClose = ((try? store.getSetting(Self.autoSyncOnCloseKey)) ?? "1") != "0"
         lastSync = engine.loadLastSync()
         if let persisted = lastSync { statusMessage = summaryMessage(persisted) }
         refresh()
         if let first = notes.first {
             selectedId = first.id
+            readingMode = !openNotesInEditMode
             loadDraft(first.id)
         }
     }
+
+    public static let openNotesInEditKey = "ui_open_notes_in_edit"
+    public static let autoSyncOnCloseKey = "ui_auto_sync_on_close"
 
     /// True when the editor fields differ from the baseline last loaded/saved for this note.
     public var isDirty: Bool {
         guard selectedId != nil else { return false }
         return draftTitle != loadedTitle || draftBody != loadedBody || draftTags != loadedTags
+    }
+
+    /// Derived save state for the editor (persistent chip / Save button).
+    public enum EditorSaveState: Equatable { case none, unsaved, savedQueued, savedSynced }
+
+    public var saveState: EditorSaveState {
+        guard selectedId != nil else { return .none }
+        if isDirty { return .unsaved }
+        return selectedHasPendingOutbox ? .savedQueued : .savedSynced
+    }
+
+    public var saveStateLabel: String {
+        switch saveState {
+        case .none: return ""
+        case .unsaved: return "Unsaved changes"
+        case .savedQueued: return "Saved ✓ · queued for sync"
+        case .savedSynced: return "Saved ✓ · synced"
+        }
+    }
+
+    public var saveButtonTitle: String {
+        guard selectedId != nil else { return "Save" }
+        return isDirty ? "Save" : "Saved ✓"
+    }
+
+    private func refreshSaveState() {
+        guard let id = selectedId else {
+            selectedHasPendingOutbox = false
+            return
+        }
+        selectedHasPendingOutbox = (try? store.hasPendingOutbox(noteId: id)) ?? false
+    }
+
+    public func setOpenNotesInEditMode(_ enabled: Bool) {
+        do {
+            try store.setSetting(Self.openNotesInEditKey, enabled ? "1" : "0")
+            openNotesInEditMode = enabled
+            let msg = enabled ? "Notes open in Edit mode by default." : "Notes open in Reading mode by default."
+            settingsMessage = msg
+            statusMessage = msg
+        } catch {
+            let msg = "Settings failed: \(error.localizedDescription)"
+            settingsMessage = msg
+            statusMessage = msg
+        }
+    }
+
+    public func setAutoSyncOnClose(_ enabled: Bool) {
+        do {
+            try store.setSetting(Self.autoSyncOnCloseKey, enabled ? "1" : "0")
+            autoSyncOnClose = enabled
+            let msg = enabled ? "Sync automatically when closing an edited note." : "Sync is manual only."
+            settingsMessage = msg
+            statusMessage = msg
+        } catch {
+            let msg = "Settings failed: \(error.localizedDescription)"
+            settingsMessage = msg
+            statusMessage = msg
+        }
     }
 
     public func refresh() {
@@ -142,6 +227,7 @@ public final class AppModel: ObservableObject {
         refreshSelectedMeta()
         refreshClientRoster()
         refreshMediaSettings()
+        refreshSaveState()
     }
 
     private func refreshMediaSettings() {
@@ -198,6 +284,7 @@ public final class AppModel: ObservableObject {
             loadedBody = ""
             loadedTags = ""
             refreshSelectedMeta()
+            refreshSaveState()
             return
         }
         draftTitle = n.title
@@ -207,6 +294,7 @@ public final class AppModel: ObservableObject {
         loadedBody = draftBody
         loadedTags = draftTags
         refreshSelectedMeta()
+        refreshSaveState()
     }
 
     public func selectionChanged() {
@@ -222,7 +310,8 @@ public final class AppModel: ObservableObject {
         } else {
             selectedId = id
             loadDraft(id)
-            if id != nil { readingMode = true }
+            if id != nil { readingMode = !openNotesInEditMode }
+            closeSessionAndMaybeAutoSync(suppress: false)
         }
     }
 
@@ -240,6 +329,12 @@ public final class AppModel: ObservableObject {
     }
 
     public func newNote() {
+        createNewNote(suppressAutoSync: false)
+    }
+
+    private func createNewNote(suppressAutoSync: Bool) {
+        let hadPreviousSessionChange = sessionLocalChangeNoteId != nil
+        sessionLocalChangeNoteId = nil
         do {
             let n = try engine.createNote(title: "Untitled", body: "", tags: [])
             searchText = ""
@@ -247,7 +342,9 @@ public final class AppModel: ObservableObject {
             selectedId = n.id
             loadDraft(n.id)
             readingMode = false
+            sessionLocalChangeNoteId = n.id
             statusMessage = "Created note (queued for sync)"
+            if hadPreviousSessionChange && !suppressAutoSync && autoSyncOnClose { requestAutoSync() }
         } catch {
             statusMessage = "Create failed: \(error.localizedDescription)"
         }
@@ -275,9 +372,15 @@ public final class AppModel: ObservableObject {
         }
         do {
             _ = try engine.updateNote(id: id, title: title, body: draftBody, tags: tags)
+            sessionLocalChangeNoteId = id
             loadDraft(id)
             refresh()
-            statusMessage = "Saved ✓ (queued for sync)"
+            if syncing {
+                savedDuringSyncCount += 1
+                statusMessage = "Saved ✓ · queued for sync (sync in progress — publishes on next sync)"
+            } else {
+                statusMessage = "Saved ✓ (queued for sync)"
+            }
         } catch {
             statusMessage = "Save failed: \(error.localizedDescription)"
         }
@@ -291,7 +394,7 @@ public final class AppModel: ObservableObject {
 
     public func discardAndPerformPending() {
         showUnsavedDialog = false
-        performPending()
+        performPending(suppressAutoSync: true)
     }
 
     public func cancelPending() {
@@ -299,18 +402,35 @@ public final class AppModel: ObservableObject {
         pendingAction = nil
     }
 
-    private func performPending() {
+    private func performPending(suppressAutoSync: Bool = false) {
         let action = pendingAction
         pendingAction = nil
         switch action {
         case .select(let id):
             selectedId = id
             loadDraft(id)
-            if id != nil { readingMode = true }
+            if id != nil { readingMode = !openNotesInEditMode }
+            closeSessionAndMaybeAutoSync(suppress: suppressAutoSync)
         case .newNote:
-            newNote()
+            createNewNote(suppressAutoSync: suppressAutoSync)
         case .none:
             break
+        }
+    }
+
+    /// Finishes the open-note session and starts a foreground sync when it created local changes.
+    private func closeSessionAndMaybeAutoSync(suppress: Bool) {
+        let hadLocalChange = sessionLocalChangeNoteId != nil
+        sessionLocalChangeNoteId = nil
+        guard hadLocalChange, !suppress, autoSyncOnClose else { return }
+        requestAutoSync()
+    }
+
+    private func requestAutoSync() {
+        if syncing {
+            autoSyncDeferred = true
+        } else {
+            syncNow()
         }
     }
 
@@ -318,13 +438,93 @@ public final class AppModel: ObservableObject {
         guard let id = selectedId else { return }
         do {
             _ = try engine.deleteNote(id: id)
+            sessionLocalChangeNoteId = id
             selectedId = nil
             loadDraft(nil)
             refresh()
             statusMessage = "Deleted (tombstone queued for sync)"
+            closeSessionAndMaybeAutoSync(suppress: false)
         } catch {
             statusMessage = "Delete failed: \(error.localizedDescription)"
         }
+    }
+
+    // MARK: quick-append todo (MC-7)
+
+    public func presentQuickTodo() {
+        quickTodoText = ""
+        quickTodoError = ""
+        showQuickTodo = true
+    }
+
+    public func cancelQuickTodo() {
+        showQuickTodo = false
+        quickTodoError = ""
+    }
+
+    public func submitQuickTodo() {
+        if quickAppendTodo(text: quickTodoText) {
+            showQuickTodo = false
+            quickTodoText = ""
+            quickTodoError = ""
+        } else {
+            quickTodoError = statusMessage
+        }
+    }
+
+    /// Appends "- [ ] <text>" to the newest note titled todo, else tagged todo, else creates one.
+    @discardableResult
+    public func quickAppendTodo(text: String) -> Bool {
+        guard let normalized = TodoAppend.normalize(text) else {
+            statusMessage = "Enter todo text first."
+            return false
+        }
+        do {
+            let liveNotes = try store.listNotes()
+            let target = TodoAppend.resolveTarget(in: liveNotes)
+            if let target = target {
+                return try appendTodoToExisting(target: target, normalized: normalized)
+            }
+            let body = TodoAppend.appendTodo(body: "# todo", text: normalized) ?? ("# todo\n" + TodoAppend.prefix + normalized)
+            let created = try engine.createNote(title: "todo", body: body, tags: [])
+            searchText = ""
+            refresh()
+            statusMessage = "Added todo to \(created.title.isEmpty ? "todo" : created.title) (queued for sync)"
+            return true
+        } catch {
+            statusMessage = "Add todo failed: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func appendTodoToExisting(target: Note, normalized: String) throws -> Bool {
+        let isOpen = target.id == selectedId
+        if isOpen && isDirty {
+            guard let appended = TodoAppend.appendTodo(body: draftBody, text: normalized) else { return false }
+            draftBody = appended
+            saveDraft()
+            if isDirty {
+                // Save failed: keep the user's draft (including the appended line) intact.
+                return false
+            }
+            let title = draftTitle.isEmpty ? "todo" : draftTitle
+            statusMessage = "Added todo to \(title) (queued for sync)"
+            return true
+        }
+        guard let fresh = try store.getNote(target.id), !fresh.deleted else {
+            statusMessage = "Todo note no longer exists. Try again."
+            refresh()
+            return false
+        }
+        guard let newBody = TodoAppend.appendTodo(body: fresh.body, text: normalized) else { return false }
+        let derivedTitle = MarkdownNoteTitle.derive(from: newBody)
+        let title = derivedTitle.isEmpty ? (fresh.title.isEmpty ? "Untitled" : fresh.title) : derivedTitle
+        _ = try engine.updateNote(id: fresh.id, title: title, body: newBody, tags: fresh.tags)
+        if isOpen { sessionLocalChangeNoteId = fresh.id }
+        if isOpen { loadDraft(fresh.id) }
+        refresh()
+        statusMessage = "Added todo to \(title) (queued for sync)"
+        return true
     }
 
     // MARK: public document publishing (NIP-23, signed with the app identity key)
@@ -824,7 +1024,7 @@ public final class AppModel: ObservableObject {
         let markdown = "![\(label)](\(url))"
         if draftBody.isEmpty {
             draftBody = markdown
-        } else if draftBody.hasSuffix("\n") {
+        } else if draftBody.unicodeScalars.last?.value == 10 {
             draftBody += markdown
         } else {
             draftBody += "\n\n" + markdown
@@ -1067,13 +1267,17 @@ public final class AppModel: ObservableObject {
     public func syncNow(client: RelayTransport? = nil) {
         guard !syncing else { return }
         syncing = true
+        savedDuringSyncCount = 0
         statusMessage = "Syncing with \(engine.relayURLs.count) relay(s)…"
         let eng = engine
         let openedBeforeSync = selectedId
         let relaysBeforeSync = engine.relayText
+        let transport = client ?? syncTransport ?? RelayClient()
         Task {
-            let summary = await eng.sync(client: client ?? RelayClient())
+            let summary = await eng.sync(client: transport)
             self.syncing = false
+            let savedDuring = self.savedDuringSyncCount
+            self.savedDuringSyncCount = 0
             self.lastSync = summary
             if self.relaysText == relaysBeforeSync {
                 self.relaysText = self.engine.relayText
@@ -1088,8 +1292,15 @@ public final class AppModel: ObservableObject {
                 let more = summary.resurrectedTitles.count > 3 ? " (+\(summary.resurrectedTitles.count - 3) more)" : ""
                 msg += " · restored by newer edit: \(shown)\(more)"
             }
+            if savedDuring > 0 {
+                msg += " · \(savedDuring) \(savedDuring == 1 ? "edit" : "edits") saved during sync queued for next sync"
+            }
             msg += self.relayReplacementSuffix(summary)
             self.statusMessage = msg
+            if self.autoSyncDeferred {
+                self.autoSyncDeferred = false
+                self.syncNow()
+            }
         }
     }
 

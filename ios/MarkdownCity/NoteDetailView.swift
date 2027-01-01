@@ -8,11 +8,11 @@ struct NoteDetailView: View {
     @State private var confirmDelete = false
     @State private var showImagePicker = false
     @State private var imageDropTargeted = false
+    @State private var keyboardDismissTick = 0
     @FocusState private var focusedField: Field?
 
     private enum Field {
         case tags
-        case body
     }
 
     private var navTitle: String {
@@ -50,16 +50,12 @@ struct NoteDetailView: View {
             }
 
             if !model.readingMode {
-                TextEditor(text: $model.draftBody)
-                    .font(.system(.body, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .scrollContentBackground(.hidden)
+                MarkdownSourceTextViewIOS(text: $model.draftBody, dismissTrigger: keyboardDismissTick)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(6)
                     .background(Color(uiColor: .secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(imageDropTargeted ? Color.accentColor : Color.secondary.opacity(0.25)))
-                    .focused($focusedField, equals: .body)
                     .accessibilityIdentifier("note-body")
                     .onDrop(of: [UTType.fileURL], isTargeted: $imageDropTargeted) { providers in
                         handleDroppedImages(providers)
@@ -156,11 +152,25 @@ struct NoteDetailView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
+            if !model.saveStateLabel.isEmpty {
+                Text(model.saveStateLabel)
+                    .font(.caption2)
+                    .foregroundColor(model.isDirty ? .orange : .secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .accessibilityIdentifier("save-state-label")
+            }
+
             HStack(spacing: 12) {
-                Button(action: { model.saveDraft() }) {
-                    Label("Save", systemImage: "square.and.arrow.down")
+                Button(action: {
+                    if model.isDirty { model.saveDraft() }
+                }) {
+                    Label(model.saveButtonTitle, systemImage: model.isDirty ? "square.and.arrow.down" : "checkmark")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(model.selectedId == nil || !model.isDirty)
                 .accessibilityIdentifier("save-button")
                 Button(action: { model.openHistory() }) {
                     Label("History", systemImage: "clock.arrow.circlepath")
@@ -209,8 +219,11 @@ struct NoteDetailView: View {
             }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
-                Button("Done") { focusedField = nil }
-                    .accessibilityIdentifier("keyboard-done-button")
+                Button("Done") {
+                    focusedField = nil
+                    keyboardDismissTick += 1
+                }
+                .accessibilityIdentifier("keyboard-done-button")
             }
         }
         .alert(
@@ -305,6 +318,222 @@ struct NoteDetailView: View {
             return true
         }
         return false
+    }
+}
+
+/// Live-styled Markdown source editor for iOS (MC-1): applies `MarkdownSourceTokenizer` attributes
+/// to a `UITextView` without rewriting characters, so the raw Markdown source round-trips exactly.
+struct MarkdownSourceTextViewIOS: UIViewRepresentable {
+    @Binding var text: String
+    var dismissTrigger: Int = 0
+
+    static let baseFontSize: CGFloat = 17
+
+    static func headingFontSize(_ level: Int) -> CGFloat {
+        switch level {
+        case 1: return 28
+        case 2: return 23
+        case 3: return 20
+        case 4: return 18
+        default: return 16
+        }
+    }
+
+    static func baseFont() -> UIFont {
+        UIFont.monospacedSystemFont(ofSize: baseFontSize, weight: .regular)
+    }
+
+    static func headingLevel(at location: Int, in text: String) -> Int? {
+        let ns = text as NSString
+        guard ns.length > 0 else { return nil }
+        let clamped = max(0, min(location, ns.length))
+        let lineRange = ns.lineRange(for: NSRange(location: clamped, length: 0))
+        var line = ns.substring(with: lineRange)
+        if line.hasSuffix("\n") { line.removeLast() }
+        if line.hasSuffix("\r") { line.removeLast() }
+        let chars = Array(line)
+        var i = 0
+        while i < chars.count && i < 3 && chars[i] == " " { i += 1 }
+        var hashes = 0
+        while i + hashes < chars.count && chars[i + hashes] == "#" { hashes += 1 }
+        guard (1...6).contains(hashes) else { return nil }
+        let next = i + hashes
+        if next < chars.count && chars[next] != " " && chars[next] != "\t" { return nil }
+        return hashes
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UITextView {
+        let textView = UITextView()
+        textView.delegate = context.coordinator
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isScrollEnabled = true
+        textView.backgroundColor = .clear
+        textView.textColor = .label
+        textView.font = Self.baseFont()
+        textView.autocorrectionType = .no
+        textView.autocapitalizationType = .none
+        textView.smartQuotesType = .no
+        textView.smartDashesType = .no
+        textView.smartInsertDeleteType = .no
+        textView.spellCheckingType = .no
+        textView.textContainerInset = UIEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
+        textView.textContainer.lineFragmentPadding = 0
+        textView.alwaysBounceVertical = true
+        textView.keyboardDismissMode = .interactive
+        textView.adjustsFontForContentSizeCategory = false
+        textView.accessibilityIdentifier = "note-body"
+        textView.text = text
+        context.coordinator.textView = textView
+        context.coordinator.lastDismissTrigger = dismissTrigger
+        context.coordinator.installAccessory(on: textView)
+        context.coordinator.applyStyling(to: textView, text: text)
+        return textView
+    }
+
+    func updateUIView(_ textView: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.lastDismissTrigger != dismissTrigger {
+            context.coordinator.lastDismissTrigger = dismissTrigger
+            if textView.isFirstResponder {
+                textView.resignFirstResponder()
+            }
+        }
+        if textView.text != text, textView.markedTextRange == nil {
+            let previous = textView.selectedRange
+            textView.text = text
+            let length = (text as NSString).length
+            let location = min(previous.location, length)
+            textView.selectedRange = NSRange(location: location, length: 0)
+            context.coordinator.applyStyling(to: textView, text: text)
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: MarkdownSourceTextViewIOS
+        weak var textView: UITextView?
+        var lastDismissTrigger = 0
+        private var pendingRestyle = false
+
+        init(_ parent: MarkdownSourceTextViewIOS) {
+            self.parent = parent
+        }
+
+        /// Fallback accessory bar so Done always dismisses the keyboard for the bridged text view.
+        func installAccessory(on textView: UITextView) {
+            let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
+            toolbar.items = [
+                UIBarButtonItem(systemItem: .flexibleSpace),
+                UIBarButtonItem(title: "Done", style: .done, target: self, action: #selector(doneTapped)),
+            ]
+            toolbar.sizeToFit()
+            textView.inputAccessoryView = toolbar
+        }
+
+        @objc func doneTapped() {
+            textView?.resignFirstResponder()
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            // Skip restyling and binding updates while an IME composition is marked.
+            if textView.markedTextRange != nil {
+                pendingRestyle = true
+                return
+            }
+            pendingRestyle = false
+            let newText = textView.text ?? ""
+            if parent.text != newText {
+                parent.text = newText
+            }
+            applyStyling(to: textView, text: newText)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            if textView.markedTextRange != nil { return }
+            if pendingRestyle {
+                pendingRestyle = false
+                let newText = textView.text ?? ""
+                if parent.text != newText {
+                    parent.text = newText
+                }
+                applyStyling(to: textView, text: newText)
+                return
+            }
+            updateTypingAttributes(textView)
+        }
+
+        private func updateTypingAttributes(_ textView: UITextView) {
+            let text = textView.text ?? ""
+            let level = MarkdownSourceTextViewIOS.headingLevel(at: textView.selectedRange.location, in: text)
+            let font: UIFont = level.map {
+                UIFont.monospacedSystemFont(ofSize: MarkdownSourceTextViewIOS.headingFontSize($0), weight: .bold)
+            } ?? MarkdownSourceTextViewIOS.baseFont()
+            textView.typingAttributes = [.font: font, .foregroundColor: UIColor.label]
+        }
+
+        /// Attribute-only styling: characters, selection, scroll and undo are untouched.
+        func applyStyling(to textView: UITextView, text: String) {
+            if textView.markedTextRange != nil { return }
+            let storage = textView.textStorage
+            guard storage.string == text else { return }
+            let baseFont = MarkdownSourceTextViewIOS.baseFont()
+            let baseAttributes: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: UIColor.label,
+            ]
+            let lines = MarkdownSourceTokenizer.tokenize(text)
+
+            storage.beginEditing()
+            let fullRange = NSRange(location: 0, length: storage.length)
+            storage.setAttributes(baseAttributes, range: fullRange)
+
+            var offset = 0
+            for (lineIndex, line) in lines.enumerated() {
+                let heading = line.headingLevel
+                let size = heading.map(MarkdownSourceTextViewIOS.headingFontSize) ?? MarkdownSourceTextViewIOS.baseFontSize
+                let lineFont: UIFont = heading != nil
+                    ? UIFont.monospacedSystemFont(ofSize: size, weight: .bold)
+                    : baseFont
+                for token in line.tokens {
+                    let length = (token.text as NSString).length
+                    if length > 0, offset + length <= storage.length {
+                        let range = NSRange(location: offset, length: length)
+                        var attrs: [NSAttributedString.Key: Any] = [:]
+                        switch token.kind {
+                        case .plain:
+                            attrs[.font] = lineFont
+                        case .bold:
+                            attrs[.font] = heading != nil
+                                ? lineFont
+                                : UIFont.monospacedSystemFont(ofSize: size, weight: .bold)
+                        case .italic:
+                            attrs[.font] = lineFont
+                            attrs[.obliqueness] = 0.18
+                        case .code:
+                            attrs[.font] = lineFont
+                            attrs[.backgroundColor] = UIColor.label.withAlphaComponent(0.08)
+                        case .mark:
+                            attrs[.font] = lineFont
+                            attrs[.foregroundColor] = UIColor.secondaryLabel
+                        case .checkbox:
+                            attrs[.font] = UIFont.monospacedSystemFont(ofSize: size, weight: .bold)
+                            attrs[.foregroundColor] = UIColor.tintColor
+                        }
+                        if !attrs.isEmpty {
+                            storage.addAttributes(attrs, range: range)
+                        }
+                    }
+                    offset += length
+                }
+                if lineIndex < lines.count - 1 {
+                    offset += 1
+                }
+            }
+            storage.endEditing()
+            updateTypingAttributes(textView)
+        }
     }
 }
 

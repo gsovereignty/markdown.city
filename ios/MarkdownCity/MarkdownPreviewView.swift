@@ -48,9 +48,10 @@ struct MarkdownPreviewView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .bullet(let text):
+            let item = Self.bulletParts(text)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("•").bold().frame(width: 14, alignment: .leading)
-                Text(MarkdownBlock.inline(text))
+                Text(item.marker).bold().frame(width: 14, alignment: .leading)
+                Text(MarkdownBlock.inline(item.body))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .numbered(let num, let text):
@@ -66,6 +67,13 @@ struct MarkdownPreviewView: View {
         case .spacer:
             Spacer().frame(height: 6)
         }
+    }
+
+    /// Renders GFM task-list items as ☐/☑ and strips the marker from the inline body; other bullets keep •.
+    private static func bulletParts(_ text: String) -> (marker: String, body: String) {
+        if text.hasPrefix("[ ] ") { return ("☐", String(text.dropFirst(4))) }
+        if text.hasPrefix("[x] ") || text.hasPrefix("[X] ") { return ("☑", String(text.dropFirst(4))) }
+        return ("•", text)
     }
 
     private func headingSize(_ level: Int) -> CGFloat {

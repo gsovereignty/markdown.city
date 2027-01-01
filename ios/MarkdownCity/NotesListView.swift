@@ -24,6 +24,57 @@ private struct DeletedNoteRowIOS: View {
     }
 }
 
+struct QuickTodoSheetIOS: View {
+    @EnvironmentObject var model: AppModel
+    @FocusState private var fieldFocused: Bool
+
+    private var trimmed: String {
+        model.quickTodoText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("Todo item", text: $model.quickTodoText)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($fieldFocused)
+                    .submitLabel(.done)
+                    .onSubmit {
+                        if !trimmed.isEmpty { model.submitQuickTodo() }
+                    }
+                    .accessibilityIdentifier("todo-quick-add-field")
+                if !model.quickTodoError.isEmpty {
+                    Text(model.quickTodoError)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("todo-quick-add-error")
+                }
+                Text("Appends a checklist item to your todo note without opening it.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .navigationTitle("Add todo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { model.cancelQuickTodo() }
+                        .accessibilityIdentifier("todo-quick-add-cancel")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Add") { model.submitQuickTodo() }
+                        .disabled(trimmed.isEmpty)
+                        .accessibilityIdentifier("todo-quick-add-confirm")
+                }
+            }
+            .onAppear { fieldFocused = true }
+        }
+        .presentationDetents([.height(220)])
+    }
+}
+
 struct NotesListView: View {
     @EnvironmentObject var model: AppModel
     /// Explicit navigation path so relaunching with a selected note still lands on the list.
@@ -90,10 +141,22 @@ struct NotesListView: View {
                         Label("New Note", systemImage: "plus")
                     }
                     .accessibilityIdentifier("new-note-button")
+                    Button(action: { model.presentQuickTodo() }) {
+                        Label("Add todo", systemImage: "checklist")
+                    }
+                    .accessibilityIdentifier("todo-quick-add-button")
                     Button(action: { model.syncNow() }) {
-                        Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                        if model.syncing {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.small)
+                                Text("Syncing…")
+                            }
+                        } else {
+                            Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                        }
                     }
                     .disabled(model.syncing)
+                    .accessibilityLabel(model.syncing ? "Syncing…" : "Sync")
                     .accessibilityIdentifier("sync-button")
                     Button(action: { model.openSettings() }) {
                         Label("Settings", systemImage: "gearshape")
@@ -124,6 +187,9 @@ struct NotesListView: View {
             }
             .sheet(isPresented: $model.showHistory) {
                 HistoryView().environmentObject(model)
+            }
+            .sheet(isPresented: $model.showQuickTodo) {
+                QuickTodoSheetIOS().environmentObject(model)
             }
             .confirmationDialog(
                 "Unsaved changes",
@@ -207,7 +273,10 @@ struct NotesListView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 if model.syncing {
-                    ProgressView().scaleEffect(0.7).frame(width: 14, height: 14)
+                    ProgressView()
+                        .scaleEffect(0.7)
+                        .frame(width: 14, height: 14)
+                        .accessibilityLabel("Syncing…")
                 }
                 Text(model.statusMessage)
                     .font(.caption2)

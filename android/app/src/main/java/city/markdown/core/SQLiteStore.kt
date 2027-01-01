@@ -28,6 +28,7 @@ interface NoteStore {
     fun getNote(id: String): Note?
     fun opCount(): Int
     fun outboxPendingCount(): Int
+    fun hasPendingOutbox(noteId: String): Boolean
     fun applyOperation(op: Operation, rumorId: String): Boolean
     fun allOps(noteId: String): List<Operation>
     fun pendingOutbox(): List<OutboxEntry>
@@ -276,6 +277,13 @@ class AndroidSQLiteStore(context: Context, dbName: String?) : SQLiteOpenHelper(c
     override fun outboxPendingCount(): Int {
         readableDatabase.rawQuery("SELECT COUNT(*) FROM outbox WHERE published=0", null).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    @Synchronized
+    override fun hasPendingOutbox(noteId: String): Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM outbox WHERE note_id=? AND published=0 LIMIT 1", arrayOf(noteId)).use { c ->
+            return c.moveToFirst()
         }
     }
 
