@@ -25,6 +25,10 @@ npm run check:dist # production static-build / CSP / bundle / source audit
 
 Serve `web/dist/` from any HTTPS static host (GitHub Pages, Cloudflare Pages, Netlify static, object storage + CDN, nginx). Uploading the contents of `web/dist/` is the entire deployment; hash routing means no rewrite rules are needed, and relative URLs (`base: "./"`) allow subpath hosting.
 
+### GitHub Pages deployment
+
+The app is published at <https://markdown.city/> (and <https://www.markdown.city/>). The `pages` job in `.github/workflows/ci.yml` deploys the `web/dist` production build to GitHub Pages on every push to `main` (or manual `workflow_dispatch`), after the `web` job's typecheck, Vitest, Playwright E2E, and `check:dist` pass. Repository Pages settings use **GitHub Actions** as the source with the custom domain `markdown.city`; GitHub ignores `CNAME` files for Actions-based deployments, so the custom domain is configured in repository settings rather than committed to the repo.
+
 ## Scripts
 
 | Script | Purpose |
